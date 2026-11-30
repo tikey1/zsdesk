@@ -1,4 +1,4 @@
-//! Windows 11 Fluent design tokens for the Explorer chrome and desktop fences.
+//! Windows 11 Fluent design tokens for the Explorer chrome.
 //!
 //! Values follow the WinUI 3 light/dark resource dictionaries. Semantic roles
 //! use ZSUI's [`ColorRole`] so chrome code never hard-codes per-control colors.
@@ -7,6 +7,22 @@ pub use zsui::{Color, ColorRole, ZsIcon};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { Light, Dark }
+
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct TabAppearance { pub fill:Option<Color>,pub border:Option<Color>,pub text:Color,pub weight:u16 }
+
+impl TabAppearance {
+    pub fn with_rgb(mut self, [r,g,b]:[u8;3]) -> Self {
+        self.fill = Some(Color::rgb(r,g,b));
+        let linear = |v:u8| {
+            let c=f32::from(v)/255.0;
+            if c<=0.04045 {c/12.92} else {((c+0.055)/1.055).powf(2.4)}
+        };
+        let y=0.2126*linear(r)+0.7152*linear(g)+0.0722*linear(b);
+        self.text=if y>0.179 { Color::rgb(0,0,0) } else { Color::rgb(255,255,255) };
+        self
+    }
+}
 
 /// Colors for one theme mode.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,6 +51,9 @@ pub struct Palette {
     pub divider: Color,
     pub danger: Color,
     pub inactive_tab_separator: Color,
+    pub emphasized_tab_fill: Color,
+    pub emphasized_tab_border: Color,
+    pub emphasized_tab_text: Color,
 }
 
 impl Palette {
@@ -59,6 +78,9 @@ impl Palette {
             divider: Color::rgba(0, 0, 0, 0x14),
             danger: Color::rgb(0xC4, 0x2B, 0x1C),
             inactive_tab_separator: Color::rgba(0, 0, 0, 0x24),
+            emphasized_tab_fill: Color::rgb(0xFF,0xFF,0xFF),
+            emphasized_tab_border: Color::rgb(0x7A,0x7A,0x7A),
+            emphasized_tab_text: Color::rgb(0x20,0x20,0x20),
         }
     }
 
@@ -83,13 +105,16 @@ impl Palette {
             divider: Color::rgba(0xFF, 0xFF, 0xFF, 0x15),
             danger: Color::rgb(0xC4, 0x2B, 0x1C),
             inactive_tab_separator: Color::rgba(0xFF, 0xFF, 0xFF, 0x28),
+            emphasized_tab_fill: Color::rgb(0x40,0x40,0x40),
+            emphasized_tab_border: Color::rgb(0xA0,0xA0,0xA0),
+            emphasized_tab_text: Color::rgb(0xFF,0xFF,0xFF),
         }
     }
 
     pub fn for_mode(mode: Mode) -> Self {
         let mut palette=match mode { Mode::Light => Self::light(), Mode::Dark => Self::dark() };
         if let Some(native)=high_contrast_palette(mode){
-            let role=|value|native.resolve(value);
+            let role=native;
             palette.strip=role(ColorRole::Surface);palette.layer=role(ColorRole::SurfaceRaised);palette.content=role(ColorRole::Surface);
             palette.text=role(ColorRole::PrimaryText);palette.text_secondary=role(ColorRole::SecondaryText);palette.text_disabled=role(ColorRole::DisabledText);
             palette.accent=role(ColorRole::Accent);palette.accent_text=role(ColorRole::AccentText);
@@ -98,8 +123,18 @@ impl Palette {
             palette.input_border=role(ColorRole::Border);palette.input_underline=role(ColorRole::StrongStroke);
             palette.stroke=role(ColorRole::Border);palette.divider=role(ColorRole::Border);palette.danger=role(ColorRole::Danger);
             palette.inactive_tab_separator=role(ColorRole::StrongStroke);
+            palette.emphasized_tab_fill=role(ColorRole::Accent);palette.emphasized_tab_text=role(ColorRole::AccentText);
+            palette.emphasized_tab_border=role(ColorRole::StrongStroke);
         }
         palette
+    }
+
+    pub fn tab_appearance(&self,selected:bool,window_active:bool,emphasis:bool)->TabAppearance{
+        if selected&&emphasis{
+            TabAppearance{fill:Some(self.emphasized_tab_fill),border:Some(self.emphasized_tab_border),text:self.emphasized_tab_text,weight:600}
+        }else{
+            TabAppearance{fill:selected.then_some(self.layer),border:None,text:if window_active{self.text}else{self.text_secondary},weight:400}
+        }
     }
 
     /// Uses the user's accent color (already shaded for this mode) for fills,
@@ -130,9 +165,9 @@ impl Palette {
     }
 }
 
-/// Desktop fence appearance (translucent layer over the wallpaper).
+/// Translucent surface appearance used by the search panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FencePalette {
+pub struct SurfacePalette {
     pub background: Color,
     pub title: Color,
     pub border: Color,
@@ -140,10 +175,11 @@ pub struct FencePalette {
     pub text_secondary: Color,
     pub text_shadow: Color,
     pub hover: Color,
-    /// Active tab chip in a tabbed fence title bar.
+    /// Active tab chip in a tabbed title bar.
     pub chip: Color,
     pub selected: Color,
     pub selected_border: Color,
+    pub selected_text: Color,
     pub accent: Color,
 }
 
@@ -152,23 +188,21 @@ fn luminance(r: u8, g: u8, b: u8) -> f32 {
     (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0
 }
 
-impl FencePalette {
-    /// Selection and drop highlights follow the user's accent color.
+impl SurfacePalette {
+    /// Drop targets use the application accent independently of item selection.
     pub fn with_accent(mut self, [r, g, b]: [u8; 3]) -> Self {
         self.accent = Color::rgb(r, g, b);
-        self.selected = Color::rgba(r, g, b, self.selected.a);
-        self.selected_border = Color::rgba(r, g, b, self.selected_border.a);
         self
     }
 
     /// `opacity` is the background opacity in percent (10–100).
     pub fn new(mode: Mode, opacity: u8) -> Self {
         if let Some(native)=high_contrast_palette(mode){
-            let role=|value|native.resolve(value);
+            let role=native;
             return Self{background:role(ColorRole::Surface),title:role(ColorRole::SurfaceRaised),border:role(ColorRole::StrongStroke),
                 text:role(ColorRole::PrimaryText),text_secondary:role(ColorRole::SecondaryText),text_shadow:Color::rgba(0,0,0,0),
                 hover:role(ColorRole::Control),chip:role(ColorRole::Control),selected:role(ColorRole::Surface),
-                selected_border:role(ColorRole::Accent),accent:role(ColorRole::Accent)};
+                selected_border:role(ColorRole::Accent),selected_text:role(ColorRole::PrimaryText),accent:role(ColorRole::Accent)};
         }
         Self::configured(mode,opacity)
     }
@@ -184,8 +218,9 @@ impl FencePalette {
                 text_shadow: Color::rgba(0, 0, 0, 0xA0),
                 hover: Color::rgba(0xFF, 0xFF, 0xFF, 0x18),
                 chip: Color::rgba(0xFF, 0xFF, 0xFF, 0x29),
-                selected: Color::rgba(0x60, 0xCD, 0xFF, 0x40),
-                selected_border: Color::rgba(0x60, 0xCD, 0xFF, 0x90),
+                selected: Color::rgb(0x43,0x43,0x43),
+                selected_border: Color::rgb(0x61,0x61,0x61),
+                selected_text: Color::rgb(0xFF,0xFF,0xFF),
                 accent: Color::rgb(0x60, 0xCD, 0xFF),
             },
             Mode::Light => Self {
@@ -197,20 +232,31 @@ impl FencePalette {
                 text_shadow: Color::rgba(0xFF, 0xFF, 0xFF, 0x00),
                 hover: Color::rgba(0, 0, 0, 0x0D),
                 chip: Color::rgba(0, 0, 0, 0x14),
-                selected: Color::rgba(0x00, 0x5F, 0xB8, 0x30),
-                selected_border: Color::rgba(0x00, 0x5F, 0xB8, 0x80),
+                selected: Color::rgb(0xCC,0xE8,0xFF),
+                selected_border: Color::rgb(0x99,0xD1,0xFF),
+                selected_text: Color::rgb(0,0,0),
                 accent: Color::rgb(0x00, 0x5F, 0xB8),
             },
         }
     }
 }
 
-fn high_contrast_palette(mode:Mode)->Option<zsui::PlatformPalette>{
-    let mode=match mode{Mode::Light=>zsui::ZsuiThemeMode::Light,Mode::Dark=>zsui::ZsuiThemeMode::Dark};
-    zsui::PlatformPalette::current(mode).ok().filter(|palette|palette.mode==zsui::ZsuiThemeMode::HighContrast)
+fn high_contrast_palette(_mode:Mode)->Option<impl Fn(ColorRole)->Color>{
+    #[cfg(windows)]
+    let [bg,fg,selection,selected_text]=zsdesk_windows::theme::high_contrast_colors()?;
+    #[cfg(not(windows))]
+    let [bg,fg,selection,selected_text]=None::<[[u8;3];4]>?;
+    Some(move |role|{
+        let [r,g,b]=match role {
+            ColorRole::Surface|ColorRole::SurfaceRaised|ColorRole::Control=>bg,
+            ColorRole::Accent=>selection,ColorRole::AccentText=>selected_text,
+            _=>fg,
+        };
+        Color::rgb(r,g,b)
+    })
 }
 
-/// Segoe Fluent Icons / Segoe MDL2 Assets code points. Semantic icons come
+/// Segoe Fluent/// Segoe Fluent Icons / Segoe MDL2 Assets code points. Semantic icons come
 /// from ZSUI's [`ZsIcon`]; Explorer-specific glyphs are listed here.
 pub mod glyph {
     use super::ZsIcon;
@@ -253,6 +299,37 @@ pub mod glyph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn contrast(a:Color,b:Color)->f64{
+        let luminance=|c:Color|{let f=|v:u8|{let v=f64::from(v)/255.0;if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)}};0.2126*f(c.r)+0.7152*f(c.g)+0.0722*f(c.b)};
+        let(a,b)=(luminance(a),luminance(b));(a.max(b)+0.05)/(a.min(b)+0.05)
+    }
+    #[test]fn disabled_tab_emphasis_preserves_existing_focused_and_unfocused_styles(){
+        for p in [Palette::light(),Palette::dark()]{for active in [true,false]{for selected in [true,false]{
+            let style=p.tab_appearance(selected,active,false);
+            assert_eq!(style.fill,selected.then_some(p.layer));assert_eq!(style.border,None);assert_eq!(style.weight,400);
+            assert_eq!(style.text,if active{p.text}else{p.text_secondary});
+            if !selected{assert_eq!(style,p.tab_appearance(false,active,true));}
+        }}}
+    }
+    #[test]
+    fn custom_tab_colors_keep_text_legible() {
+        for rgb in [[0,0,0],[255,255,255],[28,117,187],[231,149,28],[119,119,119]] {
+            let tab=Palette::light().tab_appearance(true,true,false).with_rgb(rgb);
+            let fill=tab.fill.unwrap();
+            assert_eq!([fill.r,fill.g,fill.b],rgb);
+            assert!(contrast(tab.text,fill)>=4.5);
+        }
+    }
+    #[test]fn opted_in_tabs_keep_neutral_borders_and_readable_text_when_inactive(){
+        for p in [Palette::light(),Palette::dark()]{
+            let active=p.tab_appearance(true,true,true);let inactive=p.tab_appearance(true,false,true);
+            assert_eq!(active,inactive);assert!(contrast(active.text,active.fill.unwrap())>=4.5);
+            assert!(contrast(active.border.unwrap(),active.fill.unwrap())>=3.0);
+            assert_eq!(active,p.with_accent([0,95,184]).tab_appearance(true,true,true));
+            assert_eq!(active,p.with_accent([232,17,35]).tab_appearance(true,true,true));
+            let border=active.border.unwrap();assert_eq!(border.r,border.g);assert_eq!(border.g,border.b);
+        }
+    }
     #[test]
     fn palettes_keep_readable_contrast() {
         for p in [Palette::light(), Palette::dark()] {
@@ -268,15 +345,15 @@ mod tests {
         assert_eq!(light.accent_text, Color::rgb(0xFF, 0xFF, 0xFF));
         let dark = Palette::dark().with_accent([0x4C, 0xC2, 0xFF]);
         assert_eq!(dark.accent_text, Color::rgb(0, 0, 0));
-        let fence = FencePalette::configured(Mode::Light, 80);
-        let tinted = fence.with_accent([0xE7, 0x48, 0x56]);
-        assert_eq!((tinted.selected.r, tinted.selected.a), (0xE7, fence.selected.a));
-        assert_eq!(tinted.selected_border.a, fence.selected_border.a);
+        let palette = SurfacePalette::configured(Mode::Light, 80);
+        let tinted = palette.with_accent([0xE7, 0x48, 0x56]);
+        assert_eq!(tinted.selected, palette.selected);
+        assert_eq!(tinted.selected_border, palette.selected_border);
     }
     #[test]
-    fn fence_opacity_is_clamped() {
-        assert_eq!(FencePalette::configured(Mode::Dark, 0).background.a, 25);
-        assert_eq!(FencePalette::configured(Mode::Dark, 200).background.a, 255);
+    fn surface_opacity_is_clamped() {
+        assert_eq!(SurfacePalette::configured(Mode::Dark, 0).background.a, 25);
+        assert_eq!(SurfacePalette::configured(Mode::Dark, 200).background.a, 255);
     }
     #[test]
     fn zsui_glyphs_are_private_use_code_points() {

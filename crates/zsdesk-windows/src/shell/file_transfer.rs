@@ -80,7 +80,7 @@ pub fn origin_current(origin:&TransferOrigin)->bool{capture_origin(HWND(origin.v
     pub outputs:Vec<PathBuf>,pub outputs_truncated:bool,pub origin:Option<TransferOrigin>,pub error:Option<HRESULT>,pub error_detail:Option<String>,
 }
 impl Completion{pub fn message(&self)->String{
-    let verb=match self.operation{Operation::Copy=>"复制",Operation::Move=>"移动",Operation::Delete{..}=>"删除",Operation::NewFolder=>"新建文件夹"};
+    let verb=match self.operation{Operation::Copy=>zsdesk_core::i18n::text("复制"),Operation::Move=>"移动",Operation::Delete{..}=>zsdesk_core::i18n::text("删除"),Operation::NewFolder=>"新建文件夹"};
     let message=if let Some(error)=self.error.filter(|error|!is_cancelled(*error)){
         let detail=self.error_detail.clone().unwrap_or_else(||error_message(&Error::from_hresult(error)));
         format!("{verb}未完成：{detail}（已完成 {} / {} 项）",self.completed,self.requested)
@@ -90,13 +90,13 @@ impl Completion{pub fn message(&self)->String{
 }
     pub fn result_code(&self)->u32{self.error.map_or(if self.aborted{0x800704c7}else{0},|error|error.0 as u32)}
 }
-fn invalid(message:&str)->Error{Error::new(HRESULT(0x80070057u32 as i32),message)}
+fn invalid(message:&str)->Error{Error::new(HRESULT(0x80070057u32 as i32),zsdesk_core::i18n::text(message))}
 fn wide(path:&Path)->Vec<u16>{use std::os::windows::ffi::OsStrExt;path.as_os_str().encode_wide().chain(Some(0)).collect()}
 pub fn result_message()->u32{static ID:OnceLock<u32>=OnceLock::new();*ID.get_or_init(||unsafe{RegisterWindowMessageW(w!("ZSDesk.FileTransfer.Result.v1"))})}
 /// Shell and Win32 use different HRESULTs for the same explicit cancellation.
 pub fn is_cancelled(code:HRESULT)->bool{matches!(code.0 as u32,0x80270000|0x80270001|0x800704c7|0x80004004)}
 pub fn error_message(error:&Error)->String{
-    let code=error.code();if is_cancelled(code){return "操作已取消".into();}
+    let code=error.code();if is_cancelled(code){return zsdesk_core::i18n::text("操作已取消").into();}
     let text=match code.0 as u32{
         0x80070002|0x80070003=>"找不到文件或路径，请刷新后重试".into(),
         0x80070005=>"没有访问此文件或文件夹的权限".into(),
@@ -107,11 +107,12 @@ pub fn error_message(error:&Error)->String{
         _ if code==COPYENGINE_E_FILE_TOO_LARGE=>"文件超过目标文件系统允许的大小".into(),
         _=>error.message(),
     };
-    format!("{text}（0x{:08X}）",code.0 as u32)
+    format!("{} (0x{:08X})",zsdesk_core::i18n::text(&text),code.0 as u32)
 }
 pub fn has_filesystem_clipboard()->bool{unsafe{IsClipboardFormatAvailable(15)}.is_ok()}
-pub fn has_paste_content()->bool{
-    has_filesystem_clipboard()||[CFSTR_SHELLIDLIST,CFSTR_FILEDESCRIPTORW,CFSTR_FILEDESCRIPTORA].iter().any(|name|{
+pub fn has_paste_content()->bool{has_filesystem_clipboard()||has_shell_payload()}
+fn has_shell_payload()->bool{
+    [CFSTR_SHELLIDLIST,CFSTR_FILEDESCRIPTORW,CFSTR_FILEDESCRIPTORA].iter().any(|name|{
         let id=unsafe{RegisterClipboardFormatW(*name)};id!=0&&unsafe{IsClipboardFormatAvailable(id)}.is_ok()
     })
 }
@@ -160,12 +161,34 @@ fn hdrop_bytes(paths:&[PathBuf])->Result<Vec<u8>>{
     bytes.extend([0,0]);Ok(bytes)
 }
 pub fn copy_paths(owner:HWND,paths:&[PathBuf],cut:bool)->Result<()>{
-    // Both allocations complete before replacing the user's clipboard.
-    let names=Memory::new(&hdrop_bytes(paths)?)?;
-    let effect=Memory::new(&(if cut{2u32}else{1u32}).to_le_bytes())?;
+    let data=file_data_object(owner,paths,Some(cut))?;
+    unsafe{windows::Win32::System::Ole::OleSetClipboard(&data)}
+}
+pub fn drag_paths(owner:HWND,paths:&[PathBuf])->Result<()> {
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY,DROPEFFECT_MOVE,DROPEFFECT_LINK};
+    let data=file_data_object(owner,paths,None)?;
+    unsafe { windows::Win32::UI::Shell::SHDoDragDrop(Some(owner),&data,None,DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK) }.map(|_| ())
+}
+fn file_data_object(owner:HWND,paths:&[PathBuf],cut:Option<bool>)->Result<windows::Win32::System::Com::IDataObject>{
+    // Shell's IDataObject carries CIDA and delayed descriptor/content formats
+    // used by remote clipboard bridges and copy handlers, as well as HDROP.
+    check_paths(paths)?;
+    let pidls=paths.iter().map(|path|super::pidl::location_pidl(&zsdesk_core::model::explorer::ShellLocation::Path(path.clone()))
+        .ok_or_else(||invalid(zsdesk_core::i18n::text("无法读取文件标识")))).collect::<Result<Vec<_>>>()?;
+    let data=crate::shell::folder_services::data_object(owner,&pidls)?;
+    if let Some(cut)=cut { set_drop_effect(&data,cut)?; }
+    Ok(data)
+}
+
+fn set_drop_effect(data: &windows::Win32::System::Com::IDataObject, cut: bool) -> Result<()> {
     let format=unsafe{RegisterClipboardFormatW(w!("Preferred DropEffect"))};if format==0{return Err(Error::from_thread());}
-    let _clipboard=Clipboard::open(Some(owner))?;unsafe{EmptyClipboard()?;}
-    names.publish(15)?;effect.publish(format)
+    let mut memory=Memory::new(&(if cut{2u32}else{1u32}).to_le_bytes())?;
+    let descriptor=windows::Win32::System::Com::FORMATETC{cfFormat:format as u16,ptd:std::ptr::null_mut(),
+        dwAspect:windows::Win32::System::Com::DVASPECT_CONTENT.0,lindex:-1,tymed:windows::Win32::System::Com::TYMED_HGLOBAL.0 as u32};
+    let medium=windows::Win32::System::Com::STGMEDIUM{tymed:windows::Win32::System::Com::TYMED_HGLOBAL.0 as u32,
+        u:windows::Win32::System::Com::STGMEDIUM_0{hGlobal:memory.0},pUnkForRelease:std::mem::ManuallyDrop::new(None)};
+    unsafe{data.SetData(&descriptor,&medium,true)?;}memory.0=HGLOBAL::default();
+    Ok(())
 }
 pub fn set_text(owner:HWND,text:&str)->Result<()>{
     if text.contains('\0')||text.len()>MAX_PATH_BYTES{return Err(invalid("剪贴板文字过长或含无效字符"));}
@@ -179,21 +202,20 @@ fn owned_clipboard_on_current_thread()->bool{
     let thread=unsafe{GetWindowThreadProcessId(owner,Some(&mut process))};
     process==unsafe{GetCurrentProcessId()}&&thread==unsafe{GetCurrentThreadId()}
 }
-/// Persist only this STA's filesystem clipboard. Never request CF_FILECONTENTS
-/// or flush arbitrary OLE formats; virtual-file providers keep their STA alive.
+/// Preserve the complete filesystem data object when its owning STA retires.
+/// Virtual-file providers without HDROP retain their own streaming lifetime.
 pub fn persist_owned_file_clipboard(owner:HWND)->Result<bool>{
     let mut process=0;
     if unsafe{GetWindowThreadProcessId(owner,Some(&mut process))}!=unsafe{GetCurrentThreadId()}
         ||process!=unsafe{GetCurrentProcessId()}||!owned_clipboard_on_current_thread(){return Ok(false);}
+    persist_thread_clipboard()
+}
+pub fn persist_thread_clipboard()->Result<bool>{
+    if !owned_clipboard_on_current_thread(){return Ok(true);}
     if unsafe{IsClipboardFormatAvailable(15)}.is_err(){return Ok(false);}
-    let _clipboard=Clipboard::open(Some(owner))?;
-    if !owned_clipboard_on_current_thread(){return Ok(false);}
-    let (paths,effect,sequence)=clipboard_files_locked()?;
-    let names=Memory::new(&hdrop_bytes(&paths)?)?;
-    let preferred=Memory::new(&effect.to_le_bytes())?;
-    let format=unsafe{RegisterClipboardFormatW(w!("Preferred DropEffect"))};if format==0{return Err(Error::from_thread());}
-    if unsafe{GetClipboardSequenceNumber()}!=sequence||!owned_clipboard_on_current_thread(){return Ok(false);}
-    unsafe{EmptyClipboard()?;}names.publish(15)?;preferred.publish(format)?;Ok(true)
+    // Do not replace the object with HDROP alone: doing so discards formats
+    // requested by RDP and other remote clipboard transports.
+    unsafe{windows::Win32::System::Ole::OleFlushClipboard()?;}Ok(true)
 }
 pub fn selected_paths(view:&IShellView)->Result<Vec<PathBuf>>{
     let folder:IFolderView2=view.cast()?;let items:IShellItemArray=unsafe{folder.Items(SVGIO_SELECTION)?};
@@ -209,24 +231,87 @@ pub fn filesystem_selection(view:&IShellView)->Result<bool>{
     let items:IShellItemArray=unsafe{folder.Items(SVGIO_SELECTION)?};
     Ok(unsafe{items.GetAttributes(SIATTRIBFLAGS_AND,SFGAO_FILESYSTEM)?}.0&SFGAO_FILESYSTEM.0!=0)
 }
-fn item_path(item:&IShellItem)->Result<PathBuf>{
+pub(super) fn item_path(item:&IShellItem)->Result<PathBuf>{
     let value=unsafe{item.GetDisplayName(SIGDN_FILESYSPATH)?};let text=unsafe{value.to_string()};unsafe{CoTaskMemFree(Some(value.0.cast()));}Ok(text.map(PathBuf::from)?)
 }
-pub fn folder_path(view:&IShellView)->Result<PathBuf>{
+pub(super) fn paste_folder(view:&IShellView)->Result<Option<IShellItem>>{
     let folder:IFolderView2=view.cast()?;let persistent:IPersistFolder2=unsafe{folder.GetFolder()?};
-    let pidl=unsafe{persistent.GetCurFolder()?};let result=unsafe{SHCreateItemFromIDList::<IShellItem>(pidl)};unsafe{CoTaskMemFree(Some(pidl.cast()));}item_path(&result?)
+    let pidl=unsafe{persistent.GetCurFolder()?};
+    if pidl.is_null(){return Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)));}
+    let desktop=unsafe{ILGetSize(Some(pidl))}==2;
+    let result=if desktop{Ok(None)}else{unsafe{SHCreateItemFromIDList::<IShellItem>(pidl)}.map(Some)};
+    unsafe{CoTaskMemFree(Some(pidl.cast()));}result
+}
+pub fn folder_path(view:&IShellView)->Result<PathBuf>{
+    if let Some(item)=paste_folder(view)?{item_path(&item)}else{crate::shell::folder_services::user_desktop().ok_or_else(||invalid("Desktop folder unavailable"))}
 }
 pub fn filesystem_folder_path(view:&IShellView)->Result<Option<PathBuf>>{
-    let folder:IFolderView2=view.cast()?;let persistent:IPersistFolder2=unsafe{folder.GetFolder()?};
-    let pidl=unsafe{persistent.GetCurFolder()?};let result=unsafe{SHCreateItemFromIDList::<IShellItem>(pidl)};
-    unsafe{CoTaskMemFree(Some(pidl.cast()));}let item=result?;
+    let Some(item)=paste_folder(view)? else{return Ok(crate::shell::folder_services::user_desktop());};
     let attributes=unsafe{item.GetAttributes(windows::Win32::System::SystemServices::SFGAO_FOLDER|SFGAO_FILESYSTEM|windows::Win32::System::SystemServices::SFGAO_STREAM)?}.0;
     if attributes&(SFGAO_FILESYSTEM.0|windows::Win32::System::SystemServices::SFGAO_FOLDER.0)!=(SFGAO_FILESYSTEM.0|windows::Win32::System::SystemServices::SFGAO_FOLDER.0)
         ||attributes&windows::Win32::System::SystemServices::SFGAO_STREAM.0!=0{return Ok(None);}
     item_path(&item).map(Some)
 }
+fn move_intent(effect:u32)->bool{effect&7==2}
+fn same_cut_selection(a:&[PathBuf],b:&[PathBuf])->bool{
+    if a.len()!=b.len(){return false;}
+    if a==b{return true;}
+    let keys=|paths:&[PathBuf]|{let mut keys:Vec<_>=paths.iter().map(|p|completion_key(p)).collect();keys.sort_unstable();keys};
+    keys(a)==keys(b)
+}
 pub fn copy_view(view:&IShellView,owner:HWND,cut:bool)->Result<()>{
-    let paths=selected_paths(view)?;if paths.is_empty(){return Ok(());}copy_paths(owner,&paths,cut)
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    let paths = selected_paths(view)?;
+    if paths.is_empty() { return Ok(()); }
+    if !cut { return copy_paths(owner, &paths, false); }
+
+    // Keep the selected view's Shell formats (including its source identity).
+    // Publish MOVE before asking DefView to ghost the selection.
+    let data = match unsafe { view.GetItemObject(SVGIO_SELECTION) } {
+        Ok(data) if set_drop_effect(&data, true).is_ok() => data,
+        _ => file_data_object(owner, &paths, Some(true))?,
+    };
+    let folder = view.cast::<IShellFolderView>();
+    let window = unsafe { view.GetWindow() }.ok();
+    publish_view_cut(&data, sequence, || Ok(same_cut_selection(&selected_paths(view)?, &paths)), || {
+        let marked = folder.is_ok_and(|folder| {
+            let status = unsafe { (folder.vtable().SetClipboard)(folder.as_raw(), true.into()) };
+            status == windows::Win32::Foundation::S_OK
+        });
+        if let Some(hwnd) = window {
+            if !marked {
+                // ShellFolderView_SetClipboard specifies DWORD(-2) for a cut.
+                const CUT_TO_CLIPBOARD: u32 = -2i32 as u32;
+                unsafe { SHShellFolderView_Message(hwnd, SFVM_SETCLIPBOARD, LPARAM(CUT_TO_CLIPBOARD as isize)); }
+            }
+            use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE};
+            let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN) };
+        }
+    })
+}
+
+// OleIsCurrentClipboard returns S_FALSE for a different object. Preserve that
+// distinction: the generated Result<()> binding maps both success codes to Ok.
+#[link(name = "ole32")]
+unsafe extern "system" {
+    #[link_name = "OleIsCurrentClipboard"]
+    fn clipboard_object_status(object: *mut core::ffi::c_void) -> HRESULT;
+}
+
+fn publish_view_cut(
+    data: &windows::Win32::System::Com::IDataObject,
+    sequence: u32,
+    same_selection: impl Fn() -> Result<bool>,
+    mark: impl FnOnce(),
+) -> Result<()> {
+    if !same_selection()? || unsafe { GetClipboardSequenceNumber() } != sequence {
+        return Err(invalid(zsdesk_core::i18n::text("剪贴板已改变，请重新剪切")));
+    }
+    unsafe { windows::Win32::System::Ole::OleSetClipboard(data)?; }
+    if same_selection().unwrap_or(false) && unsafe { clipboard_object_status(data.as_raw()) } == windows::Win32::Foundation::S_OK {
+        mark();
+    }
+    Ok(())
 }
 pub fn paths_from_pidls(pidls:&[Vec<u8>])->Result<Vec<PathBuf>>{
     if pidls.len()>MAX_ITEMS{return Err(invalid("选择超过 10000 项"));}
@@ -244,7 +329,7 @@ fn clipboard_files()->Result<(Vec<PathBuf>,u32,u32)>{
 pub fn cut_clipboard_paths()->Result<Vec<PathBuf>>{
     if unsafe{IsClipboardFormatAvailable(15)}.is_err(){return Ok(Vec::new());}
     let (paths,effect,_)=clipboard_files()?;
-    Ok(if effect&2!=0{paths}else{Vec::new()})
+    Ok(if move_intent(effect){paths}else{Vec::new()})
 }
 fn clipboard_files_locked()->Result<(Vec<PathBuf>,u32,u32)>{
     let sequence=unsafe{GetClipboardSequenceNumber()};
@@ -265,7 +350,7 @@ fn clipboard_files_locked()->Result<(Vec<PathBuf>,u32,u32)>{
 
 /// Scan the bounded path list once. Repeated DragQueryFileW(index) rescans all
 /// preceding strings and becomes quadratic for large multi-file selections.
-fn parse_hdrop(bytes:&[u8])->Result<Vec<PathBuf>>{
+pub(crate) fn parse_hdrop(bytes:&[u8])->Result<Vec<PathBuf>>{
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::Globalization::{MultiByteToWideChar,CP_ACP,MB_ERR_INVALID_CHARS};
     if bytes.len()<22||bytes.len()>MAX_PATH_BYTES+22{return Err(invalid("剪贴板文件清单长度无效"));}
@@ -337,8 +422,25 @@ impl Drop for ReplySignal{fn drop(&mut self){let _=unsafe{CloseHandle(HANDLE(sel
 pub fn paste(owner:HWND,destination:&Path)->Result<()>{
     // An opened .zip reports its own file path; only its Shell folder can paste into it.
     if !destination.is_absolute()||!destination.is_dir(){return Err(invalid("目标文件夹无效"));}
-    let (paths,effect,sequence)=clipboard_files()?;let moving=effect&2!=0;
-    submit(owner,paths,Some(destination.into()),if moving{Operation::Move}else{Operation::Copy},Some(sequence))
+    if try_paste_files(owner,destination)?{return Ok(());}
+    // Providers may advertise both a path list and a virtual Shell payload.
+    // Delegate only before any filesystem job has been submitted.
+    let folder=crate::shell::folder_services::folder_for_path(destination)?;
+    let menu=super::menu::ShellMenu::for_folder_background(owner,&folder)?;
+    menu.populate_for_invoke(false)?;
+    menu.invoke_verb(owner,"paste",false)
+}
+pub fn try_paste_files(owner:HWND,destination:&Path)->Result<bool>{
+    if !has_filesystem_clipboard() || !destination.is_absolute() || !destination.is_dir(){return Ok(false);}
+    let sequence_before=unsafe{GetClipboardSequenceNumber()};
+    let (paths,effect,sequence)=match clipboard_files(){
+        Ok(packet)=>packet,
+        Err(e) if e.code()==HRESULT(0x80070057u32 as i32)&&has_shell_payload()&&unsafe{GetClipboardSequenceNumber()}==sequence_before=>return Ok(false),
+        Err(error)=>return Err(error),
+    };
+    if effect==4{return Ok(false);} // Preferred shell link.
+    submit(owner,paths,Some(destination.into()),if move_intent(effect){Operation::Move}else{Operation::Copy},Some(sequence))?;
+    Ok(true)
 }
 pub fn paste_view(view:&IShellView,owner:HWND)->Result<()>{paste(owner,&folder_path(view)?)}
 pub fn delete_view(view:&IShellView,owner:HWND,permanent:bool)->Result<()>{
@@ -507,13 +609,27 @@ impl ProgressState{
         self.cancelled|=is_cancelled(error);
         if self.failure.is_none()||self.failure.is_some_and(is_cancelled)&&!is_cancelled(error){self.failure=Some(error);}
     }
-    fn for_request(request:&Request)->Self{
-        let mut state=Self{new_folder:matches!(request.operation,Operation::NewFolder),
-            track_outputs:matches!(request.operation,Operation::Copy|Operation::Move|Operation::NewFolder),..Default::default()};
-        for path in &request.paths{
-            let exact=exact_completion_key(path);state.expected.insert(exact.clone());
-            state.aliases.entry(completion_key(path)).and_modify(|entry|{if entry.as_ref()!=Some(&exact){*entry=None;}}).or_insert(Some(exact));
-        }state
+    fn new(operation:Operation)->Self{
+        Self{new_folder:operation==Operation::NewFolder,
+            track_outputs:matches!(operation,Operation::Copy|Operation::Move|Operation::NewFolder),..Default::default()}
+    }
+    fn expect_source(&mut self,requested:&Path,shell_path:&Path){
+        // Bind before the operation: a moved or deleted source may no longer
+        // exist when Shell reports its long filesystem name to the callback.
+        let exact=exact_completion_key(shell_path);
+        self.expected.insert(exact.clone());
+        let mut alias=|path:&Path|{
+            self.aliases.entry(completion_key(path)).and_modify(|entry|{
+                if entry.as_ref()!=Some(&exact){*entry=None;}
+            }).or_insert_with(||Some(exact.clone()));
+        };
+        alias(shell_path);
+        if requested!=shell_path{alias(requested);}
+    }
+    #[cfg(test)]fn for_request(request:&Request)->Self{
+        let mut state=Self::new(request.operation);
+        for path in &request.paths{state.expect_source(path,path);}
+        state
     }
     fn record_completed(&mut self,path:&Path)->bool{
         let exact=exact_completion_key(path);
@@ -624,15 +740,20 @@ fn perform_inner(request:&Request,quiet:bool,cancel_before:bool)->Result<Outcome
         request.paths.iter().all(|path|path.parent().is_some_and(|parent|parent==destination||
             std::fs::canonicalize(parent).ok().zip(std::fs::canonicalize(destination).ok()).is_some_and(|(a,b)|a==b)))){flags|=FOF_RENAMEONCOLLISION;}
     unsafe{operation.SetOperationFlags(flags)?;}
-    let progress=Arc::new(Mutex::new(ProgressState::for_request(request)));
+    let mut state=ProgressState::new(request.operation);
+    let mut identities=Vec::with_capacity(request.paths.len());
+    for path in &request.paths{
+        let item:IShellItem=unsafe{SHCreateItemFromParsingName(PCWSTR(wide(path).as_ptr()),None)?};
+        let shell_path=item_path(&item).ok();
+        state.expect_source(path,shell_path.as_deref().unwrap_or(path));
+        identities.push(super::pidl::item_pidl(&item).ok_or_else(||invalid("无法创建文件标识"))?);
+    }
+    let progress=Arc::new(Mutex::new(state));
     let sink:IFileOperationProgressSink=Progress{state:progress.clone(),cancel_before}.into();
     let cookie=unsafe{operation.Advise(&sink)}?;
     struct Advisory<'a>{operation:&'a IFileOperation,cookie:u32}impl Drop for Advisory<'_>{fn drop(&mut self){let _=unsafe{self.operation.Unadvise(self.cookie)};}}let _advisory=Advisory{operation:&operation,cookie};
     let owner=HWND(request.owner as*mut _);
     if unsafe{IsWindow(Some(owner))}.as_bool()&&unsafe{GetWindowThreadProcessId(owner,None)}==request.thread{unsafe{operation.SetOwnerWindow(owner)?;}}
-    let mut identities=Vec::with_capacity(request.paths.len());
-    for path in &request.paths{let item:IShellItem=unsafe{SHCreateItemFromParsingName(PCWSTR(wide(path).as_ptr()),None)?};
-        identities.push(super::pidl::item_pidl(&item).ok_or_else(||invalid("无法创建文件标识"))?);}
     let pointers=identities.iter().map(|pidl|pidl.as_ptr().cast::<ITEMIDLIST>()).collect::<Vec<_>>();
     let items=if pointers.is_empty(){None}else{Some(unsafe{SHCreateShellItemArrayFromIDLists(&pointers)?})};
     match request.operation{

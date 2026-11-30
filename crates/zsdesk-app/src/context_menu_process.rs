@@ -12,6 +12,8 @@ use zsdesk_windows::shell::menu::{ContextMenuOptions,MenuInterceptions,MenuOutco
 use zsdesk_core::model::explorer::ShellViewState;
 #[path="context_menu_background.rs"]mod background_view;
 #[path="context_menu_child.rs"]mod child;
+#[path="context_menu_common.rs"]mod common;
+#[path="context_menu_prewarm.rs"]pub(crate) mod prewarm;
 use child::OwnedChild as Child;
 
 const MAX_REQUEST:u64=16*1024*1024;
@@ -20,9 +22,9 @@ const MAX_ITEMS:usize=8192;
 const WORKER_MEMORY_LIMIT:usize=512*1024*1024;
 static SERIAL:AtomicU64=AtomicU64::new(1);
 static RETIRING:Mutex<Vec<RetiredChild>>=Mutex::new(Vec::new());
-const IDLE_TIMEOUT:Duration=Duration::from_secs(300);
+const IDLE_TIMEOUT:Duration=Duration::from_secs(30);
 const MAX_SESSION_REQUESTS:u32=32;
-const MAX_IDLE_WORKERS:usize=4;
+const MAX_IDLE_WORKERS:usize=1;
 static IDLE:Mutex<Vec<IdleWorker>>=Mutex::new(Vec::new());
 static DIAGNOSTICS_LOCK:Mutex<()>=Mutex::new(());
 static PREPARING:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
@@ -32,19 +34,19 @@ impl Origin {fn capture()->Self{let thread=unsafe{windows::Win32::System::Thread
     thread,desktop:unsafe{GetThreadDesktop(thread)}as usize,started:Instant::now(),counter:monotonic_us(),layout:None,view_context:None,
     #[cfg(test)]probe:std::env::var("ZSDESK_MENU_TEST_PROBE").ok()}}}
 
-struct EventSet { request:usize,status:usize,decision:usize,cancel:usize }
+struct EventSet { request:usize,status:usize,decision:usize,cancel:usize,dismiss:usize }
 impl EventSet {
-    fn names(session:&str)->[String;4] { ["request","status","decision","cancel"].map(|part|format!("Local\\ZSDesk.Menu.{session}.{part}")) }
+    fn names(session:&str)->[String;5] { ["request","status","decision","cancel","dismiss"].map(|part|format!("Local\\ZSDesk.Menu.{session}.{part}")) }
     fn create(session:&str)->Result<Self> {
         use windows::Win32::System::Threading::CreateEventW;
         let mut handles=Vec::new();
         for (index,name) in Self::names(session).iter().enumerate() {
-            match unsafe{CreateEventW(None,index==3,false,PCWSTR(wide(name).as_ptr()))} {
+            match unsafe{CreateEventW(None,index>=3,false,PCWSTR(wide(name).as_ptr()))} {
                 Ok(handle)=>handles.push(handle.0 as usize),
                 Err(error)=>{for handle in handles{let _=unsafe{CloseHandle(HANDLE(handle as*mut _))};}return Err(error.into());}
             }
         }
-        Ok(Self{request:handles[0],status:handles[1],decision:handles[2],cancel:handles[3]})
+        Ok(Self{request:handles[0],status:handles[1],decision:handles[2],cancel:handles[3],dismiss:handles[4]})
     }
     fn open(session:&str)->Result<Self> {
         use windows::Win32::System::Threading::{OpenEventW,SYNCHRONIZATION_ACCESS_RIGHTS};
@@ -55,13 +57,13 @@ impl EventSet {
                 Err(error)=>{for handle in handles{let _=unsafe{CloseHandle(HANDLE(handle as*mut _))};}return Err(error.into());}
             }
         }
-        Ok(Self{request:handles[0],status:handles[1],decision:handles[2],cancel:handles[3]})
+        Ok(Self{request:handles[0],status:handles[1],decision:handles[2],cancel:handles[3],dismiss:handles[4]})
     }
     fn signal(handle:usize){let _=unsafe{windows::Win32::System::Threading::SetEvent(HANDLE(handle as*mut _))};}
     fn signaled(handle:usize)->bool{unsafe{windows::Win32::System::Threading::WaitForSingleObject(HANDLE(handle as*mut _),0)}.0==0}
-    fn reset(&self){for handle in [self.request,self.status,self.decision,self.cancel]{let _=unsafe{windows::Win32::System::Threading::ResetEvent(HANDLE(handle as*mut _))};}}
+    fn reset(&self){for handle in [self.request,self.status,self.decision,self.cancel,self.dismiss]{let _=unsafe{windows::Win32::System::Threading::ResetEvent(HANDLE(handle as*mut _))};}}
 }
-impl Drop for EventSet{fn drop(&mut self){for handle in [self.request,self.status,self.decision,self.cancel]{let _=unsafe{CloseHandle(HANDLE(handle as*mut _))};}}}
+impl Drop for EventSet{fn drop(&mut self){for handle in [self.request,self.status,self.decision,self.cancel,self.dismiss]{let _=unsafe{CloseHandle(HANDLE(handle as*mut _))};}}}
 
 #[link(name="user32")]unsafe extern "system"{
     #[link_name="MsgWaitForMultipleObjectsEx"]
@@ -85,6 +87,34 @@ fn monotonic_us()->u64{
 }
 fn micros(duration:Duration)->u64{duration.as_micros().min(u64::MAX as u128)as u64}
 
+#[derive(Clone,Copy)]
+struct MenuOwner { window:isize,thread:u32,process:u32 }
+impl MenuOwner {
+    fn capture(window:HWND)->Self{
+        let mut process=0;
+        let thread=unsafe{GetWindowThreadProcessId(window,Some(&mut process))};
+        Self{window:window.0 as isize,thread,process}
+    }
+    fn alive(self)->bool{
+        let live=Self::capture(HWND(self.window as *mut _));
+        self.thread!=0 && live.thread==self.thread && live.process==self.process
+    }
+}
+impl MenuOwner {
+    fn visible_explorer(self)->bool{
+        let window=HWND(self.window as *mut _);
+        if !self.alive() || !unsafe{IsWindowVisible(window)}.as_bool() || unsafe{IsIconic(window)}.as_bool(){return false;}
+        let mut name=[0u16;64];
+        let length=unsafe{GetClassNameW(window,&mut name)}.max(0) as usize;
+        name[..length].iter().copied().eq("ZSDesk.Native.Explorer".encode_utf16())
+    }
+    fn retain_idle(self,private_runtime:bool)->bool{
+        private_runtime || (zsdesk_windows::theme::windows10_shell(zsdesk_windows::theme::os_build()) && self.visible_explorer())
+    }
+    fn still_active(self)->bool{
+        if zsdesk_windows::theme::windows10_shell(zsdesk_windows::theme::os_build()){self.visible_explorer()}else{self.alive()}
+    }
+}
 struct IdleWorker {
     child:Option<Child>,job:Option<usize>,workspace:PathBuf,session:String,token:String,events:Option<EventSet>,
     count:u32,created:u64,last_used:Instant,desktop:usize,thread:u32,
@@ -92,6 +122,13 @@ struct IdleWorker {
     /// file operations own the process lifetime: it exits by itself and is
     /// never terminated on retirement.
     committed:bool,
+    native_owner:Option<MenuOwner>,
+    prepared_drawn:bool,
+}
+impl IdleWorker {
+    fn within_lifetime(&self,margin:Duration)->bool{
+        match self.native_owner{Some(owner)=>owner.still_active(),None=>self.last_used.elapsed()<IDLE_TIMEOUT.saturating_sub(margin)}
+    }
 }
 impl Drop for IdleWorker {fn drop(&mut self){
     let Some(child)=self.child.take()else{return;};
@@ -111,13 +148,13 @@ fn start_reaper(){
         loop{
             let pending=collect_workers();let idle=!IDLE.lock().unwrap_or_else(|e|e.into_inner()).is_empty();
             if pending==0&&!idle{break;}
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(if pending==0{1000}else{100}));
         }
         REAPING.store(false,Ordering::Release);
         if !IDLE.lock().unwrap_or_else(|e|e.into_inner()).is_empty()||!RETIRING.lock().unwrap_or_else(|e|e.into_inner()).is_empty(){start_reaper();}
     }).is_err(){REAPING.store(false,Ordering::Release);}
 }
-pub fn shutdown_idle_worker(){let idle=std::mem::take(&mut*IDLE.lock().unwrap_or_else(|error|error.into_inner()));drop(idle);}
+pub fn shutdown_idle_worker(){prewarm::interrupt();let idle=std::mem::take(&mut*IDLE.lock().unwrap_or_else(|error|error.into_inner()));drop(idle);}
 pub fn shutdown_idle_worker_for_thread(){
     let thread=unsafe{windows::Win32::System::Threading::GetCurrentThreadId()};
     let idle={let mut pool=IDLE.lock().unwrap_or_else(|error|error.into_inner());pool.iter().position(|idle|idle.thread==thread).map(|index|pool.swap_remove(index))};drop(idle);
@@ -127,15 +164,19 @@ pub fn idle_worker_diagnostics()->serde_json::Value{
     serde_json::Value::Array(idle.iter().map(|idle|serde_json::json!({"pid":idle.child.as_ref().map(Child::id),"created":idle.created,
         "identity_verified":idle.child.as_ref().is_some_and(|child|created(child.id())==Some(idle.created)),
         "owner_thread":idle.thread,"idle_milliseconds":micros(idle.last_used.elapsed())/1000,
-        "idle_limit_milliseconds":IDLE_TIMEOUT.as_millis()as u64,"requests":idle.count,"request_limit":MAX_SESSION_REQUESTS})).collect())
+        "owner_window_lifetime":idle.native_owner.is_some(),"idle_limit_milliseconds":idle.native_owner.is_none().then_some(IDLE_TIMEOUT.as_millis()as u64),"requests":idle.count,"request_limit":MAX_SESSION_REQUESTS})).collect())
 }
 fn retire_expired_idle(){
     let retired={let mut idle=IDLE.lock().unwrap_or_else(|error|error.into_inner());let mut retired=Vec::new();let mut index=0;
-        while index<idle.len(){let expired=idle[index].last_used.elapsed()>=IDLE_TIMEOUT||idle[index].child.as_mut().is_none_or(|child|child.try_wait().ok().flatten().is_some());
+        while index<idle.len(){let expired=!idle[index].within_lifetime(Duration::ZERO)||idle[index].child.as_mut().is_none_or(|child|child.try_wait().ok().flatten().is_some());
             if expired{retired.push(idle.swap_remove(index));}else{index+=1;}}retired};drop(retired);
 }
 pub fn pending_workers()->usize{
-    collect_workers()+PREPARING.load(Ordering::Acquire)+usize::from(REAPING.load(Ordering::Acquire))
+    let retiring=collect_workers();
+    // A parked worker needs no host-loop polling. Still drain the reaper on
+    // shutdown: it may be finishing workspace cleanup after removing the child.
+    let draining=REAPING.load(Ordering::Acquire)&&IDLE.lock().unwrap_or_else(|e|e.into_inner()).is_empty();
+    retiring+PREPARING.load(Ordering::Acquire)+usize::from(draining)+usize::from(prewarm::running())
 }
 fn collect_workers()->usize{
     retire_expired_idle();let mut finished=Vec::new();
@@ -159,7 +200,12 @@ pub fn diagnostics_directory()->PathBuf{
 }
 pub fn read_recent_diagnostics()->serde_json::Value{
     let root=diagnostics_directory();serde_json::json!({"current":read_small::<serde_json::Value>(&root.join("menu-diagnostics.current.json"),128*1024).ok(),
-        "previous":read_small::<serde_json::Value>(&root.join("menu-diagnostics.previous.json"),128*1024).ok(),"idle_workers":idle_worker_diagnostics()})
+    "previous":read_small::<serde_json::Value>(&root.join("menu-diagnostics.previous.json"),128*1024).ok(),
+    "last_crash":read_small::<serde_json::Value>(&root.join("menu-last-crash.json"),128*1024).ok(),"idle_workers":idle_worker_diagnostics()})
+}
+// A subsequent successful right-click must not overwrite the latest crash.
+fn save_crash(root:&Path,exit:Option<i32>,value:&serde_json::Value)->bool{
+    exit.is_some_and(|code|code!=0)&&write(&root.join("menu-last-crash.json"),value).is_ok()
 }
 fn retain_retired_fault(worker:&RetiredChild,exit:Option<i32>){
     let _guard=DIAGNOSTICS_LOCK.lock().unwrap_or_else(|error|error.into_inner());
@@ -172,6 +218,7 @@ fn retain_retired_fault(worker:&RetiredChild,exit:Option<i32>){
         "phase":status.as_ref().map(|status|status.phase.as_str()).unwrap_or("retiring"),"worker_exit_code":exit,"worker_exit_hex":exit.map(|code|format!("0x{:08X}",code as u32)),
         "committed":worker.committed,"timing":status.as_ref().map(|status|&status.timing),"native_menu":status.as_ref().map(|status|&status.native_menu),"fault":read_small::<serde_json::Value>(&worker.workspace.join("fault.json"),16384).ok(),
         "error":"系统扩展菜单进程在请求完成后异常退出","stderr":redacted_error(&worker_stderr(&worker.workspace))});
+    save_crash(root,exit,&value);
     if let Some(old)=old{let _=write(&root.join("menu-diagnostics.previous.json"),&old);}let _=write(&current,&value);
 }
 fn redacted_error(value:&str)->String{
@@ -188,7 +235,10 @@ fn redacted_error(value:&str)->String{
 }
 #[link(name="user32")]unsafe extern "system"{fn GetThreadDesktop(thread:u32)->*mut core::ffi::c_void;}
 #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
-pub enum Mode{More,Properties,Open,Paste,Background,New,CatalogSelection,CatalogBackground}
+pub enum Mode{More,Properties,Open,Paste,PasteBackground,Background,New,CatalogSelection,CatalogBackground,PrepareSelection,PrepareBackground}
+impl Mode {
+    fn prewarm(self)->bool { matches!(self,Self::PrepareSelection|Self::PrepareBackground) }
+}
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
 pub struct MenuViewContext{
     pub folder:Option<Vec<u8>>,
@@ -201,6 +251,7 @@ struct Request{
     token:String,parent:u32,parent_created:u64,owner:isize,point:[i32;2],pidls:Vec<Vec<u8>>,folder:Option<PathBuf>,
     #[serde(default)]session:String,
     #[serde(default)]ordinal:u32,
+    #[serde(default)]english:Option<bool>,
     options:ContextMenuOptions,rename:bool,open:bool,mode:Mode,extended:bool,
     #[serde(default)]file_actions:bool,
     #[serde(default)]layout:Option<ShellViewState>,
@@ -299,12 +350,21 @@ fn read_small<T:serde::de::DeserializeOwned>(path:&Path,limit:u64)->Result<T>{
     let mut bytes=Vec::new();fs::File::open(path)?.take(limit+1).read_to_end(&mut bytes)?;ensure!(bytes.len()as u64<=limit,"菜单协议文件过大");Ok(serde_json::from_slice(&bytes)?)
 }
 fn worker_stderr(workspace:&Path)->String{
+    use std::io::{Seek,SeekFrom};
     let path=workspace.join("worker.stderr.log");
     let Ok(metadata)=fs::symlink_metadata(&path)else{return String::new();};
     if !metadata.is_file()||metadata.file_attributes()&0x400!=0{return String::new();}
-    let mut bytes=Vec::new();
-    if fs::File::open(path).and_then(|file|file.take(4096).read_to_end(&mut bytes)).is_err(){return String::new();}
-    String::from_utf8_lossy(&bytes).trim().to_owned()
+    let mut bytes=Vec::new();let mut skipped=false;
+    let read=(||->std::io::Result<()>{
+        let mut file=fs::File::open(path)?;let start=file.metadata()?.len().saturating_sub(4096);skipped=start!=0;
+        file.seek(SeekFrom::Start(start))?;file.take(4096).read_to_end(&mut bytes)?;Ok(())
+    })();
+    if read.is_err(){return String::new();}
+    // A reused worker keeps appending. Preserve its latest complete lines, and
+    // discard a cut leading line so a truncated path cannot evade redaction.
+    let bytes=if skipped{let Some(end)=bytes.iter().position(|b|*b==b'\n')else{return String::new();};&bytes[end+1..]}else{&bytes[..]};
+    let text=String::from_utf8_lossy(bytes);let mut lines=text.lines().rev().take(24).collect::<Vec<_>>();lines.reverse();
+    lines.join("\n").trim().to_owned()
 }
 fn valid_pidl(bytes:&[u8])->bool{
     if bytes.len()<2||bytes.len()>65536{return false;}
@@ -320,13 +380,18 @@ fn validate(request:&Request)->Result<()>{
     ensure!(request.pidls.len()<=MAX_ITEMS&&request.pidls.iter().all(|pidl|valid_pidl(pidl)),"菜单选择数据无效或过多");
     ensure!(request.pidls.iter().map(Vec::len).sum::<usize>()<=3*1024*1024,"菜单选择标识总量过大");
     ensure!(!request.pidls.is_empty()||request.folder.is_some(),"没有可用的系统菜单目标");
-    ensure!(!matches!(request.mode,Mode::Background|Mode::New|Mode::CatalogBackground)||request.pidls.len()==1,"背景菜单需要一个文件夹标识");
+    if request.mode.prewarm(){
+        ensure!(request.pidls.len()==1 &&
+            !request.options.quick_first && !request.extended,"无效的原生预热请求");
+    }
+    ensure!(!matches!(request.mode,Mode::Background|Mode::New|Mode::CatalogBackground|Mode::PasteBackground)||request.pidls.len()==1,"背景菜单需要一个文件夹标识");
     ensure!(request.folder.as_ref().is_none_or(|folder|folder.is_absolute()),"菜单目录必须是绝对路径");
     if let Some(context)=&request.view_context{ensure!(context.folder.as_ref().is_none_or(|pidl|valid_pidl(pidl)),"菜单源文件夹标识无效");}
     for keys in [&request.options.hidden_verbs,&request.options.shown_verbs]{ensure!(keys.len()<=1024&&keys.iter().all(|verb|verb.len()<=512&&!verb.contains('\0')),"菜单设置无效");}
     if let Some(layout)=&request.layout {
-        ensure!(matches!(request.mode,Mode::Background|Mode::New|Mode::CatalogBackground|Mode::More|Mode::CatalogSelection)&&(1..=8).contains(&layout.mode)&&(8..=512).contains(&layout.icon_size)
-            &&layout.sort_columns.len()<=64&&layout.columns.is_empty()&&layout.selected.is_empty()&&layout.focused.is_none()&&layout.first_visible.is_none(),"背景视图设置无效");
+        let allows_columns = matches!(request.mode, Mode::Background | Mode::New | Mode::CatalogBackground);
+        ensure!(matches!(request.mode, Mode::More | Mode::CatalogSelection) || allows_columns, "背景视图设置无效");
+        ensure!((allows_columns || layout.columns.is_empty()) && zsdesk_windows::shell::valid_menu_layout(layout), "背景视图设置无效");
     }
     Ok(())
 }
@@ -352,7 +417,7 @@ pub struct Client{
     /// The reused process already executed a command for an earlier request.
     inherited_commit:bool,
     last_validation:u64,committed:bool,complete:bool,status_dirty:bool,last_status:Option<Status>,timing:MenuTimings,
-    mode:Mode,item_count:usize,owner_class:String,diagnostic_written:bool,
+    mode:Mode,item_count:usize,owner_class:String,owner:MenuOwner,diagnostic_written:bool,
 }
 impl Client{
     pub fn spawn(owner:HWND,point:POINT,pidls:Vec<Vec<u8>>,folder:Option<PathBuf>,options:ContextMenuOptions,intercept:MenuInterceptions,mode:Mode)->Result<Self>{
@@ -370,6 +435,13 @@ impl Client{
         Self::spawn_at(owner,point,pidls,folder,options,intercept,mode,extended,origin)
     }
     fn spawn_at(owner:HWND,point:POINT,pidls:Vec<Vec<u8>>,folder:Option<PathBuf>,options:ContextMenuOptions,intercept:MenuInterceptions,mode:Mode,extended:bool,origin:Origin)->Result<Self>{
+        // Keep worker selection and its lifetime policy on the effective OS presentation.
+        let mut options=zsdesk_windows::shell::menu::resolve_presentation(options);
+        if extended && !origin.view_context.as_ref().is_some_and(|context|context.keyboard&&context.f10){
+            options.modern=false;
+            options.drawn=false;
+        }
+        if !mode.prewarm(){prewarm::interrupt();}
         let started=origin.started;let started_counter=origin.counter;
         let root=diagnostics_directory();ensure!(root.is_absolute(),"菜单缓存目录必须是绝对路径");fs::create_dir_all(&root)?;
         let parent_created=created(std::process::id()).context("无法核对菜单父进程")?;
@@ -380,13 +452,18 @@ impl Client{
         for _ in 0..MAX_IDLE_WORKERS{
             let cached={let mut pool=IDLE.lock().unwrap_or_else(|error|error.into_inner());
                 let compatible=|idle:&IdleWorker|idle.desktop==desktop&&idle.workspace.parent()==Some(root.as_path())&&idle.count<MAX_SESSION_REQUESTS
-                    &&idle.last_used.elapsed()<IDLE_TIMEOUT.saturating_sub(Duration::from_secs(2));
+                    &&idle.within_lifetime(Duration::from_secs(2));
                 // The child retains its own STA; changing the parent window
                 // sends a fresh serialized request, never a COM interface.
-                let index=pool.iter().position(|idle|idle.thread==thread&&compatible(idle))
+                let style_matches=|idle:&IdleWorker| compatible(idle) && idle.prepared_drawn == options.drawn;
+                let index=pool.iter().position(|idle|idle.thread==thread && style_matches(idle))
+                    .or_else(||pool.iter().position(style_matches))
                     .or_else(||pool.iter().position(compatible));
                 index.map(|index|pool.swap_remove(index))};
             let Some(idle)=cached else{break;};
+            // Switching styles must not lend a parked native STA (and any
+            // resources it already owns) to an on-demand drawn session.
+            if idle.prepared_drawn != options.drawn {drop(idle);break;}
             let valid=idle.child.as_ref().is_some_and(|child|created(child.id())==Some(idle.created))
                 &&read_small::<Status>(&idle.workspace.join("status.json"),MAX_STATUS).is_ok_and(|status|
                     status.phase=="idle"&&status.reusable&&status.token==idle.token&&idle.child.as_ref().is_some_and(|child|status.pid==child.id()));
@@ -405,7 +482,7 @@ impl Client{
         let item_count=pidls.len();
         let mut owner_name=[0u16;128];let owner_length=unsafe{GetClassNameW(owner,&mut owner_name)}.max(0)as usize;
         let owner_class=String::from_utf16_lossy(&owner_name[..owner_length]);
-        let request=Request{token:token.clone(),session:session.clone(),ordinal,parent:std::process::id(),parent_created,owner:owner.0 as isize,
+        let request=Request{english:Some(zsdesk_core::i18n::is_english()),token:token.clone(),session:session.clone(),ordinal,parent:std::process::id(),parent_created,owner:owner.0 as isize,
             point:[point.x,point.y],pidls,folder,options,rename:intercept.rename,open:intercept.open,file_actions:intercept.file_actions,mode,extended,layout:origin.layout,view_context:origin.view_context,
             #[cfg(test)]probe:origin.probe,};
         let write_started=Instant::now();
@@ -436,9 +513,9 @@ impl Client{
         }else{child_created};
         // COM activation starts only after assignment to the bounded Job.
         EventSet::signal(events.request);
-        if let Some(child)=&child{let _=unsafe{AllowSetForegroundWindow(child.id())};}
+        if !mode.prewarm(){if let Some(child)=&child{let _=unsafe{AllowSetForegroundWindow(child.id())};}}
         Ok(Self{child,job,workspace,token,session,events:Some(events),child_created:identity,ordinal,thread,desktop,started,started_counter,inherited_commit,
-            last_validation:0,committed:false,complete:false,status_dirty:true,last_status:None,timing,mode,item_count,owner_class,diagnostic_written:false})
+            last_validation:0,committed:false,complete:false,status_dirty:true,last_status:None,timing,mode,item_count,owner_class,owner:MenuOwner::capture(owner),diagnostic_written:false})
     }
     pub fn pid(&self)->Option<u32>{self.child.as_ref().map(Child::id)}
     pub fn timings(&self)->Option<(u64,u64)>{self.last_status.as_ref().map(|status|(status.bind_microseconds,status.populate_microseconds))}
@@ -476,8 +553,8 @@ impl Client{
             }
         }
     }
-    fn record(&mut self,exit:Option<i32>,error:Option<&str>){
-        if self.diagnostic_written{return;}self.diagnostic_written=true;
+    fn record(&mut self,exit:Option<i32>,error:Option<&str>)->bool{
+        if self.diagnostic_written{return false;}self.diagnostic_written=true;
         let _guard=DIAGNOSTICS_LOCK.lock().unwrap_or_else(|error|error.into_inner());
         let root=self.workspace.parent().unwrap_or(Path::new("."));
         let value=serde_json::json!({"schema":"ZSDesk.MenuDiagnostics.v1","timestamp_unix_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|time|time.as_millis()as u64),
@@ -488,9 +565,12 @@ impl Client{
             "bind_microseconds":self.last_status.as_ref().map(|status|status.bind_microseconds),"populate_microseconds":self.last_status.as_ref().map(|status|status.populate_microseconds),
             "timing":self.timing,"native_menu":self.last_status.as_ref().map(|status|&status.native_menu),"fault":read_small::<serde_json::Value>(&self.workspace.join("fault.json"),16384).ok(),
             "error":error.map(redacted_error),"stderr":redacted_error(&worker_stderr(&self.workspace))});
+        let crash_saved=save_crash(root,exit,&value);
+        if self.mode.prewarm(){let _=write(&root.join("menu-prewarm.json"),&value);return crash_saved;}
         let current=root.join("menu-diagnostics.current.json");let previous=root.join("menu-diagnostics.previous.json");
         if let Ok(old)=read_small::<serde_json::Value>(&current,128*1024){let _=write(&previous,&old);}
         let _=write(&current,&value);
+        crash_saved
     }
     pub fn poll(&mut self,before:&mut dyn FnMut(bool)->bool)->Option<Result<MenuOutcome>>{
         if self.complete{return None;}
@@ -512,20 +592,52 @@ impl Client{
         }
         if let Some(exit)=self.child.as_mut().and_then(|child|child.try_wait().ok().flatten()){
             self.read_status();self.complete=true;
-            let error=if !exit.success(){Some(format!("系统扩展菜单异常退出（{exit}，0x{:08X}）；文件管理窗口可继续使用，诊断已保留",exit.code().unwrap_or_default()as u32))}
-                else if let Some(status)=self.last_status.as_ref().filter(|status|matches!(status.phase.as_str(),"done"|"idle")){status.error.clone()}
+            if !exit.success(){
+                let code=exit.code();
+                let detail=match code{
+                    Some(c) if c as u32==0xc0000005=>"右键菜单进程发生内存访问冲突（0xC0000005）".to_owned(),
+                    Some(c)=>format!("右键菜单进程异常退出（0x{:08X}）",c as u32),
+                    None=>"右键菜单进程异常退出".to_owned(),
+                };
+                let saved=self.record(code,Some(&detail));
+                let detail=if saved{format!("{detail}；已保存本次故障记录")}else{detail};
+                return Some(Err(MenuFailure{phase:self.last_status.as_ref().map(|s|s.phase.clone()).unwrap_or_else(||"launch".into()),
+                    code,detail,invoked:self.committed}.into()));
+            }
+            let error=if let Some(status)=self.last_status.as_ref().filter(|status|matches!(status.phase.as_str(),"done"|"idle")){status.error.clone()}
                 else{Some("系统扩展菜单未返回完整结果，请重试".into())};
             self.record(exit.code(),error.as_deref());
             return Some(match error{Some(error)=>Err(self.last_status.as_ref().filter(|status|status.error.is_some()).map_or_else(||anyhow::anyhow!(error),worker_failure)),None=>Ok(self.last_status.as_ref().and_then(|status|status.outcome).unwrap_or(MenuOutcome::Dismissed))});
         }
         let showing=self.timing.parent_to_menu_microseconds.is_some();
-        if !self.committed&&!showing&&self.started.elapsed()>Duration::from_secs(30){
+        let preparation_limit=if matches!(self.mode,Mode::CatalogSelection|Mode::CatalogBackground){30}else{10};
+        if !self.committed&&!showing&&self.started.elapsed()>Duration::from_secs(preparation_limit){
             self.complete=true;self.cancel();let message="系统扩展菜单加载超时；文件管理窗口仍可使用，诊断已保留";
             self.record(None,Some(message));return Some(Err(anyhow::anyhow!(message)));
         }
         None
     }
     pub fn cancel(&mut self){if let Some(events)=&self.events{EventSet::signal(events.cancel);EventSet::signal(events.request);}}
+    /// Withdraw just this request. Only an idle acknowledgement without pending UI
+    /// or clipboard ownership can return the worker to the pool.
+    pub(crate) fn finish_dismissal(&mut self){
+        if self.committed || !self.owner.alive(){self.cancel();return;}
+        let Some(events)=&self.events else{return;};
+        EventSet::signal(events.dismiss);
+        if let Some(status)=&self.last_status{
+            let hwnd=HWND(status.window as *mut _);
+            let mut pid=0;
+            if unsafe{GetWindowThreadProcessId(hwnd,Some(&mut pid))}!=0 && self.pid()==Some(pid){
+                let _=unsafe{PostMessageW(Some(hwnd),DISMISS_REQUEST,WPARAM(0),LPARAM(0))};
+            }
+        }
+        let until=Instant::now()+Duration::from_millis(800);
+        while Instant::now()<until{
+            if self.poll(&mut |_|false).is_some(){return;}
+            self.wait_for_progress(15);
+        }
+        self.cancel();
+    }
 }
 impl Drop for Client{fn drop(&mut self){
     // A worker that executed a command may serve the next menu: the worker
@@ -538,7 +650,9 @@ impl Drop for Client{fn drop(&mut self){
         &&self.child.as_mut().is_some_and(|child|child.try_wait().ok().flatten().is_none()&&created(child.id())==Some(self.child_created));
     if reusable{
         let idle=IdleWorker{child:self.child.take(),job:self.job.take(),workspace:self.workspace.clone(),session:self.session.clone(),token:self.token.clone(),
-            events:self.events.take(),count:self.ordinal,created:self.child_created,last_used:Instant::now(),desktop:self.desktop,thread:self.thread,committed};
+            events:self.events.take(),count:self.ordinal,created:self.child_created,last_used:Instant::now(),desktop:self.desktop,thread:self.thread,committed,
+            prepared_drawn:self.last_status.as_ref().is_some_and(|s|s.native_menu["drawn_renderer_ready"]==true),
+            native_owner:self.owner.retain_idle(self.last_status.as_ref().is_some_and(|s|s.native_menu["runtime_initializations"].as_u64().unwrap_or(0)>0)).then_some(self.owner)};
         let retired={let mut pool=IDLE.lock().unwrap_or_else(|error|error.into_inner());let old=pool.iter().position(|worker|worker.thread==self.thread).map(|index|pool.swap_remove(index));
             let evicted=if pool.len()>=MAX_IDLE_WORKERS{Some(pool.remove(0))}else{None};pool.push(idle);(old,evicted)};drop(retired);start_reaper();return;
     }
@@ -566,7 +680,14 @@ pub struct AsyncClient {
     events:std::sync::mpsc::Receiver<AsyncEvent>,
     cancel:std::sync::Arc<std::sync::atomic::AtomicBool>,
     pid:std::sync::Arc<std::sync::atomic::AtomicU32>,complete:bool,
+    showing:std::sync::Arc<std::sync::atomic::AtomicBool>,
+    owner:isize,returned:Option<std::sync::mpsc::Receiver<()>>,
     layout:Option<ShellViewState>,
+}
+// A follow-up on the same window can reuse its closing worker. Only the protocol
+// thread waits for the old transaction, never the foreground window procedure.
+thread_local! {
+    static DISMISSING:std::cell::RefCell<Option<(isize,std::sync::mpsc::Receiver<()>)>>=const{std::cell::RefCell::new(None)};
 }
 impl AsyncClient {
     pub fn spawn(owner:HWND,point:POINT,pidls:Vec<Vec<u8>>,folder:Option<PathBuf>,options:ContextMenuOptions,intercept:MenuInterceptions,mode:Mode)->Result<Self>{
@@ -585,15 +706,20 @@ impl AsyncClient {
         let active=Active;
         let mut origin=Origin::capture();origin.layout=layout;origin.view_context=view_context;let owner=owner.0 as isize;let coordinates=(point.x,point.y);
         let (sender,events)=mpsc::sync_channel(4);let cancel=Arc::new(AtomicBool::new(false));let pid=Arc::new(AtomicU32::new(0));
+        let showing=Arc::new(AtomicBool::new(false));let shown=showing.clone();
         let stop=cancel.clone();let process=pid.clone();
+        let prior=DISMISSING.with(|slot|slot.borrow_mut().take_if(|(window,_)|*window==owner));
+        let (return_guard,returned)=mpsc::channel::<()>();
         std::thread::Builder::new().name("zsdesk-menu-protocol".into()).spawn(move||{
             let _active=active;
+            let _return_guard=return_guard;
+            if let Some((_,previous))=prior{let _=previous.recv_timeout(Duration::from_millis(250));}
             if stop.load(Ordering::Acquire){return;}
             let client=Client::spawn_at(HWND(owner as *mut _),POINT{x:coordinates.0,y:coordinates.1},pidls,folder,options,intercept,mode,extended,origin);
             let mut client=match client{Ok(client)=>client,Err(error)=>{let _=sender.try_send(AsyncEvent::Finished(Err(error),None,Vec::new(),Vec::new()));notify_owner(owner);return;}};
             process.store(client.pid().unwrap_or(0),Ordering::Release);
             loop {
-                if stop.load(Ordering::Acquire){client.cancel();break;}
+                if stop.load(Ordering::Acquire){client.finish_dismissal();break;}
                 let result=client.poll(&mut|before|{
                     let (answer,receive)=mpsc::sync_channel(1);
                     if sender.try_send(AsyncEvent::Validate{before,answer}).is_err(){return false;}
@@ -608,12 +734,20 @@ impl AsyncClient {
                         }
                     }
                 });
-                if let Some(result)=result {let layout=client.last_status.as_ref().and_then(|status|status.layout.clone());let created=client.last_status.as_ref().map(|status|status.created.clone()).unwrap_or_default();let catalog=client.last_status.as_ref().map(|status|status.catalog.clone()).unwrap_or_default();let _=sender.try_send(AsyncEvent::Finished(result,layout,created,catalog));notify_owner(owner);break;}
+                shown.store(client.timing.parent_to_menu_microseconds.is_some(),Ordering::Release);
+                if let Some(result)=result {
+                    let layout=client.last_status.as_ref().and_then(|status|status.layout.clone());
+                    let created=client.created_items();
+                    let catalog=client.last_status.as_mut().map(|s|std::mem::take(&mut s.catalog)).unwrap_or_default();
+                    drop(client);
+                    let _=sender.try_send(AsyncEvent::Finished(result,layout,created,catalog));notify_owner(owner);break;
+                }
                 client.wait_for_progress(20);
             }
         }).context("无法启动菜单通信线程")?;
-        Ok(Self{events,cancel,pid,complete:false,layout:None,created:Vec::new(),catalog:Vec::new()})
+        Ok(Self{events,cancel,pid,showing,complete:false,owner,returned:Some(returned),layout:None,created:Vec::new(),catalog:Vec::new()})
     }
+    pub fn preparing(&self)->bool{!self.complete&&!self.cancel.load(Ordering::Acquire)&&!self.showing.load(Ordering::Acquire)}
     pub fn pid(&self)->Option<u32>{let pid=self.pid.load(Ordering::Acquire);(pid!=0).then_some(pid)}
     pub fn take_layout(&mut self)->Option<ShellViewState>{self.layout.take()}
     pub fn take_created(&mut self)->Vec<zsdesk_windows::shell::new_menu::CreatedItem>{std::mem::take(&mut self.created)}
@@ -628,11 +762,19 @@ impl AsyncClient {
         }}None
     }
 }
-impl Drop for AsyncClient {fn drop(&mut self){self.cancel.store(true,Ordering::Release);}}
+impl Drop for AsyncClient {fn drop(&mut self){
+    self.cancel.store(true,Ordering::Release);
+    if !self.complete&&self.pid().is_some(){
+        if let Some(returned)=self.returned.take(){
+            let _=DISMISSING.try_with(|slot|*slot.borrow_mut()=Some((self.owner,returned)));
+        }
+    }
+}}
 
-struct Worker<'a>{request:Request,path:PathBuf,status:Status,events:&'a EventSet}
+struct Worker<'a>{request:std::rc::Rc<Request>,path:PathBuf,status:Status,events:&'a EventSet}
 struct Watch{
-    request:Request,path:PathBuf,status_event:usize,cancel_event:usize,worker_started:u64,
+    #[cfg(test)]visual_step:std::cell::Cell<usize>,
+    request:std::rc::Rc<Request>,path:PathBuf,status_event:usize,cancel_event:usize,dismiss_event:usize,worker_started:u64,
     menu_open:std::cell::Cell<bool>,
     tracking_started:std::cell::Cell<u64>,
     #[cfg(test)]command:std::cell::Cell<Option<u32>>,
@@ -647,27 +789,39 @@ extern "C"{fn zs_menu_is_open(owner:HWND)->i32;}
 impl Worker<'_>{
     fn state(&mut self,phase:&str)->Result<()>{
         self.status.phase=phase.into();self.status.native_menu=serde_json::to_value(zsdesk_windows::shell::menu_diagnostics())?;
+        self.status.native_menu["presentation"]=zsdesk_windows::shell::menu::presentation_name().into();
+        self.status.native_menu["drawn_renderer_ready"]=zsdesk_windows::shell::menu::drawn_renderer_ready().into();
         write(&self.path.with_file_name("status.json"),&self.status)?;EventSet::signal(self.events.status);Ok(())
     }
     fn allow(&mut self,before_invoke:bool)->windows::core::Result<()>{
         let started=Instant::now();
         let result=(||->Result<()>{
-            ensure!(parent_alive(&self.request)&&!EventSet::signaled(self.events.cancel),"菜单已取消");
+            ensure!(parent_alive(&self.request)&&!EventSet::signaled(self.events.cancel)&&!EventSet::signaled(self.events.dismiss),"菜单已取消");
             self.status.validation+=1;self.status.before_invoke=before_invoke;self.state("validate")?;
             let deadline=Instant::now()+Duration::from_secs(3);
             loop{
                 if wait_signal(&[self.events.decision,self.events.cancel],50)==Some(0){
                     if let Ok(answer)=read_small::<Decision>(&self.path.with_file_name("decision.json"),65536){
-                        if answer.token==self.request.token&&answer.validation==self.status.validation{ensure!(answer.permit,"菜单选择已改变");break;}
+                        if answer.token==self.request.token&&answer.validation==self.status.validation{ensure!(answer.permit&&!EventSet::signaled(self.events.dismiss),"菜单选择已改变");break;}
                     }
                 }
-                ensure!(!EventSet::signaled(self.events.cancel)&&Instant::now()<deadline&&owner_alive(&self.request),"菜单已取消");
+                ensure!(!EventSet::signaled(self.events.cancel)&&!EventSet::signaled(self.events.dismiss)&&Instant::now()<deadline&&owner_alive(&self.request),"菜单已取消");
                 pump(0);
             }
             self.status.timing.validation_microseconds=self.status.timing.validation_microseconds.saturating_add(micros(started.elapsed()));
             self.state(if before_invoke{"invoking"}else{"tracking"})?;Ok(())
         })();result.map_err(|error|windows::core::Error::new(windows::core::HRESULT(0x80004004u32 as i32),error.to_string()))
     }
+}
+pub(crate) fn foreground_is_menu_worker(worker:Option<u32>,owner:HWND)->bool{
+    let Some(pid)=worker else{return false;};
+    let foreground=unsafe{GetForegroundWindow()};
+    let mut actual=0;
+    unsafe{GetWindowThreadProcessId(foreground,Some(&mut actual));}
+    if actual!=pid || unsafe{GetWindow(foreground,GW_OWNER)}.ok()!=Some(unsafe{GetAncestor(owner,GA_ROOT)}){return false;}
+    let mut class=[0u16;64];
+    let count=unsafe{GetClassNameW(foreground,&mut class)}.max(0)as usize;
+    class[..count].iter().copied().eq("ZSDesk.ExtensionMenu.Worker".encode_utf16())
 }
 fn owner_alive(request:&Request)->bool{
     let mut pid=0;let owner=HWND(request.owner as*mut _);unsafe{GetWindowThreadProcessId(owner,Some(&mut pid));}
@@ -694,7 +848,8 @@ fn classic_menu_visible()->bool{
 impl Watch{
     fn observe_open(&self,hwnd:HWND){
         if self.menu_open.get(){return;}
-        let observation=if zsdesk_windows::shell::menu::drawn_menu_window().is_some_and(|window|unsafe{IsWindowVisible(window)}.as_bool()){Some("drawn-win11-menu")}
+        let observation=if zsdesk_windows::flyout::is_open(){Some("common-command-flyout")}
+            else if zsdesk_windows::shell::menu::drawn_menu_window().is_some_and(|window|unsafe{IsWindowVisible(window)}.as_bool()){Some("drawn-win11-menu")}
             else if self.request.options.modern&&unsafe{zs_menu_is_open(hwnd)}!=0{Some("native-presenter-open")}
             else if classic_menu_visible(){Some("visible-classic-menu")}else{None};
         #[cfg(test)]let observation=observation.or_else(||(self.classic_loop.get()&&self.request.probe.as_deref()==Some("modern-owner-copy")).then_some("classic-menu-entered"));
@@ -707,6 +862,37 @@ impl Watch{
         }
     }
 }
+#[cfg(test)]
+fn visual_probe(state:&Watch){
+    let Some(root)=zsdesk_windows::shell::menu::drawn_menu_window()else{return;};
+    let Some(output)=std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").map(PathBuf::from)else{return;};
+    let probe=state.request.probe.as_deref().unwrap_or_default();
+    let snap=zsdesk_windows::shell::menu::drawn_menu_snapshot();
+    let Some(levels)=snap["levels"].as_array()else{return;};
+    if levels.is_empty(){return;}
+    let _=write(&output.join(format!("{probe}.json")),&snap);
+    let path:&[&str]=match probe{"visual-new"=>&["新建"],"visual-seven"|"visual-legacy"=>&["7-zip"],"visual-deep"=>&["7-zip","crc"],
+        "visual-archive"=>&["7-zip","one.7z"],"visual-more"=>&["显示更多选项"],
+        "visual-more-zip"=>&["显示更多选项","7-zip"],"visual-more-archive"=>&["显示更多选项","7-zip","sevenzip","two.7z"],
+        "visual-openwith"=>&["打开方式"],_=>&[]};
+    let depth=levels.len()-1;
+    if depth>=path.len(){let _=zsdesk_windows::shell::menu::dismiss_active_menu(root);return;}
+    if state.visual_step.get()>depth{return;}
+    let lvl=&levels[depth];
+    let Some(rows)=lvl["rows"].as_array()else{return;};
+    let Some(row)=rows.iter().find(|row|row["enabled"]==true&&row["height"].as_f64().unwrap_or(0.)>0.&&
+        row["label"].as_str().is_some_and(|v|v.to_lowercase().contains(path[depth])))else{return;};
+    let Some(bounds)=lvl["bounds"].as_array()else{return;};
+    let (Some(x),Some(y),Some(row_y),Some(height))=(bounds[0].as_i64(),bounds[1].as_i64(),row["y"].as_f64(),row["height"].as_f64())else{return;};
+    let mut point=POINT{x:x as i32+40,y:y as i32+(row_y+height/2.-lvl["scroll"].as_f64().unwrap_or(0.))as i32};
+    if !unsafe{windows::Win32::Graphics::Gdi::ScreenToClient(root,&mut point)}.as_bool(){return;}
+    let packed=LPARAM((point.x as u16 as u32|((point.y as u16 as u32)<<16))as isize);
+    state.visual_step.set(depth+1);
+    unsafe{let _=PostMessageW(Some(root),WM_MOUSEMOVE,WPARAM(0),packed);
+        let _=PostMessageW(Some(root),WM_LBUTTONDOWN,WPARAM(1),packed);
+        let _=PostMessageW(Some(root),WM_LBUTTONUP,WPARAM(0),packed);}
+}
+const DISMISS_REQUEST:u32=WM_APP+0x621;
 unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
     if msg==WM_NCCREATE{let create=unsafe{&*(lp.0 as*const CREATESTRUCTW)};unsafe{SetWindowLongPtrW(hwnd,GWLP_USERDATA,create.lpCreateParams as isize);}return LRESULT(1);}
     let state=unsafe{GetWindowLongPtrW(hwnd,GWLP_USERDATA)}as*const Watch;
@@ -719,15 +905,23 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
             #[cfg(test)]if state.request.probe.as_deref()==Some("menu-dismiss")||(state.request.probe.as_deref()==Some("modern-expand")&&msg==WM_ENTERMENULOOP){unsafe{SetTimer(Some(hwnd),2,80,None);}}
         }
         #[cfg(test)]if msg==WM_TIMER&&wp.0==2{let _=unsafe{KillTimer(Some(hwnd),2)};let _=zsdesk_windows::shell::menu::dismiss_active_menu(hwnd);let _=unsafe{EndMenu()};return LRESULT(0);}
-        if msg==WM_TIMER{
-            if !owner_alive(&state.request)||EventSet::signaled(state.cancel_event){let _=zsdesk_windows::shell::menu::dismiss_active_menu(hwnd);let _=unsafe{EndMenu()};}
+        if msg==WM_TIMER||msg==DISMISS_REQUEST{
+            if !owner_alive(&state.request)||EventSet::signaled(state.cancel_event)||EventSet::signaled(state.dismiss_event){zsdesk_windows::flyout::cancel();let _=zsdesk_windows::shell::menu::dismiss_active_menu(hwnd);let _=unsafe{EndMenu()};}
+            if msg==DISMISS_REQUEST{return LRESULT(0);}
             state.observe_open(hwnd);
+            #[cfg(test)]if state.request.probe.as_deref().is_some_and(|p|p.starts_with("visual-"))&&zsdesk_windows::shell::menu::drawn_menu_open(){
+                visual_probe(state);
+            }
             #[cfg(test)]if matches!(state.request.probe.as_deref(),Some("modern-expand"|"modern-expand-copy"))&&state.menu_open.get()&&!state.expanded_requested.replace(true){
                 unsafe{SetTimer(Some(hwnd),2,2000,None);}
-                let result=unsafe{zs_menu_test_request_expanded(hwnd,POINT{x:state.request.point[0],y:state.request.point[1]})};
+                let result=unsafe{zs_menu_test_request_expanded(hwnd,POINT{x:state.request.point[0].saturating_add(43),y:state.request.point[1].saturating_add(89)})};
                 if result.is_err(){eprintln!("expanded probe failed: {result:?}");}
             }
-            #[cfg(test)]if matches!(state.request.probe.as_deref(),Some("modern-owner-copy"|"modern-expand-copy"|"modern-owner-new-folder"|"modern-owner-static-probe"))&&state.menu_open.get(){
+            #[cfg(test)]if state.request.probe.as_deref()==Some("modern-owner-extension")&&state.menu_open.get()&&!state.expanded_requested.replace(true){
+                unsafe extern "C"{fn zs_menu_test_extension_id()->u32;}
+                let command=unsafe{zs_menu_test_extension_id()};if command!=0{state.command.set(Some(command));}
+            }
+            #[cfg(test)]if matches!(state.request.probe.as_deref(),Some("modern-owner-copy"|"modern-expand-copy"|"modern-owner-new-folder"|"modern-owner-static-probe"|"modern-owner-properties"|"modern-owner-extension"))&&state.menu_open.get(){
                 if let Some(command)=state.command.take(){
                     if state.classic_loop.get()&&unsafe{zs_menu_is_open(hwnd)}==0&&matches!(state.request.probe.as_deref(),Some("modern-owner-copy"|"modern-expand-copy")){
                         let mut label=[0u16;1024];let count=unsafe{GetMenuStringW(state.menu.get(),command,Some(&mut label),MF_BYCOMMAND)}.max(0)as usize;
@@ -744,11 +938,25 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
     if let Some(result)=forward_menu_message(msg,wp,lp){return result;}
     unsafe{DefWindowProcW(hwnd,msg,wp,lp)}
 }
+fn can_park_menu(prewarm:bool,drawn:bool,windows10:bool,renderer_ready:bool)->bool{
+    prewarm || !drawn || (windows10 && renderer_ready)
+}
+
+#[cfg(test)]
+#[test]
+fn windows10_full_menu_can_reuse_its_loaded_renderer(){
+    assert!(can_park_menu(false,false,true,false));
+    assert!(can_park_menu(false,true,true,true));
+    assert!(!can_park_menu(false,true,true,false));
+    assert!(!can_park_menu(false,true,false,true));
+}
+
 fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_report_available:bool)->Result<bool>{
+    let _language=request.english.map(zsdesk_core::i18n::Scope::english);
     let setup=Instant::now();let worker_started=monotonic_us();
     let mut state=Box::new(Worker{status:Status{token:request.token.clone(),pid:std::process::id(),window:0,phase:"starting".into(),validation:0,before_invoke:false,outcome:None,error:None,error_hresult:None,error_phase:None,bind_microseconds:0,populate_microseconds:0,
         reusable:false,layout:None,layout_sort_changed:false,created:Vec::new(),catalog:Vec::new(),timing:MenuTimings{worker_thread:unsafe{windows::Win32::System::Threading::GetCurrentThreadId()},fault_report_available,com_microseconds:com_us,..Default::default()},native_menu:serde_json::Value::Null,
-        #[cfg(test)]probe_menu_open:false,#[cfg(test)]probe_classic_loop:false,#[cfg(test)]probe_expanded_requested:false,#[cfg(test)]probe_command_messages:0,#[cfg(test)]probe_clipboard_after_invoke:serde_json::Value::Null},request,path:path.into(),events});
+        #[cfg(test)]probe_menu_open:false,#[cfg(test)]probe_classic_loop:false,#[cfg(test)]probe_expanded_requested:false,#[cfg(test)]probe_command_messages:0,#[cfg(test)]probe_clipboard_after_invoke:serde_json::Value::Null},request:request.into(),path:path.into(),events});
     state.state("starting")?;
     #[cfg(test)]if state.request.probe.as_deref()==Some("crash"){unsafe{RaiseException(0xc0000005,1,0,std::ptr::null());}std::process::exit(0x51);}
     #[cfg(test)]if state.request.probe.as_deref()==Some("memory-limit"){
@@ -760,54 +968,111 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
     }
     let instance=HINSTANCE(unsafe{GetModuleHandleW(None)}.context("menu owner module")?.0);let class=w!("ZSDesk.ExtensionMenu.Worker");
     unsafe{RegisterClassW(&WNDCLASSW{hInstance:instance,lpfnWndProc:Some(procedure),lpszClassName:class,..Default::default()});}
-    let watch=Box::new(Watch{request:state.request.clone(),path:path.into(),status_event:events.status,cancel_event:events.cancel,
+    let watch=Box::new(Watch{#[cfg(test)]visual_step:std::cell::Cell::new(0),request:state.request.clone(),path:path.into(),status_event:events.status,cancel_event:events.cancel,dismiss_event:events.dismiss,
         worker_started,menu_open:std::cell::Cell::new(false),tracking_started:std::cell::Cell::new(0),#[cfg(test)]command:std::cell::Cell::new(None),
         #[cfg(test)]classic_loop:std::cell::Cell::new(false),#[cfg(test)]expanded_requested:std::cell::Cell::new(false),#[cfg(test)]classic_commands:std::cell::Cell::new(0),#[cfg(test)]menu:std::cell::Cell::new(HMENU::default())});
-    let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW,class,w!("ZSdesk"),WS_POPUP,0,0,0,0,None,None,Some(instance),Some((&*watch as*const Watch).cast()))}.context("create menu owner window")?;
+    let owner=unsafe{GetAncestor(HWND(state.request.owner as*mut _),GA_ROOT)};
+    ensure!(owner_alive(&state.request),"菜单所属窗口已关闭");
+    let window=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW,class,w!("ZSdesk"),WS_POPUP,0,0,0,0,Some(owner),None,Some(instance),Some((&*watch as*const Watch).cast()))}.context("create menu owner window")?;
     struct Window(HWND);impl Drop for Window{fn drop(&mut self){let _=unsafe{DestroyWindow(self.0)};}}let owned_window=Window(window);
     state.status.window=window.0 as isize;unsafe{SetTimer(Some(window),1,15,None);}
     state.status.timing.worker_setup_microseconds=micros(setup.elapsed());
     let result=(||->Result<MenuOutcome>{
-        let request=state.request.clone();zsdesk_windows::shell::menu::set_context_menu_options(request.options.clone());
+        let request=state.request.clone();
+        let classic_gesture=request.extended&&!request.view_context.as_ref().is_some_and(|context|context.keyboard&&context.f10);
+        let mut requested=request.options.clone();
+        if classic_gesture {requested.modern=false;requested.drawn=false;}
+        zsdesk_windows::shell::menu::set_context_menu_options(requested);
+        if request.mode.prewarm(){
+            let effective=zsdesk_windows::shell::menu::context_menu_options();
+            if effective.drawn { zsdesk_windows::shell::menu::prepare_drawn_runtime()?; }
+            let legacy=zsdesk_windows::theme::windows10_shell(zsdesk_windows::theme::os_build());
+            let warm_background=legacy && request.mode==Mode::PrepareBackground;
+            let warm_extensions=effective.drawn && effective.native_first_page_apps.as_ref().is_some_and(|apps|!apps.is_empty());
+            if request.folder.is_some() && (warm_background || warm_extensions) {
+                if let Some(folder)=request.view_context.as_ref().and_then(|context|context.folder.as_deref()) {
+                    background_view::prepare_folder(folder,&request,events)?;
+                }
+            }
+            return Ok(MenuOutcome::Dismissed);
+        }
         #[cfg(test)]if request.probe.as_deref()==Some("dismiss"){state.allow(false)?;return Ok(MenuOutcome::Dismissed);}
         #[cfg(test)]if request.probe.as_deref()==Some("retirement-dialog"){
             state.allow(false)?;state.allow(true)?;
             return Ok(MenuOutcome::NativeHandled);
         }
-        if request.mode==Mode::Properties{
+        let mut properties=request.mode==Mode::Properties;
+        if common::enabled(&request){
+            let first=common::specification(&request);
+            state.allow(false)?;
+            unsafe{let _=ShowWindow(window,SW_SHOWNOACTIVATE);let _=SetForegroundWindow(window);}
+            if unsafe{GetForegroundWindow()}!=window{return Ok(MenuOutcome::Dismissed);}
+            watch.tracking_started.set(monotonic_us());
+            let anchor=crate::flyout_menu::MenuAnchor::Point{x:request.point[0],y:request.point[1]};
+            let choice=if request.options.drawn || request.options.modern {
+                crate::flyout_menu::show(window,&first,anchor,zsdesk_windows::theme::menus_dark())
+            }else{crate::flyout_menu::native(window,&first,anchor)};
+            match choice.as_deref(){
+                Some("more")=>{},
+                Some("properties")=>properties=true,
+                Some(id)=>{
+                    if let Some(action)=common::outcome(id){
+                        state.allow(true)?;
+                        return Ok(action);
+                    }
+                    return Ok(MenuOutcome::Dismissed);
+                },
+                None=>return Ok(MenuOutcome::Dismissed),
+            }
+        }
+        if properties{
             state.allow(true)?;
             let pidls=if request.pidls.is_empty(){vec![zsdesk_windows::shell::pidl::location_pidl(&zsdesk_core::model::explorer::ShellLocation::Path(request.folder.clone().context("目录缺失")?)).context("目录标识无效")?]}else{request.pidls.clone()};
-            let data=zsdesk_windows::desktop::data_object(window,&pidls)?;
+            let data=zsdesk_windows::shell::folder_services::data_object(window,&pidls)?;
             unsafe{windows::Win32::UI::Shell::SHMultiFileProperties(&data,0)}?;
             return Ok(MenuOutcome::ShellInvoked);
         }
         state.state("binding")?;let started=Instant::now();
-        let is_background=matches!(request.mode,Mode::Background|Mode::New|Mode::CatalogBackground)||(request.mode==Mode::Paste&&request.pidls.is_empty());
+        let is_background=matches!(request.mode,Mode::Background|Mode::New|Mode::CatalogBackground|Mode::PasteBackground|Mode::PrepareBackground)||(request.mode==Mode::Paste&&request.pidls.is_empty());
         let background=if is_background{
             Some(if let Some(pidl)=request.pidls.first(){zsdesk_windows::shell::pidl::item_from_pidl(pidl)?}
                 else{unsafe{zsdesk_windows::shell::shell_item(&zsdesk_core::model::explorer::ShellLocation::Path(request.folder.clone().context("粘贴目标缺失")?))}?})
         }else{None};
-        let background_view=if let Some(item)=&background{Some(background_view::BackgroundView::create(item,&request,events)?)}
-            else if !request.pidls.is_empty(){
-                let origin=match request.view_context.as_ref(){
-                    Some(context) if context.results=>background_view::SelectionOrigin::Results,
-                    Some(context) if context.folder.is_some()=>background_view::SelectionOrigin::Folder(context.folder.as_deref().unwrap()),
-                    _=>background_view::SelectionOrigin::Unspecified,
-                };
+        let effective_options=zsdesk_windows::shell::menu::context_menu_options();
+        let legacy_shell=zsdesk_windows::theme::windows10_shell(zsdesk_windows::theme::os_build());
+        // A live ResultsFolder owns the visual selection. Recreating it in a
+        // hidden browser can wait indefinitely for non-folder rows. Bind the
+        // full menu directly to the captured absolute items instead.
+        let result_selection=request.view_context.as_ref().is_some_and(|source|source.results) && !is_background;
+        let classic_selection=(legacy_shell || result_selection)
+            &&!request.pidls.is_empty()&&!is_background;
+        let compact_selection=if legacy_shell || result_selection {None}else{background_view::compact_selection(window,&request,&effective_options)?};
+        let background_view=if compact_selection.is_some(){None}
+            else if let Some(item)=&background{Some(background_view::BackgroundView::create(item,&request,events)?)}
+            else if !request.pidls.is_empty()&&!classic_selection{
+                let origin=background_view::selection_origin(&request);
                 Some(background_view::for_selection(&request.pidls,origin,&request,events)?)
             }else{None};
         state.status.timing.background_view_reused=is_background&&background_view.is_some()&&background_view::reused();
         if is_background{if let (Some(host),Some(layout))=(&background_view,&request.layout){zsdesk_windows::shell::restore_view_layout(&host.view,layout);}}
-        let initial_layout=background_view.as_ref().filter(|_|is_background).and_then(|host|zsdesk_windows::shell::capture_view_layout(&host.view));
-        let effective_options=zsdesk_windows::shell::menu::context_menu_options();
+        let initial_layout=background_view.as_ref().filter(|_|is_background).and_then(|host|zsdesk_windows::shell::capture_background_layout(&host.view));
         let full_context=matches!(request.mode,Mode::More|Mode::Background|Mode::CatalogSelection|Mode::CatalogBackground);
-        let classic_gesture=request.extended&&!request.view_context.as_ref().is_some_and(|context|context.keyboard&&context.f10);
         let packaged=full_context&&(effective_options.drawn||!effective_options.modern||classic_gesture||matches!(request.mode,Mode::CatalogSelection|Mode::CatalogBackground));
-        let menu=if let Some(host)=&background_view{
+        let menu=if let Some(menu)=compact_selection{menu}else if let Some(host)=&background_view{
             if request.mode==Mode::New{zsdesk_windows::shell::new_menu::for_view(&host.view)?}
-            else if packaged{ShellMenu::for_view_with_packages(&host.view,&host.browser,window,!is_background)?}
+            else if !legacy_shell&&effective_options.drawn&&!classic_gesture&&matches!(request.mode,Mode::More|Mode::Background){
+                ShellMenu::for_compact_view(&host.view,&host.browser,window,!is_background,&effective_options)?
+            }
+            else if packaged&&!legacy_shell{ShellMenu::for_view_with_packages(&host.view,&host.browser,window,!is_background)?}
             else{ShellMenu::for_view(&host.view,!is_background)?}
-        }else if request.pidls.is_empty(){let folder=zsdesk_windows::desktop::folder_for_path(request.folder.as_deref().context("目录缺失")?)?;ShellMenu::for_folder_background(window,&folder)?}else{ShellMenu::for_items(window,&request.pidls)?};
+        }else if request.pidls.is_empty(){let folder=zsdesk_windows::shell::folder_services::folder_for_path(request.folder.as_deref().context("目录缺失")?)?;ShellMenu::for_folder_background(window,&folder)?}
+        else if result_selection {
+            // ResultsFolder may wrap a filesystem item in a relative PIDL that
+            // belongs to the live view. Bind extensions to the actual files.
+            let physical=zsdesk_windows::shell::file_transfer::paths_from_pidls(&request.pidls).ok()
+                .and_then(|paths|paths.into_iter().map(|path|zsdesk_windows::shell::pidl::location_pidl(&zsdesk_core::model::explorer::ShellLocation::Path(path))).collect::<Option<Vec<_>>>());
+            ShellMenu::for_items(window,physical.as_deref().unwrap_or(&request.pidls))?
+        }else{ShellMenu::for_items(window,&request.pidls)?};
         menu.set_directory(request.folder.as_deref());
         if let Some(context)=&request.view_context{menu.set_input_context(context.keyboard,context.f10);}
         // Creation selection feedback is optional for generic background
@@ -820,20 +1085,30 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             }
         }else{None};
         state.status.bind_microseconds=started.elapsed().as_micros()as u64;state.state("populating")?;let started=Instant::now();
-        if matches!(request.mode,Mode::Open|Mode::Paste){
+        if matches!(request.mode,Mode::Open|Mode::Paste|Mode::PasteBackground){
             menu.populate_for_invoke(request.extended)?;state.status.populate_microseconds=started.elapsed().as_micros()as u64;
-            let verb=if request.mode==Mode::Paste{"paste"}else{"open"};
+            let verb=if matches!(request.mode,Mode::Paste|Mode::PasteBackground){"paste"}else{"open"};
             state.allow(true)?;menu.invoke_verb(window,verb,false)?;return Ok(MenuOutcome::ShellInvoked);
         }
-        if effective_options.modern&&!effective_options.drawn&&matches!(request.mode,Mode::More|Mode::Background){
-            menu.populate_compact(request.rename,request.extended)?;
-        }else{menu.populate(request.rename,request.extended)?;}
+        menu.populate(request.rename,request.extended)?;
         #[cfg(test)]watch.menu.set(menu.hmenu());
         state.status.populate_microseconds=started.elapsed().as_micros()as u64;
+        #[cfg(test)]if request.probe.as_deref()==Some("query-compact-catalog"){
+            state.allow(false)?;state.status.catalog=menu.catalog();return Ok(MenuOutcome::Dismissed);
+        }
         if matches!(request.mode,Mode::CatalogSelection|Mode::CatalogBackground){
             state.allow(false)?;state.status.catalog=menu.catalog();return Ok(MenuOutcome::Dismissed);
         }
         state.allow(false)?;
+        #[cfg(test)]if matches!(request.probe.as_deref(),Some("modern-owner-extension"|"modern-ui-nested-extension")){
+            use windows::{core::{GUID,Interface},Win32::{System::Com::{CoCreateInstance,CLSCTX_INPROC_SERVER},UI::Shell::IExplorerCommand}};
+            unsafe extern "C"{fn zs_menu_test_extension(command:*mut core::ffi::c_void);}
+            let command:IExplorerCommand=unsafe{CoCreateInstance(&GUID::from_u128(0xb3489bd3_6c40_4aaa_9610_d72754252627),None,CLSCTX_INPROC_SERVER)}?;
+            unsafe{zs_menu_test_extension(command.as_raw());}
+        }
+        #[cfg(test)]if request.probe.as_deref()==Some("properties-direct"){
+            state.allow(true)?;menu.invoke_verb(window,"properties",false)?;return Ok(MenuOutcome::ShellInvoked);
+        }
         #[cfg(test)]if request.probe.as_deref()==Some("modern-owner-copy"){
             ensure!(request.options.modern,"modern owner probe requires the native Windows 11 presenter");
             let count=unsafe{GetMenuItemCount(Some(menu.hmenu()))};
@@ -844,6 +1119,13 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         #[cfg(test)]if request.probe.as_deref()==Some("modern-owner-new-folder"){
             ensure!(request.options.modern,"modern creation probe requires the native presenter");
             watch.command.set(Some(isolation_tests::new_item_command(&menu,false)?));
+        }
+        #[cfg(test)]if request.probe.as_deref()==Some("modern-owner-properties"){
+            let command=(0..unsafe{GetMenuItemCount(Some(menu.hmenu()))})
+                .map(|index|unsafe{GetMenuItemID(menu.hmenu(),index)})
+                .find(|id|menu.verb(*id).is_some_and(|verb|verb.eq_ignore_ascii_case("properties")))
+                .context("native properties command missing")?;
+            watch.command.set(Some(command));
         }
         #[cfg(test)]if request.probe.as_deref()==Some("modern-owner-static-probe"){
             watch.command.set(Some(isolation_tests::static_background_command(&menu)?));
@@ -864,20 +1146,29 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         }else{None};
         #[cfg(not(test))]let probe_outcome:Option<MenuOutcome>=None;
         watch.tracking_started.set(monotonic_us());
+        let file_actions=request.file_actions&&(is_background||
+            zsdesk_windows::shell::file_transfer::paths_from_pidls(&request.pidls).is_ok());
         let outcome=if let Some(outcome)=probe_outcome{outcome}
             else if request.mode==Mode::New{menu.track_new(window,point,&mut||state.allow(true))?}
-            else if let (Some(item),Some(host))=(&background,&background_view){menu.track_background_view_with_interceptions(window,point,item,&host.browser,MenuInterceptions{file_actions:request.file_actions,..Default::default()},&mut||state.allow(true))?}
-            else if request.pidls.is_empty(){menu.track_folder_background_with_interceptions(window,point,request.folder.as_deref().unwrap(),0,MenuInterceptions{file_actions:request.file_actions,..Default::default()},&mut||state.allow(true))?}
+            else if let (Some(item),Some(host))=(&background,&background_view){menu.track_background_view_with_interceptions(window,point,item,&host.browser,MenuInterceptions{file_actions,..Default::default()},&mut||state.allow(true))?}
+            else if request.pidls.is_empty(){menu.track_folder_background_with_interceptions(window,point,request.folder.as_deref().unwrap(),0,MenuInterceptions{file_actions,..Default::default()},&mut||state.allow(true))?}
             else if let Some(host)=&background_view{menu.track_selected_in_view_before(window,point,&request.pidls,&host.browser,
-                MenuInterceptions{rename:request.rename,open:request.open,file_actions:request.file_actions},&mut||state.allow(true))?}
-            else{menu.track_selected_before(window,point,&request.pidls,0,MenuInterceptions{rename:request.rename,open:request.open,file_actions:request.file_actions},&mut||state.allow(true))?};
+                MenuInterceptions{rename:request.rename,open:request.open,file_actions},&mut||state.allow(true))?}
+            else{menu.track_selected_before(window,point,&request.pidls,0,MenuInterceptions{rename:request.rename,open:request.open,file_actions},&mut||state.allow(true))?};
+        if outcome == MenuOutcome::CompressZip {
+            state.allow(true)?;
+            let paths = zsdesk_windows::shell::file_transfer::paths_from_pidls(&request.pidls)?;
+            let path = zsdesk_windows::archive::compress_zip(&paths)?;
+            state.status.created.push(zsdesk_windows::shell::new_menu::CreatedItem { path, rename:false });
+            return Ok(MenuOutcome::ShellInvoked);
+        }
         if matches!(outcome,MenuOutcome::ShellInvoked|MenuOutcome::NativeHandled){
             pump(150);
             // ShellNew can open a modeless shortcut/template wizard. Its site
             // must remain alive until the wizard finishes its create callback.
-            if creation.is_some(){while process_visible_windows(std::process::id(),window){pump(50);}}
+            if creation.is_some() || is_background {while process_visible_windows(std::process::id(),window){pump(50);}}
             if let Some(creation)=&creation{state.status.created=creation.take();}
-            let layout=background_view.as_ref().filter(|_|is_background).and_then(|host|zsdesk_windows::shell::capture_view_layout(&host.view));
+            let layout=background_view.as_ref().filter(|_|is_background).and_then(|host|zsdesk_windows::shell::capture_background_layout(&host.view));
             if layout!=initial_layout{
                 state.status.layout_sort_changed=layout.as_ref().zip(initial_layout.as_ref()).is_some_and(|(after,before)|after.sort_columns!=before.sort_columns);
                 state.status.layout=layout;
@@ -902,6 +1193,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
     }else{None};
     match result{
         Ok(outcome)=>state.status.outcome=Some(outcome),
+        Err(error) if EventSet::signaled(events.dismiss)&&failure_code(&error)==windows::Win32::Foundation::E_ABORT=>state.status.outcome=Some(MenuOutcome::Dismissed),
         Err(error) if error.downcast_ref::<windows::core::Error>().is_some_and(|error|zsdesk_windows::shell::file_transfer::is_cancelled(error.code()))=>state.status.outcome=Some(MenuOutcome::Dismissed),
           Err(error)=>{state.status.error_hresult=Some(failure_code(&error).0);
             state.status.error_phase=Some(state.status.phase.clone());state.status.error=Some(format!("{error:#}"));},
@@ -917,12 +1209,18 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             Err(_)=>break false,
         }
     };
-    if state.status.before_invoke{
+    let host_action=matches!(state.status.outcome,Some(MenuOutcome::Application(_)|MenuOutcome::Rename|MenuOutcome::Open|
+        MenuOutcome::Explore|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::Delete{..}));
+    if state.status.before_invoke&&!host_action{
         // Property sheets and similar command UI appear asynchronously; let
         // them become visible before deciding whether this process is idle.
         pump(150);
     }
-    let reusable=state.status.error.is_none()&&state.request.ordinal<MAX_SESSION_REQUESTS
+    // The Windows 10 renderer uses a public HMENU. Once dismissed, its
+    // STA and loaded Shell providers can serve another fresh selection.
+    let legacy=zsdesk_windows::theme::windows10_shell(zsdesk_windows::theme::os_build());
+    let reusable=can_park_menu(state.request.mode.prewarm(),state.request.options.drawn,legacy,
+        zsdesk_windows::shell::menu::drawn_renderer_ready())&&state.status.error.is_none()&&state.request.ordinal<MAX_SESSION_REQUESTS
         &&persisted&&!owns_clipboard()&&!process_visible_windows(std::process::id(),window)&&!EventSet::signaled(events.cancel);
     if reusable{
         // Release all selection/menu objects and their real owner before
@@ -938,11 +1236,35 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
     Ok(false)
 }
 
+// Shell jobs may retain the hosting STA after InvokeCommand returns. Keep the
+// COM pump available for those explicit references without parking an idle menu.
+struct ShellThreadRef{
+    references:Box<std::sync::atomic::AtomicI32>,
+    own:Option<windows::core::IUnknown>,
+}
+impl ShellThreadRef{
+    fn install()->windows::core::Result<Option<Self>>{
+        use windows::Win32::UI::Shell::{SHCreateThreadRef,SHGetThreadRef,SHSetThreadRef};
+        if unsafe{SHGetThreadRef()}.is_ok(){return Ok(None);}
+        let references=Box::new(std::sync::atomic::AtomicI32::new(0));
+        let mut own=None;
+        unsafe{SHCreateThreadRef(references.as_ptr(),&mut own)?;SHSetThreadRef(own.as_ref())?;}
+        Ok(Some(Self{references,own}))
+    }
+}
+impl Drop for ShellThreadRef{
+    fn drop(&mut self){
+        let _=unsafe{windows::Win32::UI::Shell::SHSetThreadRef(None::<&windows::core::IUnknown>)};
+        drop(self.own.take());
+        while self.references.load(Ordering::Acquire)>0{pump(25);}
+    }
+}
 fn run_worker(path:&Path)->Result<()>{
     ensure!(path.is_absolute()&&path.file_name().is_some_and(|name|name=="request.json"),"菜单请求路径无效");
     ensure!(std::env::var_os("ZSDESK_MENU_WORKSPACE").map(PathBuf::from).as_deref()==path.parent(),"菜单工作目录不匹配");
     let session=std::env::var("ZSDESK_MENU_SESSION").context("菜单会话缺失")?;
-    let mut request:Request=read_small(path,MAX_REQUEST)?;validate(&request)?;
+    let mut request:Request=read_small(path,MAX_REQUEST)?;
+    validate(&request)?;
     ensure!(session==request.session&&request.ordinal==1&&parent_alive(&request),"菜单请求归属无效");
     let parent=(request.parent,request.parent_created);let events=EventSet::open(&session)?;
     let deadline=Instant::now()+Duration::from_secs(5);
@@ -957,6 +1279,7 @@ fn run_worker(path:&Path)->Result<()>{
     let com_started=Instant::now();unsafe{SetErrorMode(0x0001|0x0002);OleInitialize(None)?;}
     let mut com_us=micros(com_started.elapsed());
     struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{OleUninitialize();}}}let _apartment=Apartment;
+    let _thread_ref=if request.options.drawn{ShellThreadRef::install()?}else{None};
     struct MenuResources;impl Drop for MenuResources{fn drop(&mut self){
         zsdesk_windows::shell::menu::release_menu_thread_resources();
         // Reapers must finish removing the owned state workspaces before this
@@ -973,10 +1296,13 @@ fn run_worker(path:&Path)->Result<()>{
     };
     loop{
         let ordinal=request.ordinal;let token=request.token.clone();
+        let owner=MenuOwner::capture(HWND(request.owner as *mut _));
         if !run_request(path,request, &events,com_us,fault_report_available)?{return Ok(());}com_us=0;
+        let bound=owner.retain_idle(zsdesk_windows::shell::menu_diagnostics().runtime_initializations>0);
         let deadline=Instant::now()+IDLE_TIMEOUT;
         loop{
-            if EventSet::signaled(events.cancel)||Instant::now()>=deadline||created(parent.0)!=Some(parent.1){linger();return Ok(());}
+            let expired=if bound{!owner.still_active()}else{Instant::now()>=deadline};
+            if EventSet::signaled(events.cancel)||expired||created(parent.0)!=Some(parent.1){linger();return Ok(());}
             match wait_signal(&[events.request,events.cancel],1000){
                 Some(0)=>break,Some(1)=>{linger();return Ok(());},_=>pump(0),
             }
@@ -1048,15 +1374,70 @@ pub fn run_worker_if_requested()->Option<Result<()>>{
         assert!(valid_pidl(&[0,0]));assert!(valid_pidl(&[3,0,1,0,0]));
         for invalid in [vec![],vec![1,0,0,0],vec![4,0,1],vec![0,0,9],vec![0;65537]]{assert!(!valid_pidl(&invalid));}
     }
+    #[test]fn successful_requests_preserve_the_last_crash()->Result<()>{
+        let root=std::env::temp_dir().join(format!("zsdesk-crash-record-{}-{}",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed)));
+        fs::create_dir(&root)?;
+        let crash=serde_json::json!({"worker_exit_hex":"0xC0000005","phase":"tracking"});
+        ensure!(save_crash(&root,Some(0xc0000005u32 as i32),&crash));
+        for exit in [None,Some(0)]{ensure!(!save_crash(&root,exit,&serde_json::json!({"phase":"done"})));}
+        let path=root.join("menu-last-crash.json");
+        ensure!(read_small::<serde_json::Value>(&path,1024)?==crash);
+        fs::remove_file(path)?;fs::remove_dir(root)?;Ok(())
+    }
     #[test]fn menu_protocol_rejects_unbounded_or_path_like_sessions(){
-        let mut request=Request{token:"request-1".into(),session:"session-1".into(),ordinal:1,parent:1,parent_created:1,owner:1,
+        let mut request=Request{english:None,token:"request-1".into(),session:"session-1".into(),ordinal:1,parent:1,parent_created:1,owner:1,
             point:[0,0],pidls:vec![vec![0,0]],folder:None,options:Default::default(),rename:false,open:false,file_actions:false,mode:Mode::More,extended:false,layout:None,view_context:None,probe:None};
         assert!(validate(&request).is_ok());
         for value in ["",r"..\escape","bad/session","bad\0session"]{request.session=value.into();assert!(validate(&request).is_err());}
         request.session="session-1".into();for ordinal in [0,MAX_SESSION_REQUESTS+1]{request.ordinal=ordinal;assert!(validate(&request).is_err());}
     }
+    #[test]
+    fn background_menu_accepts_serialized_details_columns_and_grouping() -> Result<()> {
+        use zsdesk_core::model::explorer::{ViewColumn, ViewGrouping, ViewPropertyKey, ViewSortColumn};
+        let key = |property_id| ViewPropertyKey { format_id: "B725F130-47EF-101A-A5F1-02608C9EEBAC".into(), property_id };
+        let layout = ShellViewState {
+            mode: 4, icon_size: 16, column_dpi: 96,
+            columns: [10, 14, 4, 12].into_iter().map(|id| ViewColumn { key: key(id), width: 144 }).collect(),
+            sort_columns: vec![ViewSortColumn { key: key(10), ascending: true }],
+            grouping: Some(ViewGrouping { key: Some(key(14)), ascending: false }),
+            ..Default::default()
+        };
+        let mut request = Request { english: None, token: "request-1".into(), session: "session-1".into(), ordinal: 1,
+            parent: 1, parent_created: 1, owner: 1, point: [0,0], pidls: vec![vec![0,0]], folder: None,
+            options: Default::default(), rename: false, open: false, file_actions: false, mode: Mode::Background,
+            extended: false, layout: Some(layout.clone()), view_context: None, probe: None };
+        for mode in [Mode::Background, Mode::New, Mode::CatalogBackground] {
+            request.mode = mode;
+            let decoded: Request = serde_json::from_slice(&serde_json::to_vec(&request)?)?;
+            validate(&decoded)?;
+            assert_eq!(decoded.layout.as_ref(), Some(&layout));
+        }
+        for mode in [Mode::More, Mode::CatalogSelection] {
+            request.mode = mode;
+            assert!(validate(&request).is_err());
+            request.layout.as_mut().unwrap().columns.clear();
+            validate(&request)?;
+            request.layout = Some(layout.clone());
+        }
+        request.mode = Mode::Background;
+        // Profiles and older request senders can omit DPI.
+        let mut legacy = serde_json::to_value(&request)?;
+        legacy["layout"].as_object_mut().unwrap().remove("column_dpi");
+        validate(&serde_json::from_value(legacy)?)?;
+        for change in [
+            (|s: &mut ShellViewState| s.columns.resize(65, s.columns[0].clone())) as fn(&mut ShellViewState),
+            |s| s.columns[0].width = 0, |s| s.columns[0].width = 16_385,
+            |s| s.columns[0].key.format_id = "invalid".into(), |s| s.column_dpi = u32::MAX,
+            |s| s.selected.push(vec![0,0]), |s| s.focused = Some(vec![0,0]), |s| s.first_visible = Some(vec![0,0]),
+        ] {
+            let mut invalid = request.clone();
+            change(invalid.layout.as_mut().unwrap());
+            assert!(validate(&invalid).is_err());
+        }
+        Ok(())
+    }
     #[test]fn filesystem_action_interception_is_opt_in_on_the_wire()->Result<()>{
-        let request=Request{token:"request-1".into(),session:"session-1".into(),ordinal:1,parent:1,parent_created:1,owner:1,
+        let request=Request{english:None,token:"request-1".into(),session:"session-1".into(),ordinal:1,parent:1,parent_created:1,owner:1,
             point:[0,0],pidls:Vec::new(),folder:Some(PathBuf::from(r"E:\destination")),options:Default::default(),rename:false,open:false,
             file_actions:true,mode:Mode::Paste,extended:false,layout:None,view_context:None,probe:None};
         ensure!(validate(&request).is_ok(),"background paste target rejected");
@@ -1069,13 +1450,25 @@ pub fn run_worker_if_requested()->Option<Result<()>>{
     #[test]fn menu_events_wake_once_but_cancellation_stays_latched()->Result<()>{
         let events=EventSet::create(&format!("test-{}-{}",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed)))?;
         EventSet::signal(events.status);assert_eq!(wait_signal(&[events.status],0),Some(0));assert!(!EventSet::signaled(events.status));
+        EventSet::signal(events.dismiss);assert!(EventSet::signaled(events.dismiss));assert!(!EventSet::signaled(events.cancel));
         EventSet::signal(events.cancel);assert!(EventSet::signaled(events.cancel));assert!(EventSet::signaled(events.cancel));
-        events.reset();assert!(!EventSet::signaled(events.cancel));Ok(())
+        events.reset();assert!(!EventSet::signaled(events.cancel)&&!EventSet::signaled(events.dismiss));Ok(())
     }
     #[test]fn menu_diagnostics_omit_user_paths_but_keep_error_codes(){
         let value=redacted_error("0xC0000005 failed C:\\Users\\Example\\private file.txt\nmodule WPS.dll\nnetwork \\\\server\\private");
         assert!(value.contains("0xC0000005")&&value.contains("WPS.dll"));
         assert!(!value.contains("Example")&&!value.contains("server")&&!value.contains("private"));
+    }
+    #[test]fn reused_worker_diagnostics_keep_the_latest_failure_without_partial_paths()->Result<()>{
+        let root=std::env::temp_dir().join(format!("zsdesk-stderr-{}-{}",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed)));
+        fs::create_dir(&root)?;
+        struct Fixture(PathBuf);impl Drop for Fixture{fn drop(&mut self){let _=fs::remove_file(self.0.join("worker.stderr.log"));let _=fs::remove_dir(&self.0);}}let _fixture=Fixture(root.clone());
+        let mut text="obsolete request\n".repeat(500);text.push_str(&format!("C:\\Users\\Private\\{}\n","hidden".repeat(800)));
+        text.push_str("latest failure 0x80004001\nsource C:\\Users\\Example\\secret.txt\n");
+        fs::write(root.join("worker.stderr.log"),text)?;
+        let raw=worker_stderr(&root);let visible=redacted_error(&raw);
+        assert!(visible.contains("latest failure 0x80004001"));assert!(!visible.contains("obsolete")&&!visible.contains("hidden")&&!visible.contains("secret")&&!visible.contains("Example"));
+        fs::write(root.join("worker.stderr.log"),"unfinished".repeat(900))?;assert!(worker_stderr(&root).is_empty());Ok(())
     }
     #[test]fn menu_failure_keeps_native_hresult_and_distinguishes_invocation(){
         let failed=MenuFailure{phase:"invoking".into(),code:Some(0x80070005u32 as i32),detail:"权限不足 (0x80070005)".into(),invoked:true};

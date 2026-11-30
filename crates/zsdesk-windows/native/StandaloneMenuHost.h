@@ -63,7 +63,7 @@ struct CachedResults {
 };
 // One lazy Shell view per UI thread keeps DirectUI initialized. Destroying the
 // last CItemsView from an input/menu callback can deadlock TSF's monitor thread.
-// The independent hidden window is never parented to a fence. Its empty view
+// The independent hidden window is never parented to a file window. Its empty view
 // lives until process exit, like the shared XAML runtime owner; no user data or
 // per-menu presenter is retained here.
 inline thread_local CachedResults* cachedResults=nullptr;
@@ -119,14 +119,12 @@ inline bool KnownNamespace(const CLSID& value,UINT& context){
 inline HRESULT ContextKind(IFolderView2* view,UINT count,PCIDLIST_ABSOLUTE const* pidls,bool background,UINT& context){
     context=0;ComPtr<IShellItem> folder;HRESULT result=view->GetFolder(IID_PPV_ARGS(&folder));if(FAILED(result))return result;
     CLSID folderClass{};const bool hasFolderClass=SUCCEEDED(NamespaceClass(folder.Get(),folderClass));
-    static constexpr CLSID desktop={0x00021400,0x0000,0x0000,{0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
-    const bool isDesktop=hasFolderClass&&folderClass==desktop;
     if(background){
         SFGAOF attributes=0;UINT known=0;
         const bool ordinary=SUCCEEDED(folder->GetAttributes(SFGAO_FOLDER|SFGAO_FILESYSTEM|SFGAO_STREAM,&attributes))
             &&(attributes&(SFGAO_FOLDER|SFGAO_FILESYSTEM))==(SFGAO_FOLDER|SFGAO_FILESYSTEM)&&!(attributes&SFGAO_STREAM);
-        if(!isDesktop&&!ordinary&&!(hasFolderClass&&KnownNamespace(folderClass,known)))return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
-        context=isDesktop?0x10001:2;return S_OK;
+        if(!ordinary&&!(hasFolderClass&&KnownNamespace(folderClass,known)))return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        context=2;return S_OK;
     }
     if(!count||count>8192||!pidls)return E_INVALIDARG;
     UINT category=0;
@@ -137,7 +135,7 @@ inline HRESULT ContextKind(IFolderView2* view,UINT count,PCIDLIST_ABSOLUTE const
         else{CLSID value{};if(FAILED(NamespaceClass(item.Get(),value))||!KnownNamespace(value,current))return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);}
         if(index&&current!=category)return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);category=current;
     }
-    context=category|(isDesktop?0x10000:0);return S_OK;
+    context=category;return S_OK;
 }
 inline HRESULT SelectionMatches(IFolderView2* view,UINT count,PCIDLIST_ABSOLUTE const* pidls){
     ComPtr<IShellItemArray> items;HRESULT result=view->GetSelection(FALSE,&items);if(FAILED(result))return result;
@@ -248,10 +246,18 @@ public:
         if(session_->Cancelled())return E_ABORT;
         if(!background){result=SelectionMatches(folderView_.Get(),count,pidls);if(FAILED(result))return result;++gSelectionSnapshots;}
         result=session_->CommandPreparationFailure();if(FAILED(result))return result;
+        // The native projection snapshots HMENU children. Initialize empty
+        // legacy submenus here, where failure can abort before presentation.
+        const auto commandGeneration=session_->CommandGeneration();
+        result=session_->InitializeSubmenus(menu);if(FAILED(result))return result;
+        if(session_->Cancelled()||!IsWindow(owner)||!IsMenu(menu))return E_ABORT;
+        if(!background){result=SelectionMatches(folderView_.Get(),count,pidls);if(FAILED(result))return result;}
+        if(!session_->CommandsCurrent(commandGeneration))return E_ABORT;
         const auto failures=menu_model_filter::failures.load();
         if(session_->Cancelled())return E_ABORT;
         session_->ArmCommands();
         outcome->phase=menu_dispatch::Presented;
+        menu_model_filter::ProjectionProbe projection(menu,GetEnvironmentVariableW(L"ZSDESK_MENU_TEST_PROBE",nullptr,0)!=0);
         presenter_->DoContextMenu(menu,(inputFlags&1u)?1:9,GUID{});
         if(menu_model_filter::failures.load()!=failures)return E_UNEXPECTED;
         // Keep Shell callbacks and XAML command objects alive until the native
@@ -259,6 +265,12 @@ public:
         // is still queued behind the closing animation.
         bool aborted=false;
         for(;;){
+            if(!quit_.quit&&IsWindow(owner)&&session_->CallbackReady()){
+                // This executes after the native dismiss callback has unwound,
+                // but before waiting for its deferred legacy command result.
+                if(restoreSite_&&site_){result=site_->SetSite(previousSite_.Get());if(FAILED(result))return result;restoreSite_=false;}
+                session_->DispatchPending();
+            }
             const auto wait=session_->StandaloneWait(IsWindow(owner)!=FALSE,quit_.quit,presenter_->IsContextMenuOpen()!=FALSE,GetTickCount64());
             if(wait==menu_dispatch::Completion::Complete)break;
             if(wait==menu_dispatch::Completion::Aborted){aborted=true;break;}
@@ -270,7 +282,16 @@ public:
             }
             MsgWaitForMultipleObjectsEx(0,nullptr,20,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
         }
+        // The presenter site is only for native preparation. Shell property
+        // sheets and legacy extensions require their original view services
+        // during InvokeCommand, including any asynchronous UI they create.
+        if(restoreSite_&&site_){
+            result=site_->SetSite(previousSite_.Get());
+            if(FAILED(result))return result;restoreSite_=false;
+        }
+        if(!aborted)session_->DispatchPending();
         *outcome=aborted?menu_dispatch::Result{}:session_->StandaloneResult();
+        if(GetEnvironmentVariableW(L"ZSDESK_MENU_TEST_PROBE",nullptr,0))std::fprintf(stderr,"native-menu-projection input_tree_observed=%d lazy_initialized=%zu\n",projection.Observed(),session_->InitializedMenuCount());
         if(gProbeExpanded)std::fprintf(stderr,"expand track: aborted=%d quit=%d cancelled=%d kind=%u status=0x%08X\n",aborted,quit_.quit,session_->Cancelled(),outcome->kind,static_cast<unsigned>(outcome->status));
         outcome->phase=(std::max)(outcome->phase,static_cast<uint32_t>(menu_dispatch::Presented));
         if(outcome->kind==menu_dispatch::Expanded)*point=session_->StandalonePoint();

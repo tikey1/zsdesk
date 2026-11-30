@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.12"
+version = "0.4.5"
 edition = "2021"
 license = "MIT"
 rust-version = "1.89"
@@ -26,3 +26,18 @@ dirs = "6"
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+# Size-oriented code generation for the Windows release.
+[profile.release.package.zsdesk-windows]
+opt-level = "s"
+
+[profile.release.package.zsdesk-ui]
+opt-level = "s"
+
+[profile.release.package.zsui]
+opt-level = "s"
+
+# Share code across the application and optimize for offline distribution.
+[profile.release.package.zsdesk-app]
+opt-level = "s"
+codegen-units = 1

@@ -2,7 +2,7 @@
 //!
 //! `TrackPopupMenu` keeps the classic menu look: square on Windows 10 and only
 //! rounded on Windows 11, with the old check gutter and dense rows. Application
-//! menus (≡, "…", view, sort, tabs, fences) are drawn here instead with the
+//! menus (≡, "…", view, sort, tabs) are drawn here instead with the
 //! WinUI `MenuFlyout` design on both systems: an 8-DIP rounded body with a
 //! soft shadow, the flyout surface colors of the current theme, rounded hover
 //! plates, hairline separators, check marks, accelerators and submenu
@@ -95,9 +95,7 @@ pub fn refresh_system() {
     GRAPHICS.with(|slot| *slot.borrow_mut() = None);
 }
 
-/// Release drawing caches when a reusable STA has finished its file window.
-/// Active menus keep their resources until tracking returns; the next window
-/// prepares its own cache before accepting input.
+/// Release this STA's flyout caches after tracking or when closing the window.
 pub fn release_thread_resources() {
     if is_open() { return; }
     GRAPHICS.with(|slot| { slot.borrow_mut().take(); });
@@ -105,7 +103,7 @@ pub fn release_thread_resources() {
 }
 
 /// A flyout menu is being tracked on this thread (used where Win32 menu mode
-/// flags were checked, e.g. to keep a rolled-down fence open).
+/// flags were checked, e.g. to keep a rolled-down popup open).
 pub fn is_open() -> bool { ACTIVE.with(Cell::get) }
 
 /// Dismisses this thread's open flyout, like `EndMenu` does for Win32 menus.
@@ -192,6 +190,11 @@ unsafe extern "system" fn flyout_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 /// Work area and effective DPI of the monitor containing `point`.
+pub fn set_text_percent(owner:HWND,percent:u16){
+    let key=w!("ZSDesk.FlyoutTextPercent");
+    if percent==100{unsafe{let _=RemovePropW(owner,key);}}
+    else{unsafe{let _=SetPropW(owner,key,Some(windows::Win32::Foundation::HANDLE(usize::from(percent.clamp(100,150)) as *mut _)));}}
+}
 fn monitor_at(point: POINT) -> (Bounds, u32) {
     let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -214,7 +217,9 @@ fn open_level<'a>(gfx: &Gfx, owner: HWND, items: &'a [FlyoutItem], place: Place)
         Place::Root(Anchor::Below(button)) => POINT { x: button.left, y: button.bottom },
         Place::Beside { parent, item_top } => POINT { x: parent.right, y: item_top },
     };
-    let (work, dpi) = monitor_at(reference);
+    let (work,dpi)=monitor_at(reference);
+    let pct=unsafe{GetPropW(owner,w!("ZSDesk.FlyoutTextPercent"))}.0 as usize;
+    let dpi=if (100..=150).contains(&pct){(dpi*pct as u32+50)/100}else{dpi};
     let metrics = Metrics::new(dpi);
     let text_style = TextStyle::ui(metrics.px(geometry::TEXT_DIP));
     let accelerator_style = TextStyle::ui(metrics.px(geometry::ACCELERATOR_DIP));
@@ -461,7 +466,9 @@ fn mnemonic(levels: &mut Vec<Level>, character: char, gfx: &Gfx, colors: &Palett
 /// clicking elsewhere, Alt, Esc or losing the foreground dismisses it.
 pub fn track(owner: HWND, items: &[FlyoutItem], anchor: Anchor, dark: bool) -> Option<usize> {
     if items.is_empty() || is_open() { return None; }
-    run(owner, items, anchor, dark, &[]).map(|(id, _)| id)
+    let result=run(owner, items, anchor, dark, &[]).map(|(id, _)| id);
+    release_thread_resources();
+    result
 }
 
 /// Like [`track`], but a choice for which `apply` returns new items (a
@@ -472,13 +479,15 @@ pub fn track_persistent(owner: HWND, items: &[FlyoutItem], anchor: Anchor, dark:
     if items.is_empty() || is_open() { return None; }
     let mut current = items.to_vec();
     let mut path = Vec::new();
-    loop {
-        let (id, chosen) = run(owner, &current, anchor, dark, &path)?;
+    let result=loop {
+        let Some((id, chosen))=run(owner, &current, anchor, dark, &path) else{break None;};
         match apply(id) {
             Some(next) if !next.is_empty() => { current = next; path = chosen; }
-            _ => return Some(id),
+            _ => break Some(id),
         }
-    }
+    };
+    release_thread_resources();
+    result
 }
 
 /// Rows of the open submenus, then the highlighted row of the deepest menu.

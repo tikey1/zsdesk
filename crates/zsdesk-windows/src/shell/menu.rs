@@ -39,6 +39,32 @@ pub const SHELL_LAST: u32 = 0x6FFF;
 /// Application items appended to a Shell menu should use ids from here.
 pub const APP_FIRST: u32 = 0x7000;
 
+/// Compares immutable Shell selections as sets, including PIDLs whose cached
+/// filesystem metadata changed. A missing/replaced item never matches a saved
+/// selection. Call outside host/model borrows because Shell can pump messages.
+pub fn same_item_identities(expected:&[Vec<u8>],current:&[Vec<u8>])->bool{
+    use windows::Win32::UI::Shell::{SIGDN_DESKTOPABSOLUTEPARSING,SICHINT_CANONICAL};
+    if expected.len()!=current.len()||expected.len()>8192
+        ||!expected.iter().chain(current).all(|pidl|super::pidl::valid(pidl)){return false;}
+    let mut a=expected.iter().collect::<Vec<_>>();let mut b=current.iter().collect::<Vec<_>>();a.sort();b.sort();
+    if a==b{return true;}
+    fn canonical(pidls:&[Vec<u8>])->Result<Vec<(String,IShellItem)>>{
+        let mut result=Vec::with_capacity(pidls.len());let mut bytes=0usize;
+        for pidl in pidls{
+            let item=super::pidl::item_from_pidl(pidl)?;
+            let raw=unsafe{item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)}?;
+            let name=unsafe{raw.to_string()};unsafe{CoTaskMemFree(Some(raw.0.cast()));}
+            let name=name?;bytes=bytes.saturating_add(name.len());
+            if bytes>4*1024*1024{return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8007000eu32 as i32)));}
+            result.push((name,item));
+        }
+        result.sort_by(|a,b|a.0.cmp(&b.0));Ok(result)
+    }
+    let (Ok(a),Ok(b))=(canonical(expected),canonical(current))else{return false;};
+    if a.windows(2).any(|p|p[0].0==p[1].0)||b.windows(2).any(|p|p[0].0==p[1].0){return false;}
+    a.iter().zip(&b).all(|((name,a),(other,b))|name==other&&unsafe{a.Compare(b,SICHINT_CANONICAL.0 as u32)}.is_ok_and(|order|order==0))
+}
+
 #[path="quick_menu.rs"]
 mod quick_menu;
 pub use quick_menu::{QuickAction,QuickMenu};
@@ -47,6 +73,7 @@ mod menu_catalog;
 pub use menu_catalog::{MenuCatalogItem,catalog_item_hidden};
 #[path="drawn_menu.rs"]
 mod drawn_menu;
+pub use drawn_menu::paint_command_icon;
 #[path="menu_target.rs"]
 mod menu_target;
 pub use menu_target::ViewMenuTarget;
@@ -101,7 +128,7 @@ pub fn context_menu_point(view:&IShellView,position:LPARAM)->Result<POINT>{
     unsafe{ClientToScreen(window,&mut point)}.ok()?;Ok(point)
 }
 
-fn control_owns_context_menu(view:HWND,mut source:HWND)->bool{
+pub fn control_owns_context_menu(view:HWND,mut source:HWND)->bool{
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW,GetParent,IsChild};
     if source.0.is_null()||source==view||!unsafe{IsChild(view,source)}.as_bool(){return false;}
     for _ in 0..8{
@@ -132,7 +159,7 @@ extern "C" { fn zs_menu_shared_host(enabled:i32); fn zs_menu_set_working_directo
 const CMIC_MASK_UNICODE: u32 = 0x4000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum MenuOutcome { Dismissed, Application(u32), Rename, Open, Explore, ShellInvoked, NativeHandled, Copy, Cut, Paste, Delete{permanent:bool} }
+pub enum MenuOutcome { Dismissed, Application(u32), Rename, Open, Explore, ShellInvoked, NativeHandled, CompressZip, Copy, Cut, Paste, PinInExplorer, ChooseApplication, Share, Delete{permanent:bool} }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuInterceptions { pub rename: bool, pub open: bool, pub file_actions:bool }
@@ -153,9 +180,12 @@ fn application_ids(count: usize) -> Result<Vec<u32>> {
 }
 fn intercepted_verb(verb: Option<&str>, intercept: MenuInterceptions,shift:bool) -> Option<MenuOutcome> {
     match verb {
+        Some(verb) if intercept.file_actions && verb == "zsdesk.compresszip" => Some(MenuOutcome::CompressZip),
         Some(verb) if intercept.rename && verb.eq_ignore_ascii_case("rename") => Some(MenuOutcome::Rename),
         Some(verb) if intercept.open && verb.eq_ignore_ascii_case("open") => Some(MenuOutcome::Open),
         Some(verb) if intercept.open && verb.eq_ignore_ascii_case("explore") => Some(MenuOutcome::Explore),
+        Some(verb) if intercept.file_actions && verb.eq_ignore_ascii_case("windows.modernshare") => Some(MenuOutcome::Share),
+        Some(verb) if intercept.file_actions && verb.eq_ignore_ascii_case("openas") => Some(MenuOutcome::ChooseApplication),
         Some(verb) if intercept.file_actions&&(verb.eq_ignore_ascii_case("copy")||verb.eq_ignore_ascii_case("windows.copy"))=>Some(MenuOutcome::Copy),
         Some(verb) if intercept.file_actions&&(verb.eq_ignore_ascii_case("cut")||verb.eq_ignore_ascii_case("windows.cut"))=>Some(MenuOutcome::Cut),
         Some(verb) if intercept.file_actions&&(verb.eq_ignore_ascii_case("paste")||verb.eq_ignore_ascii_case("windows.paste"))=>Some(MenuOutcome::Paste),
@@ -172,15 +202,14 @@ fn decode_native_result(result: NativeMenuResult, applications: &[u32]) -> Resul
         0 => Some(MenuOutcome::Dismissed),
         1 if applications.contains(&result.command) => Some(MenuOutcome::Application(result.command)),
         2 => Some(MenuOutcome::Rename), 3 => Some(MenuOutcome::Open), 4 => Some(MenuOutcome::Explore),
-        5 => Some(MenuOutcome::ShellInvoked), 6 => None, 7 => Some(MenuOutcome::NativeHandled),
+        5 => Some(MenuOutcome::ShellInvoked),
+        6 if result.phase == 1 && result.command == 0 => None,
+        7 => Some(MenuOutcome::NativeHandled),
         8 => Some(MenuOutcome::Copy),9=>Some(MenuOutcome::Cut),10=>Some(MenuOutcome::Paste),
         11=>Some(MenuOutcome::Delete{permanent:false}),12=>Some(MenuOutcome::Delete{permanent:true}),
         _ => return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000ffffu32 as i32))),
     })
 }
-/// Mixed fence menus carry application IDs that only the public
-/// TrackPopupMenu contract preserves; Shift-extended menus are classic, as in
-/// Explorer.
 fn uses_modern_presenter(modern: bool, extended: bool, application_count: usize, background: bool, has_folder: bool) -> bool {
     modern && !extended && application_count == 0 && (!background || has_folder)
 }
@@ -250,6 +279,10 @@ pub(crate) fn public_menu_timings()->(u64,u64){(PUBLIC_BIND_MICROS.with(Cell::ge
 /// retain Shell command identities while hiding the selected functions.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContextMenuOptions {
+    #[serde(default)]
+    pub quick_first:bool,
+    #[serde(default)]
+    pub native_first_page_apps:Option<Vec<String>>,
     pub modern: bool,
     #[serde(default)]
     pub drawn:bool,
@@ -260,32 +293,32 @@ pub struct ContextMenuOptions {
     pub show_wps: bool,
 }
 impl Default for ContextMenuOptions {
-    fn default() -> Self { Self { modern: true,drawn:false, hidden_verbs: Vec::new(), shown_verbs:Vec::new(), show_seven_zip: true, show_wps: true } }
+    fn default() -> Self { Self { quick_first:false,native_first_page_apps:None,modern:true,drawn:true,hidden_verbs:Vec::new(),shown_verbs:Vec::new(),show_seven_zip:true,show_wps:true } }
 }
 /// SHA-256 of the only `Windows.UI.FileExplorer.dll` build whose private
 /// presenter ABI `native/shell_menu.cpp` supports (`kExpectedMenuSha256`).
 const SUPPORTED_PRESENTER_SHA256: &str = "4ce847cbbe84bedab2799bc7de9aa1d85684e66b95e2c59daf4ecee759aef0b1";
 /// `kPresenterClass` registration; its in-process server is the module above.
 const PRESENTER_SERVER_KEY: &str = "CLSID\\{86CA1AA0-34AA-4E8B-A509-50C905BAE2A2}\\InprocServer32";
+#[path="feature_compatibility.rs"]
+mod feature_compatibility;
 
 /// Whether the Windows 11 presenter can host this application's menus.
 ///
-/// `Some(false)` means it certainly cannot: Windows 10 has no such presenter,
-/// and any other build of the module fails the native digest check after the
-/// worker has already created a hidden Shell view, loaded the XAML runtime and
-/// hashed the module, on every cold menu process. Callers use the classic
-/// presentation directly in that case. `None` (registration unreadable) keeps
-/// the native verification as the authority.
+/// The verified image must also use the verified feature layout. Runtime
+/// feature state is read for each request; missing or unknown evidence selects
+/// the classic presentation before private presenter activation. The native
+/// image/vtable verification remains the final guard.
 pub fn modern_presenter_supported() -> Option<bool> {
-    static SUPPORTED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        if !cfg!(all(target_arch = "x86_64", target_env = "msvc")) { return Some(false); }
+    static IMAGE_SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let image_matches = *IMAGE_SUPPORTED.get_or_init(|| {
+        if !cfg!(all(target_arch = "x86_64", target_env = "msvc")) { return false; }
         let build = crate::theme::os_build();
-        if build != 0 && build < 22000 { return Some(false); }
-        let path = presenter_server_path()?;
-        let digest = file_sha256(&path)?;
-        Some(digest.eq_ignore_ascii_case(SUPPORTED_PRESENTER_SHA256))
-    })
+        if build != 0 && build < 22000 { return false; }
+        presenter_server_path().and_then(|path| file_sha256(&path))
+            .is_some_and(|digest| digest.eq_ignore_ascii_case(SUPPORTED_PRESENTER_SHA256))
+    });
+    Some(feature_compatibility::supports_old_layout(image_matches))
 }
 
 fn presenter_server_path() -> Option<std::path::PathBuf> {
@@ -316,8 +349,20 @@ fn file_sha256(path: &std::path::Path) -> Option<String> {
     Some(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-pub fn set_context_menu_options(mut options: ContextMenuOptions) {
-    if !options.drawn{options.modern=options.modern&&modern_presenter_supported()!=Some(false);}
+fn presentation(modern:bool,drawn:bool,build:u32,_verified_native:bool)->(bool,bool){
+    // The private Windows 11 presenter is unavailable on Windows 10. The public HMENU renderer is independent.
+    if (10240..22000).contains(&build) { return (false,drawn); }
+    (modern,modern)
+}
+pub fn presentation_name()->&'static str{
+    let options=context_menu_options();if options.drawn{"public-windows11"}else if options.modern{"verified-native-windows11"}else{"native-classic"}
+}
+pub fn resolve_presentation(mut options: ContextMenuOptions) -> ContextMenuOptions {
+    (options.modern,options.drawn)=presentation(options.modern,options.drawn,crate::theme::os_build(),false);
+    options
+}
+pub fn set_context_menu_options(options: ContextMenuOptions) {
+    let mut options=resolve_presentation(options);
     for rules in [&mut options.hidden_verbs,&mut options.shown_verbs]{
         rules.retain(|v| !v.is_empty() && v.len() <= 512 && !v.contains('\0'));
         for verb in rules.iter_mut(){verb.make_ascii_lowercase();}
@@ -328,6 +373,38 @@ pub fn set_context_menu_options(mut options: ContextMenuOptions) {
     OPTIONS.with(|current| *current.borrow_mut() = options);
 }
 pub fn context_menu_options() -> ContextMenuOptions { OPTIONS.with(|options| options.borrow().clone()) }
+pub fn drawn_renderer_ready()->bool{drawn_menu::renderer_ready()}
+pub fn prepare_drawn_runtime()->Result<()>{drawn_menu::prepare()}
+
+pub fn native_app_registrations()->Result<Vec<(String,String)>>{
+    let mut list=super::legacy_commands::inventory().into_iter().collect::<std::collections::BTreeMap<_,_>>();
+    let registrations=match super::packaged_commands::discover(){
+        Ok(found)=>found.registrations,Err(error) if list.is_empty()=>return Err(error),Err(_)=>Vec::new(),
+    };
+    for r in registrations{
+        let package=r.package_family.split('_').next().unwrap_or(&r.package_family);
+        list.entry(r.settings_id()).or_insert_with(||r.display_name.clone().unwrap_or_else(||format!("{package} · {}", r.application_id)));
+    }
+    let mut list=list.into_iter().collect::<Vec<_>>();
+    list.sort_by(|a,b|a.1.cmp(&b.1).then(a.0.cmp(&b.0)));Ok(list)
+}
+/// Pre-0.3.19 profiles may identify a packaged provider by class alone.
+pub fn native_app_selected(id:&str,selected:&[String])->bool{
+    let previous=id.strip_prefix("pkg:").and_then(|key|key.split_once(':')).map(|(class,_)|class);
+    selected.iter().any(|key|key.eq_ignore_ascii_case(id)||previous.is_some_and(|class|class.eq_ignore_ascii_case(key)))
+}
+
+/// Initialize the verified native presenter on its worker STA, without opening a popup.
+pub fn prepare_native_runtime(owner: HWND, browser: &IExplorerBrowser) -> Result<()> {
+    #[cfg(all(target_arch = "x86_64", target_env = "msvc"))]
+    if modern_presenter_supported() == Some(true) {
+        unsafe extern "C" {
+            fn zs_menu_prepare_runtime(owner: HWND, browser: *mut core::ffi::c_void) -> windows::core::HRESULT;
+        }
+        return unsafe { zs_menu_prepare_runtime(owner, browser.as_raw()) }.ok();
+    }
+    Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_NOTIMPL))
+}
 
 /// Posted to the containing application window when a filtered menu cannot be
 /// opened. WPARAM contains the HRESULT; no unfiltered fallback is displayed.
@@ -450,6 +527,7 @@ pub struct ShellMenu {
     hmenu: HMENU,
     owns_menu:Cell<bool>,
     recycle_bin:bool,
+    recycle_contents:bool,
     background:bool,
     input_flags:Cell<u32>,
     /// Populated for Shift+right-click. Explorer answers that gesture with the
@@ -462,7 +540,7 @@ pub struct ShellMenu {
 impl ShellMenu {
     pub fn new(menu: IContextMenu) -> Result<Self> {
         let hmenu = unsafe { CreatePopupMenu()? };
-        Ok(Self { menu, hmenu,owns_menu:Cell::new(true), recycle_bin:false,background:false,input_flags:Cell::new(0), extended: Cell::new(false),optimized:Cell::new(None),directory:RefCell::new(None) })
+        Ok(Self { menu, hmenu,owns_menu:Cell::new(true), recycle_bin:false,recycle_contents:false,background:false,input_flags:Cell::new(0), extended: Cell::new(false),optimized:Cell::new(None),directory:RefCell::new(None) })
     }
     pub fn new_background(menu:IContextMenu)->Result<Self>{let mut value=Self::new(menu)?;value.background=true;Ok(value)}
 
@@ -507,6 +585,43 @@ impl ShellMenu {
         menu.menu=super::packaged_overlay::create(menu.menu.clone(),browser.clone(),view.clone(),owner,!selection)?;
         Ok(menu)
     }
+    pub fn for_compact_selection(owner:HWND,pidls:&[Vec<u8>],resolve:Box<dyn Fn()->Result<IShellView>>)->Result<Option<Self>>{
+        use windows::Win32::System::SystemServices::SFGAO_FILESYSTEM;
+        let mut ptrs=Vec::with_capacity(pidls.len());
+        let mut parents=std::collections::HashSet::new();
+        for pidl in pidls{
+            let item=super::pidl::item_from_pidl(pidl)?;
+            if !unsafe{item.GetAttributes(SFGAO_FILESYSTEM)}.is_ok_and(|attrs|attrs.contains(SFGAO_FILESYSTEM)){
+                return Ok(None);
+            }
+            // Deleted objects can have a filesystem backing path but a virtual parent.
+            if parents.insert(parent_pidl(pidl))&&!unsafe{item.GetParent().and_then(|parent|parent.GetAttributes(SFGAO_FILESYSTEM))}.is_ok_and(|attrs|attrs.contains(SFGAO_FILESYSTEM)){
+                return Ok(None);
+            }
+            ptrs.push(pidl.as_ptr().cast());
+        }
+        let items=unsafe{SHCreateShellItemArrayFromIDLists(&ptrs)}?;
+        Self::new(super::compact_commands::for_selection(items,owner,resolve)).map(Some)
+    }
+    pub fn for_compact_view(view:&IShellView,browser:&IExplorerBrowser,owner:HWND,selection:bool,options:&ContextMenuOptions)->Result<Self>{
+        let in_bin=super::file_transfer::paste_folder(view).ok().flatten().is_some_and(|item|super::shell_item::is_recycle_bin_item(&item));
+        let bin_icon=selection&&!in_bin&&view.cast::<windows::Win32::UI::Shell::IFolderView2>()
+            .and_then(|folder|unsafe{folder.GetSelection(false)}).is_ok_and(|items|
+                unsafe{items.GetCount()}==Ok(1)&&unsafe{items.GetItemAt(0)}.is_ok_and(|item|super::shell_item::is_recycle_bin_item(&item)));
+        if in_bin||bin_icon{
+            // A deleted item's context is owned by the Recycle Bin namespace.
+            // Opening its backing filesystem path would target another object.
+            let mut menu=Self::for_view(view,selection)?;
+            menu.recycle_bin=bin_icon||!selection;
+            menu.recycle_contents=in_bin&&selection;
+            return Ok(menu);
+        }
+        let mut context=super::compact_commands::create(view,!selection);
+        if options.native_first_page_apps.as_ref().is_some_and(|ids|ids.iter().any(|id|id.starts_with("pkg:")||windows::core::GUID::try_from(id.as_str()).is_ok())){
+            context=super::packaged_overlay::create(context,browser.clone(),view.clone(),owner,!selection)?;
+        }
+        if selection{Self::new(context)}else{Self::new_background(context)}
+    }
 
     pub fn hmenu(&self) -> HMENU { self.hmenu }
     pub fn set_input_context(&self,keyboard:bool,f10:bool){self.input_flags.set(u32::from(keyboard)|(u32::from(keyboard&&f10)<<1));}
@@ -542,10 +657,13 @@ impl ShellMenu {
 
     /// The compact presenter builds its own commands. Expensive classic-only
     /// handlers are queried only if the user opens Show more options.
-    pub fn populate_compact(&self,rename:bool,extended:bool)->Result<()> {
+    pub fn populate_compact(&self,rename:bool,extended:bool,folder_selection:bool)->Result<()> {
         if extended||!context_menu_options().modern{return self.populate(rename,extended);}
         self.optimized.set(Some(rename));self.extended.set(false);
-        let flags=(if self.background{CMF_NODEFAULT}else{CMF_ITEMMENU})|CMF_EXPLORE|CMF_OPTIMIZEFORINVOKE|if rename{CMF_CANRENAME}else{CMF_NORMAL};
+        // The optimized lookup omits PinToStartScreen and can return raw verb
+        // names instead of localized folder command labels.
+        let flags=(if self.background{CMF_NODEFAULT}else{CMF_ITEMMENU})|CMF_EXPLORE|CMF_ASYNCVERBSTATE|
+            if folder_selection{CMF_NORMAL}else{CMF_OPTIMIZEFORINVOKE}|if rename{CMF_CANRENAME}else{CMF_NORMAL};
         unsafe{self.menu.QueryContextMenu(self.hmenu,0,SHELL_FIRST,SHELL_LAST,flags)}.ok()
     }
     fn ensure_classic(&self)->Result<()> {
@@ -577,7 +695,6 @@ impl ShellMenu {
     }
 
     /// Shell commands execute against the interface supplied by the presenter.
-    /// Only explicitly intercepted application actions return to the fence.
     pub fn track_selected(&self, owner: HWND, point: POINT, pidls: &[Vec<u8>], application_count: usize,
             intercept: MenuInterceptions) -> Result<MenuOutcome> {
         self.track_standalone(owner, point, pidls, None, false, None, application_count, intercept, &mut || Ok(()))
@@ -617,8 +734,9 @@ impl ShellMenu {
         self.track_standalone(owner,point,&[],Some(folder),true,Some(browser),0,intercept,before)
     }
 
-    fn track_standalone(&self, owner: HWND, mut point: POINT, pidls: &[Vec<u8>], folder: Option<&IShellItem>, background: bool, browser:Option<&IExplorerBrowser>,
+    fn track_standalone(&self, owner: HWND, point: POINT, pidls: &[Vec<u8>], folder: Option<&IShellItem>, background: bool, browser:Option<&IExplorerBrowser>,
             application_count: usize, intercept: MenuInterceptions, before: &mut dyn FnMut() -> Result<()>) -> Result<MenuOutcome> {
+        let intercept=if self.recycle_contents{MenuInterceptions::default()}else{intercept};
         let applications = application_ids(application_count)?;
         let options=context_menu_options();
         #[cfg(all(target_arch="x86_64",target_env="msvc"))]
@@ -627,12 +745,15 @@ impl ShellMenu {
             self.filter(self.hmenu,&options);
             let identifiers:Vec<*const ITEMIDLIST>=pidls.iter().map(|pidl|pidl.as_ptr().cast()).collect();
             let mut outcome=NativeMenuResult::default();let mut observer=BeforeShell{callback:&mut *before};
+            // A native expansion callback must not move the next popup to its
+            // own row/cursor position. Keep the caller's screen-space anchor.
+            let mut native_point=point;
             let directory=self.directory.borrow();unsafe{zs_menu_set_working_directory(directory.as_ref().map_or(PCWSTR::null(),|value|PCWSTR(value.as_ptr())));}
             struct DirectoryScope;impl Drop for DirectoryScope{fn drop(&mut self){unsafe{zs_menu_set_working_directory(PCWSTR::null());}}}let _directory=DirectoryScope;
             let active=ActiveMenuScope::enter(&self.menu,true,self.hmenu);
             let result=unsafe{zs_menu_track_standalone(owner,self.menu.as_raw(),self.hmenu,count,identifiers.as_ptr(),
                 folder.map_or(std::ptr::null_mut(),Interface::as_raw),i32::from(background),browser.map_or(std::ptr::null_mut(),Interface::as_raw),self.input_flags.get(),
-                &mut point,applications.as_ptr(),applications.len()as u32,intercept.bits(),Some(before_shell),(&mut observer as*mut BeforeShell<'_>).cast(),&mut outcome)};
+                &mut native_point,applications.as_ptr(),applications.len()as u32,intercept.bits(),Some(before_shell),(&mut observer as*mut BeforeShell<'_>).cast(),&mut outcome)};
             drop(active);
             // The native presenter can consume and destroy the supplied HMENU
             // when it closes. Release our ownership before another menu can
@@ -655,6 +776,7 @@ impl ShellMenu {
         self.dispatch_shell_command(owner,command,Some(point),intercept,shift,control,before)
     }
     fn track_recreated_classic(&self,owner:HWND,point:POINT,applications:&[u32],intercept:MenuInterceptions,before:&mut dyn FnMut()->Result<()>)->Result<MenuOutcome>{
+        if std::env::var_os("ZSDESK_MENU_TEST_PROBE").is_some(){eprintln!("classic-popup rebuilt=true anchor={},{}",point.x,point.y);}
         let mut menu=Self::new(self.menu.clone())?;menu.background=self.background;menu.recycle_bin=self.recycle_bin;
         menu.input_flags.set(self.input_flags.get());*menu.directory.borrow_mut()=self.directory.borrow().clone();
         // Keep the same context/site and immutable selection, but rebuild its
@@ -671,9 +793,15 @@ impl ShellMenu {
     fn dispatch_shell_command(&self,owner:HWND,command:u32,point:Option<POINT>,intercept:MenuInterceptions,
             shift:bool,control:bool,before:&mut dyn FnMut()->Result<()>)->Result<MenuOutcome>{
         if !Self::is_shell_id(command) { return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80070057u32 as i32))); }
-        if let Some(action) = intercepted_verb(self.verb(command).as_deref(), intercept,shift) { return Ok(action); }
+        let verb=self.verb(command);
+        if let Some(action) = intercepted_verb(verb.as_deref(), intercept,shift) { return Ok(action); }
         before()?;
-        self.invoke(owner, command, point, shift,control)?;
+        if let Err(error)=self.invoke(owner,command,point,shift,control){
+            if error.code()==windows::Win32::Foundation::E_ACCESSDENIED&&verb.as_deref().is_some_and(|v|matches!(v.to_ascii_lowercase().as_str(),"pintostartscreen"|"unpinfromstart"|"unpinfromstartscreen")){
+                return Ok(MenuOutcome::PinInExplorer);
+            }
+            return Err(error);
+        }
         Ok(MenuOutcome::ShellInvoked)
     }
 
@@ -694,15 +822,18 @@ impl ShellMenu {
         let filter = context;
         if filter { self.filter(menu, &options); }
         let _active = ActiveMenuScope::enter_initialized(&self.menu,filter,menu,initialized);
-        if options.drawn&&(!self.extended.get()||self.input_flags.get()&2!=0){
+        if options.drawn{
             return drawn_menu::track_initialized(owner,menu,point,&self.menu,&options,filter,initialized);
         }
         let flags = TRACK_POPUP_MENU_FLAGS(TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0 | TPM_LEFTALIGN.0 | TPM_TOPALIGN.0);
         let trace=std::env::var_os("ZSDESK_MENU_TEST_PROBE").is_some();
-        if trace{unsafe{windows::Win32::Foundation::SetLastError(windows::Win32::Foundation::ERROR_SUCCESS);}}
+        if trace{
+            eprintln!("classic-popup tracking owner={} anchor={},{}",owner.0 as usize,point.x,point.y);
+            unsafe{windows::Win32::Foundation::SetLastError(windows::Win32::Foundation::ERROR_SUCCESS);}
+        }
         let chosen = unsafe { TrackPopupMenuEx(menu, flags.0, point.x, point.y, owner, None) }.0 as u32;
         if trace{let error=unsafe{windows::Win32::Foundation::GetLastError()}.0;
-            eprintln!("classic-popup result={chosen} error={error} items={} owner={}",unsafe{GetMenuItemCount(Some(menu))},owner.0 as usize);}
+            eprintln!("classic-popup result={chosen} error={error} items={} owner={} anchor={},{}",unsafe{GetMenuItemCount(Some(menu))},owner.0 as usize,point.x,point.y);}
         // Complete the foreground popup handoff before its owner is reused or
         // destroyed. Without this documented benign message, a subsequent
         // popup can immediately dismiss after switching between menu owners.
@@ -801,12 +932,19 @@ fn legacy_should_hide(verb: Option<&str>, label: &str, options: &ContextMenuOpti
         || (!options.show_wps && (label.contains("wps") || canonical.starts_with("wps")))
 }
 
-fn canonical_verb(context: &IContextMenu, id: u32) -> Option<String> {
+pub(super) fn canonical_verb(context: &IContextMenu, id: u32) -> Option<String> {
     if !ShellMenu::is_shell_id(id) { return None; }
+    canonical_verb_at_offset(context, id - SHELL_FIRST)
+}
+pub(super) fn canonical_verb_at_offset(context: &IContextMenu, offset: u32) -> Option<String> {
     let mut buffer = [0u16; 128];
-    unsafe { context.GetCommandString((id - SHELL_FIRST) as usize, GCS_VERBW, None, PSTR(buffer.as_mut_ptr().cast()), buffer.len() as u32) }.ok()?;
+    unsafe { context.GetCommandString(offset as usize, GCS_VERBW, None, PSTR(buffer.as_mut_ptr().cast()), buffer.len() as u32) }.ok()?;
     let end = buffer.iter().position(|&c| c == 0)?;
     if end==0{return None;}String::from_utf16(&buffer[..end]).ok()
+}
+
+pub fn common_command_visible(options:&ContextMenuOptions,verb:&str,label:&str)->bool{
+    !should_hide(Some(verb),label,options)
 }
 
 /// Hides the preference-controlled entries of a context menu's top level.
@@ -875,6 +1013,21 @@ pub(crate) unsafe fn attach_view_menu(view: &IShellView, modern: Rc<Cell<bool>>)
     }
 }
 
+/// Resolve an owned pointer request outside the application's model borrow.
+/// Keep only the cloned COM view across accessibility calls, which may pump.
+pub fn prepare_pointer_menu(window:HWND,position:LPARAM)->Result<(IShellView,ViewMenuTarget)>{
+    let view=attached_menu_view(window)?;
+    let target=menu_target::prepare(window,window,position)?;
+    Ok((view,target))
+}
+pub fn attached_menu_view(window:HWND)->Result<IShellView>{
+    let mut data=0usize;
+    if !unsafe{GetWindowSubclass(window,Some(view_menu_proc),VIEW_MENU_SUBCLASS,Some(&mut data))}.as_bool()||data==0{
+        return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x800704c7u32 as i32)));
+    }
+    Ok(unsafe{(*(data as*const ViewMenuState)).view.clone()})
+}
+
 unsafe extern "system" fn view_menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, data: usize) -> LRESULT {
     if msg == WM_NCDESTROY {
         unsafe { let _ = RemoveWindowSubclass(hwnd, Some(view_menu_proc), VIEW_MENU_SUBCLASS); }
@@ -883,6 +1036,16 @@ unsafe extern "system" fn view_menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     }
     if let Some(result) = forward_menu_message(msg, wp, lp) { return result; }
     let state = unsafe { &*(data as *const ViewMenuState) };
+    if msg==windows::Win32::UI::WindowsAndMessaging::WM_NOTIFY && lp.0!=0 {
+        use windows::Win32::UI::{Controls::{NMHDR,LVN_BEGINDRAG},Shell::IResultsFolder};
+        let header=unsafe{&*(lp.0 as *const NMHDR)};
+        if header.code==LVN_BEGINDRAG && state.view.cast::<IFolderView2>().and_then(|folder|unsafe{folder.GetFolder::<IResultsFolder>()}).is_ok() {
+            let view=state.view.clone();
+            if let Ok(paths)=super::file_transfer::selected_paths(&view) {
+                if !paths.is_empty() && super::file_transfer::drag_paths(hwnd,&paths).is_ok(){return LRESULT(0);}
+            }
+        }
+    }
     if msg==WM_CONTEXTMENU{
         let source=HWND(wp.0 as*mut _);
         if control_owns_context_menu(hwnd,source){return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
@@ -965,6 +1128,26 @@ mod presenter_tests {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+    #[cfg(all(target_arch="x86_64",target_env="msvc"))]
+    #[test]fn native_dismissal_waits_for_the_actual_command_result(){
+        unsafe extern "C"{fn zs_menu_test_completion()->windows::core::HRESULT;}
+        unsafe{zs_menu_test_completion()}.ok().unwrap();
+    }
+    #[cfg(all(target_arch="x86_64",target_env="msvc"))]
+    #[test]fn native_lazy_submenus_initialize_nested_commands_without_invoking(){
+        unsafe extern "C"{fn zs_menu_test_lazy_submenus()->windows::core::HRESULT;}
+        unsafe{zs_menu_test_lazy_submenus()}.ok().unwrap();
+    }
+    #[cfg(all(target_arch="x86_64",target_env="msvc"))]
+    #[test]fn native_nested_submenus_remain_owned_by_the_exact_parent_position(){
+        unsafe extern "C"{fn zs_menu_test_submenu_ownership()->windows::core::HRESULT;}
+        unsafe{zs_menu_test_submenu_ownership()}.ok().unwrap();
+    }
+    #[cfg(all(target_arch="x86_64",target_env="msvc"))]
+    #[test]fn native_declared_submenu_failures_preserve_enumeration_and_generation_contracts()->Result<()>{
+        unsafe extern "C"{fn zs_menu_test_enumeration_contract(passed:*mut u32)->windows::core::HRESULT;}
+        let mut passed=0;unsafe{zs_menu_test_enumeration_contract(&mut passed)}.ok()?;assert_eq!(passed,0xff);Ok(())
+    }
     use windows::{core::{implement,Error},Win32::UI::Shell::IContextMenu_Impl};
     #[cfg(all(target_arch="x86_64",target_env="msvc"))]
     #[test]fn native_commands_keep_authorization_bound_to_command_and_generation()->Result<()>{
@@ -987,6 +1170,21 @@ mod policy_tests {
     #[cfg(all(target_arch="x86_64",target_env="msvc"))]
     extern "C"{fn zs_menu_test_dispatch(context:*mut core::ffi::c_void,intercept:u32,shift:i32,
         before:Option<unsafe extern "system" fn(*mut core::ffi::c_void)->windows::core::HRESULT>,state:*mut core::ffi::c_void,out:*mut NativeMenuResult)->windows::core::HRESULT;}
+
+    #[cfg(all(target_arch="x86_64",target_env="msvc"))]
+    #[test]fn deferred_native_callback_dispatches_once_after_dismissal()->Result<()>{
+        unsafe extern "C"{fn zs_menu_test_pending_callback(context:*mut core::ffi::c_void,
+            before:Option<unsafe extern "system" fn(*mut core::ffi::c_void)->windows::core::HRESULT>,state:*mut core::ffi::c_void,late:i32,out:*mut NativeMenuResult)->windows::core::HRESULT;}
+        unsafe extern "system" fn allow(raw:*mut core::ffi::c_void)->windows::core::HRESULT{
+            let calls=unsafe{&*raw.cast::<Cell<usize>>()};calls.set(calls.get()+1);windows::core::HRESULT(0)
+        }
+        let invoked=Rc::new(Cell::new(0));let context:IContextMenu=FileActionProbe{verb:"third-party-tool",invoked:invoked.clone()}.into();
+        let permitted=Cell::new(0usize);let mut outcome=NativeMenuResult::default();
+        for late in [0,1]{
+            unsafe{zs_menu_test_pending_callback(context.as_raw(),Some(allow),(&permitted as*const Cell<usize>).cast_mut().cast(),late,&mut outcome)}.ok()?;
+            assert_eq!(permitted.get(),late as usize+1);assert_eq!(invoked.get(),late as usize+1);assert_eq!(outcome.kind,5);assert_eq!(outcome.command,1);assert_eq!(outcome.status,0);
+        }Ok(())
+    }
 
     #[test]fn file_action_interceptions_return_before_any_shell_invoke()->Result<()>{
         for (verb,shift,expected) in [
@@ -1095,6 +1293,9 @@ mod policy_tests {
         assert!(!can_fall_back_before_presentation(failed, NativeMenuResult { phase: 1, ..Default::default() }));
         assert!(!can_fall_back_before_presentation(failed, NativeMenuResult { phase: 2, ..Default::default() }));
         assert!(decode_native_result(NativeMenuResult { kind: 5, command: 19, status: failed.0, phase: 2 }, &applications).is_err());
+        assert_eq!(decode_native_result(NativeMenuResult { kind: 6, command: 0, status: 0, phase: 1 }, &applications).unwrap(), None);
+        assert!(decode_native_result(NativeMenuResult { kind: 6, command: 19, status: 0, phase: 1 }, &applications).is_err());
+        assert!(decode_native_result(NativeMenuResult { kind: 6, command: 0, status: 0, phase: 2 }, &applications).is_err());
     }
     #[test]
     fn only_requested_open_and_rename_interceptions_defer_shell_execution() {
@@ -1158,18 +1359,24 @@ unsafe fn ui_object<T: Interface>(parent: &IShellFolder, owner: HWND, children: 
 /// Sibling UI objects, or a complete cross-folder IDataObject for drag and drop.
 pub fn items_ui_object<T: Interface>(owner: HWND, pidls: &[Vec<u8>]) -> Result<T> {
     let offsets = item_offsets(pidls)?;
+    let bind_data_object=||{
+        let pointers:Vec<_>=pidls.iter().map(|pidl|pidl.as_ptr().cast()).collect();
+        let array=unsafe{SHCreateShellItemArrayFromIDLists(&pointers)?};
+        unsafe{array.BindToHandler(None,&BHID_DataObject)}
+    };
     if !same_item_parent(pidls, &offsets) {
         if T::IID == IDataObject::IID {
-            let pointers: Vec<_> = pidls.iter().map(|pidl| pidl.as_ptr().cast()).collect();
-            let array = unsafe { SHCreateShellItemArrayFromIDLists(&pointers)? };
-            return unsafe { array.BindToHandler(None, &BHID_DataObject) };
+            return bind_data_object();
         }
         return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80004002u32 as i32)));
     }
     let first = &pidls[0];
     let parent: IShellFolder = unsafe { SHBindToParent(first.as_ptr().cast(), None)? };
     let children: Vec<*const ITEMIDLIST> = pidls.iter().zip(offsets).map(|(pidl, offset)| unsafe { pidl.as_ptr().add(offset).cast() }).collect();
-    unsafe { ui_object(&parent, owner, &children) }
+    match unsafe{ui_object(&parent,owner,&children)}{
+        Err(err) if T::IID==IDataObject::IID && matches!(err.code().0 as u32,0x80004002|0x80004001)=>bind_data_object(),
+        result=>result,
+    }
 }
 
 fn last_item_offset(pidl: &[u8]) -> Option<usize> {
@@ -1239,3 +1446,29 @@ pub fn parent_pidl(pidl: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 #[path="menu_runtime_tests.rs"]
 mod runtime_tests;
+
+#[cfg(test)]mod presentation_tests{
+    use super::*;
+    #[test]fn file_dialog_commands_require_host_file_actions(){
+        let enabled=MenuInterceptions{file_actions:true,..Default::default()};
+        for (verb,outcome) in [("Windows.ModernShare",MenuOutcome::Share),("openas",MenuOutcome::ChooseApplication)] {
+            assert_eq!(intercepted_verb(Some(verb),enabled,false),Some(outcome));
+            assert_eq!(intercepted_verb(Some(verb),MenuInterceptions::default(),false),None);
+        }
+        assert_eq!(intercepted_verb(Some("sharewith"),enabled,false),None);
+    }
+    #[test]fn menu_style_routes_by_platform_capability_not_one_machine(){
+        for build in [17763,19041,19045]{assert_eq!(presentation(true,false,build,false),(false,false));}
+        for build in [22000,22621,26100,26300,30000]{
+            assert_eq!(presentation(true,false,build,false),(true,true));
+            assert_eq!(presentation(true,false,build,true),(true,true));
+            assert_eq!(presentation(false,false,build,true),(false,false));
+        }
+        for build in [18362,19041,19045]{
+            assert_eq!(presentation(true,true,build,false),(false,true));
+            assert_eq!(presentation(false,true,build,false),(false,true)); // resolved again in the worker
+            assert_eq!(presentation(false,false,build,false),(false,false));
+        }
+        assert_eq!(presentation(true,false,0,false),(true,true));
+    }
+}

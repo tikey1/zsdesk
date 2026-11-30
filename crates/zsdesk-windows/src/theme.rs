@@ -32,6 +32,16 @@ pub fn os_build() -> u32 {
     })
 }
 
+/// Explorer on Windows 10 groups the user's known folders above its drives.
+pub const fn windows10_shell(build: u32) -> bool { build >= 10240 && build < 22000 }
+
+#[cfg(test)]
+#[test]
+fn windows10_shell_uses_native_folder_groups() {
+    for build in [10240, 18362, 19045] { assert!(windows10_shell(build)); }
+    for build in [0, 22000, 26100] { assert!(!windows10_shell(build)); }
+}
+
 /// True when "Choose your app mode" is Dark.
 pub fn system_dark_mode() -> bool {
     let mut value = 1u32;
@@ -42,7 +52,7 @@ pub fn system_dark_mode() -> bool {
 }
 
 type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
-type AllowDarkModeForWindow = unsafe extern "system" fn(HWND, i32) -> i32;
+type AllowDarkModeForWindow = unsafe extern "system" fn(HWND, bool) -> bool;
 type FlushMenuThemes = unsafe extern "system" fn();
 
 fn uxtheme_ordinal(ordinal: usize) -> Option<unsafe extern "system" fn() -> isize> {
@@ -115,6 +125,14 @@ pub fn high_contrast()->bool{
     unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, Some((&mut contrast as *mut HIGHCONTRASTW).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok()
         && contrast.dwFlags.0 & 1 != 0
 }
+/// Window, window text, selection and selected text from the user's contrast theme.
+pub fn high_contrast_colors() -> Option<[[u8;3];4]> {
+    use windows::Win32::Graphics::Gdi::{GetSysColor,COLOR_WINDOW,COLOR_WINDOWTEXT,COLOR_HIGHLIGHT,COLOR_HIGHLIGHTTEXT};
+    high_contrast().then(|| [COLOR_WINDOW,COLOR_WINDOWTEXT,COLOR_HIGHLIGHT,COLOR_HIGHLIGHTTEXT].map(|role| {
+        let [r,g,b,_]=unsafe{GetSysColor(role)}.to_le_bytes();
+        [r,g,b]
+    }))
+}
 pub fn transparency_available() -> bool {
     if high_contrast(){return false;}
     let mut enabled = 1u32; let mut size = 4u32;
@@ -137,14 +155,22 @@ pub fn set_backdrop(hwnd: HWND, style: zsdesk_core::model::explorer::BackdropSty
     unsafe { DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&value as *const i32).cast(), 4) }.is_ok() && value != 1
 }
 
+/// Sets a window's dark-mode capability without replacing its theme class.
+/// Shell ItemsView owns its own class and must not be renamed to Explorer.
+pub fn allow_dark_for_window(hwnd:HWND,dark:bool){
+    if hwnd.0.is_null() { return; }
+    let dark=dark&&!high_contrast();
+    if let Some(proc) = uxtheme_ordinal(133) {
+        let allow: AllowDarkModeForWindow = unsafe { std::mem::transmute(proc) };
+        unsafe { allow(hwnd, dark); }
+    }
+}
+
 /// Applies dark/light control theme to a hosted window (tree, list).
 pub fn theme_control(hwnd: HWND, dark: bool) {
     if hwnd.0.is_null() { return; }
     let contrast=high_contrast();let dark=dark&&!contrast;
-    if let Some(proc) = uxtheme_ordinal(133) {
-        let allow: AllowDarkModeForWindow = unsafe { std::mem::transmute(proc) };
-        unsafe { allow(hwnd, dark as i32); }
-    }
+    allow_dark_for_window(hwnd,dark);
     let name = if contrast{PCWSTR::null()}else if dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
     let _ = unsafe { SetWindowTheme(hwnd, name, PCWSTR::null()) };
 }
@@ -154,6 +180,57 @@ pub fn set_dark_frame(hwnd: HWND, dark: bool) {
     let value: i32 = (dark&&!high_contrast()) as i32;
     let attribute = if os_build() >= 18985 { DWMWA_USE_IMMERSIVE_DARK_MODE } else { windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(19) };
     let _ = unsafe { DwmSetWindowAttribute(hwnd, attribute, (&value as *const i32).cast(), 4) };
+}
+
+pub struct ItemSelectionColors { pub fill: [u8;3], pub border: [u8;3], pub text: [u8;3] }
+
+/// Sample Explorer's selected ListView tile once when the desktop theme changes.
+/// Some Windows themes provide this state as a bitmap, without a fill-color property.
+pub fn explorer_selection_colors(dark:bool) -> Option<ItemSelectionColors> {
+    use windows::Win32::Graphics::Gdi::{COLOR_HIGHLIGHT,COLOR_HIGHLIGHTTEXT,GetSysColor,GdiFlush};
+    use windows::Win32::UI::Controls::{OpenThemeData,CloseThemeData,HTHEME,DrawThemeBackground,GetThemeColor,LVP_LISTITEM,LISS_SELECTED,TMT_TEXTCOLOR};
+    let rgb=|v:u32|[v as u8,(v>>8) as u8,(v>>16) as u8];
+    if high_contrast() {
+        let fill=rgb(unsafe{GetSysColor(COLOR_HIGHLIGHT)});
+        return Some(ItemSelectionColors{fill,border:fill,text:rgb(unsafe{GetSysColor(COLOR_HIGHLIGHTTEXT)})});
+    }
+    struct Theme(HTHEME);
+    impl Drop for Theme{fn drop(&mut self){let _=unsafe{CloseThemeData(self.0)};}}
+    let name=if dark { w!("DarkMode_ItemsView::ListView") } else { w!("ItemsView::ListView") };
+    let handle=unsafe{OpenThemeData(None,name)};
+    if handle.is_invalid() { return None; }
+    let theme=Theme(handle);
+    let surface=crate::gfx::Surface::new(32,24)?;
+    let base=if dark{32}else{255};
+    unsafe{std::ptr::write_bytes(surface.bits,base,surface.pixel_bytes() as usize);}
+    let rect=RECT{left:0,top:0,right:32,bottom:24};
+    unsafe{DrawThemeBackground(theme.0,surface.dc,LVP_LISTITEM.0,LISS_SELECTED.0,&rect,None)}.ok()?;
+    let _=unsafe{GdiFlush()};
+    let pixel=|x:usize,y:usize|{let i=(y*32+x)*4;unsafe{[*surface.bits.add(i+2),*surface.bits.add(i+1),*surface.bits.add(i)]}};
+    let fill=pixel(16,12);
+    if fill==[base;3] { return None; }
+    let lightness=|[r,g,b]:[u8;3]|(299*i32::from(r)+587*i32::from(g)+114*i32::from(b))/1000;
+    let text=unsafe{GetThemeColor(theme.0,LVP_LISTITEM.0,LISS_SELECTED.0,TMT_TEXTCOLOR)}.ok().map(|value|rgb(value.0))
+        .filter(|text|(lightness(*text)-lightness(fill)).abs()>=90)
+        .unwrap_or(if lightness(fill)<128{[255;3]}else{[0;3]});
+    let edge=pixel(16,0);
+    Some(ItemSelectionColors{fill,border:if edge==[base;3]{fill}else{edge},text})
+}
+
+/// Match the system caption buttons to the app strip when Windows colors title bars.
+pub fn match_accented_caption(hwnd: HWND, background: u32, foreground: u32) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR};
+    if os_build() < 22000 { return false; }
+    let mut enabled = 0u32;
+    let mut size = 4;
+    let _ = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\DWM"), w!("ColorPrevalence"),
+        RRF_RT_REG_DWORD, None, Some((&mut enabled as *mut u32).cast()), Some(&mut size)) };
+    let use_palette = enabled != 0 && !high_contrast();
+    for (attribute, color) in [(DWMWA_CAPTION_COLOR, background), (DWMWA_TEXT_COLOR, foreground)] {
+        let color = if use_palette { color } else { u32::MAX }; // DWMWA_COLOR_DEFAULT
+        let _ = unsafe { DwmSetWindowAttribute(hwnd, attribute, (&color as *const u32).cast(), 4) };
+    }
+    use_palette
 }
 
 /// Windows 11 rounded window corners (`small` for popups such as tooltips and editors).
@@ -209,6 +286,15 @@ pub fn caption_button_bounds(hwnd: HWND) -> Option<RECT> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explorer_selection_theme_has_legible_text_when_available() {
+        for dark in [false,true] {
+            if let Some(colors)=super::explorer_selection_colors(dark) {
+                println!("dark={dark} selected={:?} edge={:?} text={:?}",colors.fill,colors.border,colors.text);
+                assert_ne!(colors.fill,colors.text);
+            }
+        }
+    }
     #[test]
     fn accent_palette_uses_winui_shades() {
         // Windows 11 default blue palette.

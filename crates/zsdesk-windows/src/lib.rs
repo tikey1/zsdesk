@@ -6,7 +6,7 @@ pub mod enumerate;
 pub mod flyout_layout;
 
 #[cfg(windows)]
-pub mod desktop;
+pub mod archive;
 #[cfg(windows)]
 pub mod gfx;
 #[cfg(windows)]

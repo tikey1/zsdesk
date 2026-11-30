@@ -1,42 +1,22 @@
-//! Build edition, selected with Cargo features (see scripts/package.ps1).
+//! Build edition. This fork ships the file manager only; the alternate
+//! editions were retired.
 //!
 //! | 版本 | features |
 //! |---|---|
 //! | 标准版 | （无） |
-//! | 网络版 | `network`：FTP、SFTP/SSH、SMB 地址与网络驱动器 |
-//! | 桌面版 | `desktop`：桌面格子 |
-//! | 全量版 | `network` + `desktop`（默认） |
+//! | 网络版 | `network`：FTP、SFTP/SSH、SMB 地址与网络驱动器（默认） |
 
-pub const DESKTOP_ONLY:bool=cfg!(feature="desktop-box");
-pub const NETWORK: bool = cfg!(feature = "network")&&!DESKTOP_ONLY;
-pub const DESKTOP: bool = cfg!(feature = "desktop");
-pub const THEMED: bool = cfg!(feature = "themed")&&!DESKTOP_ONLY;
+pub const NETWORK: bool = cfg!(feature = "network");
+/// Retained for the appearance menu contract; the `themed` edition no longer
+/// exists, so appearance is selected per profile instead.
+pub const THEMED: bool = false;
 
-pub const fn profile_name() -> &'static str { if DESKTOP_ONLY{"ZSDesk-DesktopBox"}else if THEMED { "ZSDesk-Theme" } else { "ZSDesk" } }
-pub const fn application_id()->&'static str{if DESKTOP_ONLY{"ZSDesk.DesktopBox"}else if THEMED{"ZSDesk.Theme"}else{"ZSDesk.Native"}}
-pub const fn desktop_startup_value()->&'static str{if DESKTOP_ONLY{"ZSDesk.DesktopBox.Desktop"}else if THEMED{"ZSDesk.Theme.Desktop"}else{"ZSDesk.Desktop"}}
-pub const fn application_mutex() -> &'static str {
-    if DESKTOP_ONLY{"Local\\ZSDesk.DesktopBox.Application"}else if THEMED { "Local\\ZSDesk.Theme.Application" } else { "Local\\ZSDesk.Native.Application" }
-}
+pub const fn profile_name() -> &'static str { "ZSDesk" }
+pub const fn application_id() -> &'static str { "ZSDesk.Native" }
+pub const fn application_mutex() -> &'static str { "Local\\ZSDesk.Native.Application" }
 
-pub const fn key() -> &'static str {
-    if DESKTOP_ONLY{return "desktop-box";}
-    if THEMED { return "themed"; }
-    match (NETWORK, DESKTOP) {
-        (true, true) => "full",
-        (true, false) => "network",
-        (false, true) => "desktop",
-        (false, false) => "standard",
-    }
-}
+pub const fn key() -> &'static str { "full" }
 
-pub const fn name() -> &'static str {
-    if DESKTOP_ONLY{return "桌面盒子独立版";}
-    if THEMED { return "主题版"; }
-    match (NETWORK, DESKTOP) {
-        (true, true) => "全量版",
-        (true, false) => "网络版",
-        (false, true) => "桌面版",
-        (false, false) => "标准版",
-    }
+pub fn name() -> &'static str {
+    zsdesk_core::i18n::text("全量版")
 }

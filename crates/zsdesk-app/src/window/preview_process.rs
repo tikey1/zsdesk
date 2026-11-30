@@ -10,11 +10,13 @@ use zsdesk_core::model::explorer::PreviewProviderPreference;
 pub(super) mod selection;
 use selection::{ViewIdentity,ViewSnapshot};
 
+pub(super) const ACTIVATE_ENTRY:u32 = WM_APP + 192;
 pub(super) const TIMER:usize=8;
 const LOAD_TIMEOUT:Duration=Duration::from_secs(30);
 static SERIAL:AtomicU64=AtomicU64::new(1);
+fn normal_text_percent()->u16 { 100 }
 #[derive(Clone,Serialize,Deserialize)]
-struct Request{parent:u32,owner:isize,path:PathBuf,provider:PreviewProviderPreference,dark:bool,hover:bool,generation:u64,close:bool,embedded:Option<[i32;4]>}
+struct Request{#[serde(default="normal_text_percent")] text_percent:u16,parent:u32,owner:isize,path:PathBuf,provider:PreviewProviderPreference,dark:bool,hover:bool,generation:u64,close:bool,embedded:Option<[i32;4]>}
 #[derive(Serialize,Deserialize)]
 struct Status{pid:u32,hwnd:isize,generation:u64,ready:bool,kind:String,notice:String}
 
@@ -39,7 +41,7 @@ pub(super) fn cleanup(workspace:&Path){
                 let id=tail.strip_suffix(".json").or_else(||tail.strip_suffix(".tmp")).unwrap_or(tail);
                 !id.is_empty()&&id.bytes().all(|byte|byte.is_ascii_digit())
             }));
-        if !["request.json","request.tmp","status.json","status.tmp","worker.stderr.log","wps-lifecycle.json","wps-worker.json"].contains(&name.as_ref())
+        if !["request.json","request.tmp","activate.json","activate.tmp","status.json","status.tmp","worker.stderr.log","wps-lifecycle.json","wps-worker.json"].contains(&name.as_ref())
             && !protocol && !(name.starts_with("wps-")&&name.ends_with(".pdf")){continue;}
         if item.path().symlink_metadata().is_ok_and(|metadata|metadata.is_file()&&metadata.file_attributes()&0x400==0){let _=fs::remove_file(item.path());}
     }}
@@ -57,12 +59,12 @@ impl PreviewProcess {
     fn open_impl(owner:HWND,path:&Path,provider:PreviewProviderPreference,dark:bool,hover:bool,embedded:Option<[i32;4]>)->Result<Self>{
         let root=std::env::var_os("ZSDESK_PREVIEW_ROOT").map(PathBuf::from)
             .unwrap_or_else(||dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join(crate::edition::profile_name()).join("previews"));
-        if !root.is_absolute(){bail!("预览缓存目录必须是绝对路径");}
+        if !root.is_absolute(){bail!("{}", zsdesk_core::tr_format!("预览缓存目录必须是绝对路径"));}
         fs::create_dir_all(&root)?;
         let workspace=root.join(format!("preview-{}-{}-{}",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
         fs::create_dir(&workspace)?;
-        let request=Request{parent:std::process::id(),owner:owner.0 as isize,path:path.to_path_buf(),provider,dark,hover,generation:1,close:false,embedded};
+        let request=Request{text_percent:100,parent:std::process::id(),owner:owner.0 as isize,path:path.to_path_buf(),provider,dark,hover,generation:1,close:false,embedded};
         // Errors before spawning still own this newly created protocol directory.
         let prepared=(||->Result<_>{
             write_json(&workspace.join("request.json"),&request)?;
@@ -94,6 +96,17 @@ impl PreviewProcess {
     }
     pub(super) fn owns_window(&self,hwnd:HWND)->bool{hwnd==self.hwnd.get()&&!hwnd.0.is_null()||unsafe{IsChild(self.hwnd.get(),hwnd)}.as_bool()}
     pub(super) fn pre_translate(&mut self,_message:&MSG)->bool{false}
+    pub(super) fn activation(&self, slot:&super::Slot, pid:usize, generation:u64)->Option<PathBuf> {
+        if self.request.generation != generation || self.child.borrow().as_ref()?.id() as usize != pid { return None; }
+        let snapshot = ViewSnapshot::capture(slot)?;
+        if self.selection.as_ref() != Some(&snapshot.identity) { return None; }
+        let file = self.workspace.join("activate.json");
+        if fs::metadata(&file).ok()?.len() > 65536 { return None; }
+        let (number,target):(u64,PathBuf) = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+        let base = &self.request.path;
+        if number != generation || !base.is_absolute() || target.components().any(|c| matches!(c,std::path::Component::ParentDir)) { return None; }
+        (target == *base || target.parent() == Some(base)).then_some(target)
+    }
     fn layout(&mut self,bounds:[i32;4]){
         let hwnd=self.hwnd.get();if hwnd.0.is_null(){return;}
         let mut current=RECT::default();let _=unsafe{GetWindowRect(hwnd,&mut current)};
@@ -101,6 +114,12 @@ impl PreviewProcess {
         if [origin.x,origin.y,current.right-current.left,current.bottom-current.top]!=bounds{
             let _=unsafe{SetWindowPos(hwnd,None,bounds[0],bounds[1],bounds[2],bounds[3],SWP_NOACTIVATE|SWP_NOZORDER|SWP_ASYNCWINDOWPOS)};
         }
+    }
+    pub(super) fn set_text_percent(&mut self,percent:u16)->Result<()>{
+        if self.request.text_percent==percent {return Ok(());}
+        let mut next=self.request.clone();next.text_percent=percent;
+        if self.child.borrow().is_some(){write_json(&self.workspace.join("request.json"),&next)?;}
+        self.request=next;Ok(())
     }
     pub(super) fn set_dark(&mut self,dark:bool)->Result<()>{
         if self.request.dark==dark{return Ok(());}
@@ -123,7 +142,7 @@ impl PreviewProcess {
             self.release_exited();
             if !exit.success(){
                 super::diagnostics::record("preview","worker-exit",exit.code());
-                return Some(format!("预览宿主异常退出（{exit}），文件管理窗口可继续使用。"));
+                return Some(zsdesk_core::tr_format!("预览宿主异常退出（{exit}），文件管理窗口可继续使用。", exit=exit));
             }
             return None;
         }
@@ -139,7 +158,7 @@ impl PreviewProcess {
         }
         if self.is_open()&&!self.ready.get()&&self.started.elapsed()>LOAD_TIMEOUT{
             super::diagnostics::record("preview","load-timeout",Some(0x800705b4u32 as i32));
-            self.close();return Some("预览加载超时，已关闭预览宿主；文件管理窗口可继续使用。".into());
+            self.close();return Some(zsdesk_core::i18n::text("预览加载超时，已关闭预览宿主；文件管理窗口可继续使用。").into());
         }
         None
     }
@@ -186,14 +205,14 @@ pub(crate) fn run_if_requested()->Option<Result<()>>{
     if let Some(result)=super::wps_preview::run_worker_if_requested(){return Some(result);}
     if std::env::args_os().nth(1).as_deref()!=Some(std::ffi::OsStr::new("--preview-worker")){return None;}
     Some((||{
-        let path=PathBuf::from(std::env::args_os().nth(2).context("缺少预览请求")?);
-        if std::env::args_os().count()!=3||!path.is_absolute(){bail!("预览请求无效");}
+        let path=PathBuf::from(std::env::args_os().nth(2).context(zsdesk_core::i18n::text("缺少预览请求"))?);
+        if std::env::args_os().count()!=3||!path.is_absolute(){bail!("{}", zsdesk_core::tr_format!("预览请求无效"));}
         unsafe{OleInitialize(None)}?;
         let result=run_worker(&path);
         unsafe{OleUninitialize();}result
     })())
 }
-fn read_request(path:&Path)->Result<Request>{let bytes=fs::read(path)?;if bytes.len()>65536{bail!("预览请求过长");}Ok(serde_json::from_slice(&bytes)?)}
+fn read_request(path:&Path)->Result<Request>{let bytes=fs::read(path)?;if bytes.len()>65536{bail!("{}", zsdesk_core::tr_format!("预览请求过长"));}Ok(serde_json::from_slice(&bytes)?)}
 fn owner_alive(request:&Request)->bool{
     let mut pid=0;let hwnd=HWND(request.owner as*mut _);unsafe{GetWindowThreadProcessId(hwnd,Some(&mut pid));}
     pid==request.parent&&unsafe{IsWindow(Some(hwnd))}.as_bool()
@@ -203,6 +222,7 @@ fn run_worker(path:&Path)->Result<()>{
     let owner=HWND(request.owner as*mut _);
     let bounds=request.embedded.map(|r|RECT{left:r[0],top:r[1],right:r[0]+r[2],bottom:r[1]+r[3]});
     let mut preview=super::quick_preview::QuickPreview::create_worker(owner,request.provider,request.dark,request.hover,bounds)?;
+    preview.set_text_percent(request.text_percent);
     let status_path=path.with_file_name("status.json");
     let load=|preview:&mut super::quick_preview::QuickPreview,request:&Request|->Result<()>{
         let hwnd=preview.window();
@@ -231,12 +251,19 @@ fn run_worker(path:&Path)->Result<()>{
             if !owner_alive(&request){break;}
             if let Ok(next)=read_request(path){
                 if next.parent!=request.parent||next.owner!=request.owner||next.close{break;}
+                if next.text_percent!=request.text_percent {preview.set_text_percent(next.text_percent);request.text_percent=next.text_percent;}
                 if next.dark!=request.dark{preview.set_dark(next.dark);request.dark=next.dark;}
                 if next.generation!=request.generation{request=next;load(&mut preview,&request)?;}
             }
             continue;
         }
         if !preview.pre_translate(&message){unsafe{let _=TranslateMessage(&message);DispatchMessageW(&message);}}
+        if let Some(target) = preview.take_activation() {
+            if request.embedded.is_some() && owner_alive(&request) {
+                write_json(&path.with_file_name("activate.json"), &(request.generation,target))?;
+                let _ = unsafe { PostMessageW(Some(owner), ACTIVATE_ENTRY, WPARAM(std::process::id() as usize), LPARAM(request.generation as isize)) };
+            }
+        }
     }
     preview.close();Ok(())
 }
@@ -258,8 +285,10 @@ pub(super) fn sync_pane(owner:HWND,slot:&super::Slot,pane:&mut Option<PreviewPro
     let identity=snapshot.as_ref().map(|snapshot|snapshot.identity.clone());
     // The 100 ms supervision timer must not continuously enter Shell to fetch
     // the same selection. The native selection revision invalidates this cache.
-    let unchanged=pane.as_ref().is_some_and(|pane|pane.selection==identity);
-    let path=if unchanged{pane.as_ref().unwrap().request.path.clone()}
+    let unchanged=identity.is_some() && pane.as_ref().is_some_and(|pane|pane.selection==identity);
+    let parent_file=slot.try_borrow().ok().and_then(|s|s.as_ref().and_then(|state|state.columns.preview_file.clone()));
+    let from_parent=parent_file.is_some();
+    let path=if let Some(file)=parent_file {file} else if unchanged {pane.as_ref().unwrap().request.path.clone()}
         else{snapshot.as_ref().and_then(|snapshot|snapshot.selected_path(slot)).unwrap_or_default()};
     // A COM callback may have switched tabs, moved a pane or closed the window.
     if snapshot.as_ref().is_some_and(|snapshot|!snapshot.current(slot,true))||pane_context(slot)!=context{return;}
@@ -267,11 +296,11 @@ pub(super) fn sync_pane(owner:HWND,slot:&super::Slot,pane:&mut Option<PreviewPro
     if pane.is_none(){
         match PreviewProcess::open_impl(owner,&path,provider,dark,false,Some(bounds)){
             Ok(process)=>*pane=Some(process),
-            Err(error)=>if let Ok(mut slot)=slot.try_borrow_mut(){if let Some(state)=slot.as_mut(){state.show_message(format!("无法打开预览窗格：{error}"));}},
+            Err(error)=>if let Ok(mut slot)=slot.try_borrow_mut(){if let Some(state)=slot.as_mut(){state.show_message(zsdesk_core::tr_format!("无法打开预览窗格：{error}", error=error));}},
         }
     }
     if let Some(pane)=pane.as_mut(){
-        if pane.update(&path).is_ok(){pane.selection=identity;}
+        if pane.update(&path).is_ok(){pane.selection=if from_parent{None}else{identity};}
         let _=pane.set_dark(dark);pane.layout(bounds);
     }
 }
@@ -296,7 +325,7 @@ mod lifecycle_tests {
         fs::create_dir_all(&root)?;
         let workspace=root.join(format!("preview-exit-test-{}-{}",std::process::id(),SERIAL.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&workspace)?;
-        let request=Request{parent:std::process::id(),owner:0,path:root.join("selected-document.txt"),
+        let request=Request{text_percent:100,parent:std::process::id(),owner:0,path:root.join("selected-document.txt"),
             provider:PreviewProviderPreference::System,dark:false,hover:false,generation:1,close:false,
             embedded:embedded.then_some([0,0,200,200])};
         write_json(&workspace.join("request.json"),&request)?;

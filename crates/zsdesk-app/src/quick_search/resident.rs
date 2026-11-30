@@ -7,13 +7,13 @@ use windows::{core::w,Win32::{Foundation::{HWND,LPARAM,LRESULT,WPARAM,HINSTANCE}
 const EVENT:u32=WM_APP+75;
 const HOTKEY:i32=0x5a53;
 const LIFETIME_TIMER:usize=1;
-struct State{profile:PathBuf,registered:bool,hotkey:String,error:Option<String>,persistent:bool,visible:bool}
+struct State{profile:PathBuf,registered:bool,registration_id:i32,hotkey:String,error:Option<String>,persistent:bool,start_with_windows:bool,permanent_forwarding:bool,visible:bool,lifetime_check:std::time::Instant}
 
 fn chord(text:&str)->Result<(HOT_KEY_MODIFIERS,u32)>{control::native_hotkey(text)}
 fn focus_main(profile:&Path,settings:bool)->Result<()>{
     if !settings{return super::popup::show(profile);}
     if crate::instance::focus_search(profile,settings)?{return Ok(());}
-    let args=vec![if settings{"--search-settings"}else{"--focus-search"}.into(),"--profile-dir".into(),profile.parent().context("配置目录缺失")?.as_os_str().to_owned()];
+    let args=vec![if settings{"--search-settings"}else{"--focus-search"}.into(),"--profile-dir".into(),profile.parent().context(zsdesk_core::i18n::text("配置目录缺失"))?.as_os_str().to_owned()];
     if !crate::runtime::enqueue_local(profile,args.clone())?{
         use std::os::windows::process::CommandExt;
         std::process::Command::new(std::env::current_exe()?).args(args).creation_flags(0x08000000).spawn()?;
@@ -22,30 +22,47 @@ fn focus_main(profile:&Path,settings:bool)->Result<()>{
 }
 fn configure(hwnd:HWND,state:&mut State)->Result<bool>{
     let prefs=control::load(&state.profile)?.preferences;
+    state.start_with_windows=prefs.enabled&&prefs.start_with_windows;
+    state.permanent_forwarding=crate::explorer_forwarder::permanent_enabled(&state.profile);
     let requested=if prefs.enabled{Some(chord(&prefs.hotkey)?)}else{None};
     state.error=None;
     if state.registered&&prefs.enabled&&state.hotkey.eq_ignore_ascii_case(&prefs.hotkey){
         control::write_status(&state.profile,None,false,&state.hotkey,true);return Ok(true);
     }
-    let previous=state.registered.then(||chord(&state.hotkey).ok()).flatten();
-    if state.registered{unsafe{UnregisterHotKey(Some(hwnd),HOTKEY)}?;state.registered=false;}
     if let Some((mods,key))=requested{
-        match unsafe{RegisterHotKey(Some(hwnd),HOTKEY,mods,key)}{
-            Ok(())=>{state.registered=true;state.hotkey=prefs.hotkey.clone();},
+        let next_id=if state.registered && state.registration_id==HOTKEY{HOTKEY+1}else{HOTKEY};
+        match unsafe{RegisterHotKey(Some(hwnd),next_id,mods,key)}{
+            Ok(())=>{
+                if state.registered {
+                    if let Err(error)=unsafe{UnregisterHotKey(Some(hwnd),state.registration_id)}{
+                        let _=unsafe{UnregisterHotKey(Some(hwnd),next_id)};return Err(error.into());
+                    }
+                }
+                state.registration_id=next_id;state.registered=true;state.hotkey=prefs.hotkey.clone();
+                crate::fast_search::prime_shortcut(&state.profile);
+            },
             Err(error)=>{
                 let reason=match error.code().0 as u32{
-                    0x80070581=>"已被其他程序占用",
-                    0x800705b3=>"需要在已登录用户的交互式会话中运行",
-                    _=>"系统未接受注册",
+                    0x80070581=>zsdesk_core::i18n::text("已被其他程序占用"),
+                    0x800705b3=>zsdesk_core::i18n::text("需要在已登录用户的交互式会话中运行"),
+                    _=>zsdesk_core::i18n::text("系统未接受注册"),
                 };
-                state.error=Some(format!("快捷键 {} 未注册（{reason}）：{error}",prefs.hotkey));
-                if let Some((mods,key))=previous{if unsafe{RegisterHotKey(Some(hwnd),HOTKEY,mods,key)}.is_ok(){state.registered=true;state.error.as_mut().unwrap().push_str("；原快捷键仍可使用");}}
+                state.error=Some(zsdesk_core::tr_format!("快捷键 {} 未注册（{reason}）：{error}" , prefs.hotkey, reason=reason, error=error));
+                if state.registered{
+                    state.error.as_mut().unwrap().push_str(zsdesk_core::i18n::text("；原快捷键仍可使用"));
+                    if let Err(e)=control::restore_rejected_chord(&state.profile,&prefs.hotkey,&state.hotkey){
+                        state.error=Some(format!("{} ({e:#})",state.error.take().unwrap_or_default()));
+                    }
+                }
                 if !state.registered{state.hotkey=prefs.hotkey.clone();}
             },
         }
-    }else{state.hotkey=prefs.hotkey.clone();}
+    }else{if state.registered{unsafe{UnregisterHotKey(Some(hwnd),state.registration_id)}?;state.registered=false;crate::fast_search::release_shortcut_layout(&state.profile);}state.hotkey=prefs.hotkey.clone();}
     control::write_status(&state.profile,state.error.as_deref(),false,&state.hotkey,state.registered);
-    Ok(prefs.enabled||crate::explorer_forwarder::owns_integration(&state.profile))
+    Ok(prefs.enabled||super::needs_background(&state.profile))
+}
+fn window_scoped(visible:bool,login:bool,permanent_forwarding:bool)->bool{
+    !visible && !login && !permanent_forwarding
 }
 unsafe extern "system" fn proc(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
     if message==WM_NCCREATE{
@@ -53,9 +70,10 @@ unsafe extern "system" fn proc(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->LRESU
     }
     let pointer=unsafe{GetWindowLongPtrW(hwnd,GWLP_USERDATA)}as*mut State;
     if pointer.is_null(){return unsafe{DefWindowProcW(hwnd,message,wp,lp)};}
-    if message==WM_HOTKEY&&wp.0==HOTKEY as usize{
-        let profile=unsafe{&*pointer}.profile.clone();let result=focus_main(&profile,false);
-        let state=unsafe{&mut*pointer};state.error=result.err().map(|error|format!("无法打开快速搜索：{error:#}"));state.visible=super::popup::is_open();
+    if message==WM_HOTKEY&&unsafe{(*pointer).registered&&wp.0==(*pointer).registration_id as usize}{
+        if super::shortcut::dialog_active() || crate::utility_panel::hide_search_if_foreground(){return LRESULT(0);}
+        super::timing::wake();let profile=unsafe{&*pointer}.profile.clone();let result=focus_main(&profile,false);
+        let state=unsafe{&mut*pointer};state.error=result.err().map(|error|zsdesk_core::tr_format!("无法打开快速搜索：{error:#}", error=error));state.visible=super::popup::is_open();
         control::write_status(&profile,state.error.as_deref(),state.visible,&state.hotkey,state.registered);return LRESULT(0);
     }
     if message==EVENT{
@@ -63,6 +81,7 @@ unsafe extern "system" fn proc(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->LRESU
         match action{
             Some("stop")=>{let _=unsafe{DestroyWindow(hwnd)};},
             Some("reload")=>{
+                crate::utility_panel::refresh_search_colors();
                 let result=configure(hwnd,unsafe{&mut*pointer});
                 match result{Ok(persistent)=>{
                     unsafe{&mut*pointer}.persistent=persistent;
@@ -73,20 +92,29 @@ unsafe extern "system" fn proc(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->LRESU
             }
             Some("open"|"settings"|"rebuild")=>{
                 let result=focus_main(&profile,action!=Some("open"));let state=unsafe{&mut*pointer};
-                state.error=result.err().map(|error|format!("无法打开搜索窗口：{error:#}"));state.visible=super::popup::is_open();
+                state.error=result.err().map(|error|zsdesk_core::tr_format!("无法打开搜索窗口：{error:#}" , error=error));state.visible=super::popup::is_open();
                 control::write_status(&profile,state.error.as_deref(),state.visible,&state.hotkey,state.registered);
             },_=>{}
         }return LRESULT(0);
     }
     if message==WM_TIMER&&wp.0==LIFETIME_TIMER{
         let state=unsafe{&mut*pointer};let visible=super::popup::is_open();
+        if state.lifetime_check.elapsed()>=std::time::Duration::from_secs(1){
+            state.lifetime_check=std::time::Instant::now();
+            state.permanent_forwarding=crate::explorer_forwarder::permanent_enabled(&state.profile);
+            state.persistent=control::load(&state.profile).is_ok_and(|configuration|configuration.preferences.enabled)||super::needs_background(&state.profile);
+        }
+        if window_scoped(visible,state.start_with_windows,state.permanent_forwarding) && crate::runtime::stop_unowned_background(){
+            let _=unsafe{DestroyWindow(hwnd)};return LRESULT(0);
+        }
         if state.visible!=visible{state.visible=visible;control::write_status(&state.profile,state.error.as_deref(),visible,&state.hotkey,state.registered);}
         if !unsafe{&*pointer}.persistent&&!super::popup::is_open(){let _=unsafe{DestroyWindow(hwnd)};}
         return LRESULT(0);
     }
     if message==WM_DESTROY{
+        let state=unsafe{&*pointer};crate::fast_search::release_shortcut_layout(&state.profile);
         super::popup::close();let _=unsafe{KillTimer(Some(hwnd),LIFETIME_TIMER)};
-        let state=unsafe{&mut*pointer};if state.registered{let _=unsafe{UnregisterHotKey(Some(hwnd),HOTKEY)};state.registered=false;}
+        let state=unsafe{&mut*pointer};if state.registered{let _=unsafe{UnregisterHotKey(Some(hwnd),state.registration_id)};state.registered=false;}
         control::write_status(&state.profile,state.error.as_deref(),false,&state.hotkey,false);unsafe{PostQuitMessage(0)};return LRESULT(0);
     }
     unsafe{DefWindowProcW(hwnd,message,wp,lp)}
@@ -98,20 +126,26 @@ pub(super) fn run(profile:PathBuf,action:Action,instance:&control::Instance)->Re
     if action!=Action::Resident{focus_main(&profile,action==Action::Settings)?;}
     // An explicitly opened modeless popup still needs its STA message pump
     // when the user deliberately keeps the global shortcut disabled.
-    if action!=Action::Open&&!configuration.preferences.enabled&&!crate::explorer_forwarder::owns_integration(&profile){return Ok(());}
+    if action!=Action::Open&&!configuration.preferences.enabled&&!super::needs_background(&profile){return Ok(());}
     let module=HINSTANCE(unsafe{GetModuleHandleW(None)}?.0);let class=w!("ZSDesk.SearchHotkey");
     unsafe{RegisterClassW(&WNDCLASSW{hInstance:module,lpfnWndProc:Some(proc),lpszClassName:class,..Default::default()});}
-    let mut state=Box::new(State{profile,registered:false,hotkey:String::new(),error:None,persistent:false,visible:false});
+    let mut state=Box::new(State{profile,registered:false,registration_id:HOTKEY,hotkey:String::new(),error:None,persistent:false,start_with_windows:false,permanent_forwarding:false,visible:false,lifetime_check:std::time::Instant::now()});
     let hwnd=unsafe{CreateWindowExW(WS_EX_TOOLWINDOW,class,w!("ZSdesk"),WS_POPUP,0,0,0,0,None,None,Some(module),Some((&mut*state as*mut State).cast()))}?;
     struct Window(HWND);impl Drop for Window{fn drop(&mut self){if unsafe{IsWindow(Some(self.0))}.as_bool(){let _=unsafe{DestroyWindow(self.0)};}}}let _window=Window(hwnd);
     state.persistent=configure(hwnd,&mut state)?;let listener=instance.listen_native(hwnd,EVENT)?;
     unsafe{SetTimer(Some(hwnd),LIFETIME_TIMER,250,None);}
     let mut msg=MSG::default();while unsafe{GetMessageW(&mut msg,None,0,0)}.0>0{unsafe{let _=TranslateMessage(&msg);DispatchMessageW(&msg);}}
-    drop(listener);Ok(())
+    drop(listener);zsdesk_windows::shell::file_transfer::persist_thread_clipboard()?;Ok(())
 }
 
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn permanent_folder_forwarding_survives_window_close_without_login_startup(){
+        assert!(!window_scoped(false,false,true));
+        assert!(window_scoped(false,false,false));
+        assert!(!window_scoped(true,false,false));
+        assert!(!window_scoped(false,true,false));
+    }
     #[test]fn hotkey_translation_keeps_modifiers_and_reserved_keys(){
         let (mods,key)=chord("Ctrl+Alt+Space").unwrap();assert!(mods.contains(MOD_CONTROL)&&mods.contains(MOD_ALT));assert_eq!(key,VK_SPACE.0 as u32);
         assert!(chord("Ctrl+F12").is_err());assert_eq!(chord("Alt+F10").unwrap().1,VK_F10.0 as u32);
@@ -144,7 +178,7 @@ pub(super) fn run(profile:PathBuf,action:Action,instance:&control::Instance)->Re
             let owner=make()?;let blocker=make()?;let probe=make()?;
             let profile=output.join("explorer-session.json");let config=profile.with_file_name("quick-search.json");
             let write=|enabled:bool,hotkey:&str|->Result<()>{fs::write(&config,serde_json::to_vec(&control::Configuration{preferences:zsdesk_core::model::explorer::QuickSearchPreferences{enabled,hotkey:hotkey.into(),start_with_windows:false},startup_command:None})?)?;Ok(())};
-            let mut state=State{profile,registered:false,hotkey:String::new(),error:None,persistent:false,visible:false};
+            let mut state=State{profile,registered:false,registration_id:HOTKEY,hotkey:String::new(),error:None,persistent:false,start_with_windows:false,permanent_forwarding:false,visible:false,lifetime_check:std::time::Instant::now()};
             write(true,"Ctrl+Alt+Shift+F23")?;let initial=configure(owner.0,&mut state)?;
             let (old_mods,old_key)=chord("Ctrl+Alt+Shift+F23")?;
             let initial_status=serde_json::json!({"stage":"initial-registration","hwnd":owner.0.0 as usize,"modifiers":old_mods.0,"vk":old_key,

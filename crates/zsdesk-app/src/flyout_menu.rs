@@ -1,5 +1,5 @@
 //! Application menus (ZSUI specs) shown as Windows 11 style flyouts by the
-//! file window and the desktop fences. High contrast keeps the native Win32
+//! file window. High contrast keeps the native Win32
 //! menu, which follows the system's contrast colors and assistive tooling.
 use windows::{core::PCWSTR, Win32::{Foundation::{HWND, POINT}, UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, TrackPopupMenu, HMENU, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
@@ -74,7 +74,7 @@ fn tidy_separators(items: Vec<FlyoutItem>) -> Vec<FlyoutItem> {
 
 fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() }
 
-fn native(owner: HWND, spec: &MenuSpec, anchor: Anchor) -> Option<String> {
+pub(crate) fn native(owner: HWND, spec: &MenuSpec, anchor: Anchor) -> Option<String> {
     let mut ids = Vec::new();
     let menu = build_native(spec, &mut ids)?;
     let (point, flags) = match anchor {

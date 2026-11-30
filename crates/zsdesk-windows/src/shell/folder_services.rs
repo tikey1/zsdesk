@@ -1,0 +1,168 @@
+//! Shell services shared by the file manager (folder picking, item shell verbs,
+//! and the sign-in registry value). These were previously hosted in the
+//! desktop module; the folder side keeps them after that module was retired.
+
+use std::path::{Path, PathBuf};
+
+use windows::{
+    core::{w, Result, PCWSTR},
+    Win32::{
+        Foundation::HWND,
+        System::{
+            Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
+            Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ},
+        },
+        UI::{
+            Shell::{
+                Common::{ITEMIDLIST, STRRET},
+                FileOpenDialog, IFileOpenDialog, IShellFolder, IShellItem, SHBindToParent,
+                SHGetKnownFolderPath, ShellExecuteExW, StrRetToStrW, FOLDERID_Desktop,
+                FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, KF_FLAG_DEFAULT, SEE_MASK_INVOKEIDLIST,
+                SHGDN_FOREDITING, SHGDN_INFOLDER, SHELLEXECUTEINFOW,
+                SIGDN_FILESYSPATH,
+            },
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    },
+};
+
+use crate::shell::menu::items_ui_object;
+
+/// The data object for dragging or copying items.
+pub fn data_object(owner: HWND, pidls: &[Vec<u8>]) -> Result<windows::Win32::System::Com::IDataObject> {
+    items_ui_object(owner, pidls)
+}
+
+/// Background folder for "新建" / "粘贴" in a folder view.
+pub fn folder_for_path(path: &Path) -> Result<IShellFolder> {
+    let item: IShellItem = unsafe { crate::shell::shell_item(&zsdesk_core::model::explorer::ShellLocation::Path(path.to_path_buf()))? };
+    unsafe { item.BindToHandler(None, &windows::Win32::UI::Shell::BHID_SFObject) }
+}
+
+fn display_name(folder: &IShellFolder, child: *const ITEMIDLIST, flags: u32) -> Option<String> {
+    let mut value = STRRET::default();
+    unsafe { folder.GetDisplayNameOf(child, windows::Win32::UI::Shell::SHGDNF(flags), &mut value) }.ok()?;
+    let mut text = windows::core::PWSTR::null();
+    unsafe { StrRetToStrW(&mut value, Some(child), &mut text) }.ok()?;
+    Some(unsafe { crate::shell::take(text) })
+}
+
+/// Renames through the parent folder (`IShellFolder::SetNameOf`).
+pub fn rename(owner: HWND, pidl: &[u8], name: &str) -> Result<()> {
+    let mut last: *mut ITEMIDLIST = std::ptr::null_mut();
+    let parent: IShellFolder = unsafe { SHBindToParent(pidl.as_ptr().cast(), Some(&mut last))? };
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let mut out: *mut ITEMIDLIST = std::ptr::null_mut();
+    unsafe { parent.SetNameOf(Some(owner), last, PCWSTR(wide.as_ptr()), windows::Win32::UI::Shell::SHGDNF((SHGDN_INFOLDER.0 | SHGDN_FOREDITING.0) as u32), Some(&mut out))? };
+    if !out.is_null() { unsafe { CoTaskMemFree(Some(out.cast())) }; }
+    Ok(())
+}
+
+/// Opens an item with its default verb (works for virtual items too).
+pub fn open(owner: HWND, pidl: &[u8], verb: Option<&str>) -> Result<()> {
+    let verb: Option<Vec<u16>> = verb.map(|v| v.encode_utf16().chain(Some(0)).collect());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32, fMask: SEE_MASK_INVOKEIDLIST, hwnd: owner,
+        lpVerb: verb.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())), nShow: SW_SHOWNORMAL.0,
+        lpIDList: pidl.as_ptr() as *mut _, ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }
+}
+
+/// The user's Desktop folder path (a Shell known folder).
+pub fn user_desktop() -> Option<PathBuf> {
+    let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()? };
+    Some(PathBuf::from(unsafe { crate::shell::take(path) }))
+}
+
+/// Folder picker ("选择要映射的文件夹").
+pub fn pick_folder(owner: HWND, title: &str) -> Option<PathBuf> {
+    let dialog: IFileOpenDialog = unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()? };
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let options = dialog.GetOptions().ok()?;
+        dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        Some(PathBuf::from(crate::shell::take(path)))
+    }
+}
+
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+
+pub fn autostart_command(value_name: &str) -> Result<Option<String>> {
+    let name: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+    let mut size = 0;
+    let status = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, None, None, Some(&mut size)) };
+    if status.0 == 2 { return Ok(None); }
+    status.ok()?;
+    if !(2..=65_536).contains(&size) || size % 2 != 0 {
+        return Err(windows::core::Error::new(windows::core::HRESULT(0x8007000Du32 as i32), "登录启动项格式无效"));
+    }
+    let mut buffer = vec![0u16; size as usize / 2 + 1];
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, None,
+        Some(buffer.as_mut_ptr().cast()), Some(&mut size)) }.ok()?;
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Ok(Some(String::from_utf16_lossy(&buffer[..end])))
+}
+
+/// Commands include both the absolute executable and explicit profile directory.
+/// Extra arguments or another executable/profile never count as owned state.
+pub fn autostart_owned(current: &str, expected: &str) -> bool {
+    !expected.trim().is_empty() && current.trim().eq_ignore_ascii_case(expected.trim())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutostartChange { Unchanged, Write, Delete }
+fn autostart_change(current: Option<&str>, expected: &str, enabled: bool) -> Result<AutostartChange> {
+    if expected.trim().is_empty() || current.is_some_and(|value| !autostart_owned(value, expected)) {
+        return Err(windows::core::Error::new(windows::core::HRESULT(0x800700B7u32 as i32), "登录启动项属于另一安装或配置，现有设置已保留"));
+    }
+    Ok(match (current.is_some(), enabled) {
+        (true, false) => AutostartChange::Delete, (false, true) => AutostartChange::Write, _ => AutostartChange::Unchanged,
+    })
+}
+
+/// Changes only an absent entry or the exact command owned by this installation
+/// and profile. Conflicting entries are neither replaced nor removed.
+pub fn set_autostart(value_name: &str, expected: &str, enabled: bool) -> Result<()> {
+    let current = autostart_command(value_name)?;
+    let change = autostart_change(current.as_deref(), expected, enabled)?;
+    if change == AutostartChange::Unchanged { return Ok(()); }
+    // A second read prevents acting on an entry changed while the menu was open.
+    if autostart_command(value_name)? != current {
+        return Err(windows::core::Error::new(windows::core::HRESULT(0x800700AAu32 as i32), "登录启动项已变化，请重新打开设置"));
+    }
+    let name: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+    match change {
+        AutostartChange::Write => {
+            let data: Vec<u16> = expected.encode_utf16().chain(Some(0)).collect();
+            unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(name.as_ptr()), REG_SZ.0, Some(data.as_ptr().cast()), (data.len() * 2) as u32) }.ok()
+        }
+        AutostartChange::Delete => unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, PCWSTR(name.as_ptr())) }.ok(),
+        AutostartChange::Unchanged => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::*;
+    const OWN: &str = r#""C:\Apps\ZSDesk\ZSDesk.exe" --profile-dir "C:\Profiles\Main""#;
+    #[test]
+    fn only_the_exact_executable_and_profile_can_be_changed() {
+        assert_eq!(autostart_change(None, OWN, true).unwrap(), AutostartChange::Write);
+        assert_eq!(autostart_change(Some(OWN), OWN, true).unwrap(), AutostartChange::Unchanged);
+        assert_eq!(autostart_change(Some(OWN), OWN, false).unwrap(), AutostartChange::Delete);
+        assert_eq!(autostart_change(None, OWN, false).unwrap(), AutostartChange::Unchanged);
+        assert!(autostart_owned(&OWN.to_ascii_lowercase(), OWN));
+        for foreign in [OWN.replace("Main", "Other"), OWN.replace("ZSDesk.exe", "Other.exe"),
+            format!("{OWN} --other")] {
+            assert!(!autostart_owned(&foreign, OWN));
+            assert!(autostart_change(Some(&foreign), OWN, true).is_err());
+            assert!(autostart_change(Some(&foreign), OWN, false).is_err());
+        }
+        assert!(!autostart_owned("", ""));
+    }
+}

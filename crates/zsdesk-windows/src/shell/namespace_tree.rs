@@ -17,8 +17,8 @@ use windows::{
         System::{
             Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
             Ole::IOleWindow,
-            Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
-            SystemServices::SFGAO_STREAM,
+            Registry::{RegGetValueW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+            SystemServices::{SFGAO_NONENUMERATED, SFGAO_STREAM},
         },
         UI::{
             Controls::{TVGN_CARET, TVM_SELECTITEM, TVM_SETBKCOLOR, TVM_SETTEXTCOLOR, TVM_SETEXTENDEDSTYLE,
@@ -39,7 +39,7 @@ use windows::{
                 NTSCS2_NOSINGLETONAUTOEXPAND,
                 SHCONTF_FOLDERS, SHCONTF_NAVIGATION_ENUM, SHFILEINFOW, SHGFI_OPENICON, SHGFI_PIDL, SHGFI_SMALLICON, SHGFI_SYSICONINDEX,
                 FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Documents, FOLDERID_Pictures,
-                FOLDERID_Music, FOLDERID_Videos, FOLDERID_RecycleBinFolder, FOLDERID_NetworkFolder,
+                FOLDERID_Music, FOLDERID_Videos, FOLDERID_RecycleBinFolder, FOLDERID_NetworkFolder, FOLDERID_Libraries,
                 KF_FLAG_DEFAULT,
             },
             WindowsAndMessaging::{EnumChildWindows, FindWindowExW, GetClassNameW, GetWindowRect, MoveWindow,
@@ -83,14 +83,36 @@ fn root_style(root:InitialRoot,initial:InitialRoot)->u32 {
     (NSTCRS_VISIBLE.0 | if root==initial {NSTCRS_EXPANDED.0}else{0}) as u32
 }
 
+fn registry_dword(hive: HKEY, key: PCWSTR, name: PCWSTR) -> Option<u32> {
+    let mut value = 0u32;
+    let mut bytes = 4u32;
+    unsafe { RegGetValueW(hive, key, name, RRF_RT_REG_DWORD, None, Some((&mut value as *mut u32).cast()), Some(&mut bytes)) }
+        .is_ok().then_some(value)
+}
+
+fn show_libraries(attributes: Option<u32>, pinned: Option<u32>, show_all: bool, legacy_default: bool) -> bool {
+    !attributes.is_some_and(|bits| bits & SFGAO_NONENUMERATED.0 != 0)
+        && (show_all || pinned.map_or(legacy_default, |value| value != 0))
+}
+
+fn system_libraries_visible() -> bool {
+    use windows::core::w;
+    // HKCR is the effective Classes view for the current user and the native architecture.
+    let attributes = registry_dword(HKEY_CLASSES_ROOT, w!(r"CLSID\{031E4825-7B94-4DC3-B131-E946B44C8DD5}\ShellFolder"), w!("Attributes"));
+    let pinned = registry_dword(HKEY_CLASSES_ROOT, w!(r"CLSID\{031E4825-7B94-4DC3-B131-E946B44C8DD5}"), w!("System.IsPinnedToNameSpaceTree"));
+    let show_all = registry_dword(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"), w!("NavPaneShowAllFolders"));
+    show_libraries(attributes, pinned, show_all.unwrap_or(0) != 0, crate::theme::windows10_shell(crate::theme::os_build()))
+}
+
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct NamespaceTreeOptions {
+    pub show_libraries:Option<bool>,
     pub show_recycle_bin:bool,
     pub show_network:bool,
     pub expand_this_pc:Option<bool>,
 }
 impl Default for NamespaceTreeOptions {
-    fn default()->Self {Self{show_recycle_bin:true,show_network:true,expand_this_pc:None}}
+    fn default()->Self {Self{show_libraries:None,show_recycle_bin:true,show_network:true,expand_this_pc:None}}
 }
 
 thread_local! {
@@ -118,6 +140,7 @@ pub struct NamespaceTreeHost {
     syncing: Rc<Cell<u32>>,
     pending_sync:Rc<PendingTreeSync>,
     bounds:Cell<RECT>,
+    libraries_visible: bool,
 }
 
 impl NamespaceTreeHost {
@@ -154,8 +177,7 @@ impl NamespaceTreeHost {
             // A bare namespace control has no root separation by default.
             // Ask the Shell to supply its own group padding instead of adding
             // application-owned blank rows or pixel offsets between roots.
-            let mut styles = NSTCS2_INTERRUPTNOTIFICATIONS | NTSCS2_NOSINGLETONAUTOEXPAND;
-            if crate::theme::os_build() >= 22000 { styles |= NSTCS2_DISPLAYPADDING; }
+            let styles = NSTCS2_INTERRUPTNOTIFICATIONS | NTSCS2_NOSINGLETONAUTOEXPAND | NSTCS2_DISPLAYPADDING;
             let _ = unsafe { extended.SetControlStyle2(styles, styles) };
         }
 
@@ -171,7 +193,8 @@ impl NamespaceTreeHost {
             // shows drives only; keep its pinned folders visible at startup.
             unsafe { tree.AppendRoot(&item, enum_flags, (NSTCRS_VISIBLE.0 | NSTCRS_EXPANDED.0) as u32, &filter) }.is_ok()
         });
-        if !quick_access_added {
+        let windows10 = crate::theme::windows10_shell(crate::theme::os_build());
+        if !quick_access_added && !windows10 {
             for folder in [&FOLDERID_Desktop, &FOLDERID_Downloads, &FOLDERID_Documents,
                 &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos] {
                 if let Ok(item) = unsafe { SHGetKnownFolderItem::<IShellItem>(folder, KF_FLAG_DEFAULT, None) } {
@@ -183,10 +206,26 @@ impl NamespaceTreeHost {
         let this_pc_style=options.expand_this_pc.map_or_else(||root_style(InitialRoot::ThisPc,initial),|expanded|
             (NSTCRS_VISIBLE.0 | if expanded{NSTCRS_EXPANDED.0}else{0})as u32);
         unsafe { tree.AppendRoot(&this_pc, enum_flags, this_pc_style, &filter)?; }
+        let libraries_visible = options.show_libraries.unwrap_or_else(system_libraries_visible);
+        if libraries_visible {
+            if let Ok(libraries) = unsafe { SHGetKnownFolderItem::<IShellItem>(&FOLDERID_Libraries, KF_FLAG_DEFAULT, None) } {
+                let _ = unsafe { tree.AppendRoot(&libraries, enum_flags, NSTCRS_VISIBLE.0 as u32, None) };
+            }
+        }
         for (folder,visible) in [(&FOLDERID_RecycleBinFolder,options.show_recycle_bin),(&FOLDERID_NetworkFolder,options.show_network)] {
             if !visible{continue;}
             if let Ok(item) = unsafe { SHGetKnownFolderItem::<IShellItem>(folder, KF_FLAG_DEFAULT, None) } {
                 let _ = unsafe { tree.AppendRoot(&item, enum_flags, NSTCRS_VISIBLE.0 as u32, &filter) };
+            }
+        }
+
+        // Bind the installed WSL namespace lazily. Expanding it is the first
+        // operation that should enumerate distributions or start a VM.
+        let linux=ShellLocation::Shell { pidl:None, parsing_name:"shell:::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}".into(), title:"Linux".into() };
+        if let Ok(item)=unsafe {shell_item(&linux)} {
+            use windows::Win32::UI::Shell::{BHID_SFObject,IShellFolder};
+            if unsafe {item.BindToHandler::<_,IShellFolder>(None,&BHID_SFObject)}.is_ok() {
+                let _=unsafe {tree.AppendRoot(&item,enum_flags,NSTCRS_VISIBLE.0 as u32,&filter)};
             }
         }
 
@@ -198,7 +237,7 @@ impl NamespaceTreeHost {
         let advise_cookie = unsafe { tree.TreeAdvise(&events)? };
         PENDING_SYNCS.with(|pending|{pending.borrow_mut().insert(hwnd.0 as isize,Rc::downgrade(&pending_sync));});
         let host = Self { tree, events, _filter: filter, advise_cookie, hwnd, last_location,
-            last_auto_expand: Cell::new(false), syncing,pending_sync,bounds:Cell::new(bounds) };
+            last_auto_expand: Cell::new(false), syncing,pending_sync,bounds:Cell::new(bounds),libraries_visible };
         if let Some(view) = host.tree_view() {
             unsafe {SetWindowSubclass(view,Some(tree_sync_subclass),SYNC_TIMER,hwnd.0 as usize)}.ok()?;
             host.pending_sync.native_tree.set(view);
@@ -220,7 +259,20 @@ impl NamespaceTreeHost {
         (!found.0.is_null()).then_some(found)
     }
 
+    pub fn set_label_font(&self,font:windows::Win32::Graphics::Gdi::HFONT,custom:bool){
+        use windows::Win32::UI::WindowsAndMessaging::{GetPropW,SetPropW,RemovePropW,WM_SETFONT};
+        let Some(view)=self.tree_view()else{return;};let key=windows::core::w!("ZSDesk.CustomViewFont");
+        if !custom && unsafe{GetPropW(view,key)}.is_invalid(){return;}
+        let wanted=if custom{font.0 as isize}else{0};
+        if unsafe{SendMessageW(view,WM_GETFONT,None,None)}.0!=wanted{
+            unsafe{SendMessageW(view,WM_SETFONT,Some(WPARAM(wanted as usize)),Some(LPARAM(1)));}self.refresh_metrics();
+        }
+        if custom{unsafe{let _=SetPropW(view,key,Some(windows::Win32::Foundation::HANDLE(1usize as _)));}}
+        else{unsafe{let _=RemovePropW(view,key);}}
+    }
     pub fn hwnd(&self) -> HWND { self.hwnd }
+
+    pub fn libraries_preference_changed(&self, preference: Option<bool>) -> bool { self.libraries_visible != preference.unwrap_or_else(system_libraries_visible) }
 
     /// Re-read display preferences without changing any Windows settings.
     pub fn refresh_metrics(&self) {
@@ -584,8 +636,8 @@ impl IShellItemFilter_Impl for FolderFilter_Impl {
     fn IncludeItem(&self, item: Ref<IShellItem>) -> Result<()> {
         let Some(item) = item.as_ref() else { return Err(Error::from_hresult(S_FALSE)) };
         let stream=unsafe { item.GetAttributes(SFGAO_STREAM) }.is_ok_and(|attrs|attrs.0 & SFGAO_STREAM.0 != 0);
-        // Quick access already lists the user's folders; This PC keeps its drives.
-        if stream || super::shell_item::hidden_in_this_pc(item) { Err(Error::from_hresult(S_FALSE)) } else { Ok(()) }
+        let drive_only = !crate::theme::windows10_shell(crate::theme::os_build());
+        if stream || (drive_only && super::shell_item::hidden_in_this_pc(item)) { Err(Error::from_hresult(S_FALSE)) } else { Ok(()) }
     }
     fn GetEnumFlagsForItem(&self, _item: Ref<IShellItem>) -> Result<u32> { Ok(navigation_enum_flags()) }
 }
@@ -730,6 +782,19 @@ mod tests {
         fn GetAttributes(&self,mask:SFGAO_FLAGS)->Result<SFGAO_FLAGS>{self.attributes.map(|value|SFGAO_FLAGS(value&mask.0))
             .ok_or_else(||Error::from_hresult(HRESULT(0x80070035u32 as i32)))}
         fn Compare(&self,_:Ref<IShellItem>,_:u32)->Result<i32>{Err(Error::from_hresult(HRESULT(0x80004001u32 as i32)))}
+    }
+
+    #[test]
+    fn libraries_follow_the_current_shell_registration() {
+        let visible = Some(0xb080010d);
+        let hidden = Some(0xb090010d);
+        for default in [false, true] {
+            assert!(!show_libraries(hidden, Some(1), true, default));
+            assert!(!show_libraries(visible, Some(0), false, default));
+            assert!(show_libraries(visible, Some(1), false, default));
+            assert!(show_libraries(visible, Some(0), true, default));
+            assert_eq!(show_libraries(visible, None, false, default), default);
+        }
     }
 
     #[test]
@@ -902,8 +967,7 @@ mod tests {
             assert!(actual_metrics[0]>=scale(24,unsafe{GetDpiForWindow(actual)})as isize,"Windows 11 reverted to bare TreeView density");
         }
         let padding=unsafe{host.tree.cast::<INameSpaceTreeControl2>()?.GetControlStyle2(NSTCS2_DISPLAYPADDING)?};
-        if crate::theme::os_build()>=22000 {assert_eq!(padding,NSTCS2_DISPLAYPADDING,"Shell root separation was not enabled");}
-        else {assert_eq!(padding,unsafe{native.cast::<INameSpaceTreeControl2>()?.GetControlStyle2(NSTCS2_DISPLAYPADDING)?},"legacy Shell root padding was changed");}
+        assert_eq!(padding,NSTCS2_DISPLAYPADDING,"Shell root separation was not enabled");
         for dark in [false,true,false] {
             crate::theme::theme_control(raw,dark);crate::theme::theme_control(baseline,dark);
             host.apply_theme(dark,0xffffff,0);unsafe{host.resize(rect);}

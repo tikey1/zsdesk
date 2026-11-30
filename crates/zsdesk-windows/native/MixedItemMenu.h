@@ -57,24 +57,11 @@ class Menu final:public IContextMenu3,public IObjectWithSite,public IObjectWithS
         return true;
     }
 public:
-    HRESULT Initialize(HWND owner,UINT count,PCIDLIST_ABSOLUTE const* pidls,bool preferNative){
+    HRESULT Initialize(HWND /*owner*/,UINT count,PCIDLIST_ABSOLUTE const* pidls,bool /*preferNative*/){
         if(!count||!pidls)return E_INVALIDARG;
         HRESULT hr=SHCreateShellItemArrayFromIDLists(count,const_cast<PCIDLIST_ABSOLUTE*>(pidls),&selection_);
         if(FAILED(hr))return hr;
         selection_->GetAttributes(SIATTRIBFLAGS_AND,SFGAO_CANMOVE|SFGAO_CANCOPY|SFGAO_CANDELETE|SFGAO_HASPROPSHEET,&attributes_);
-        if(preferNative){
-            ComPtr<IShellFolder> desktop;
-            if(SUCCEEDED(SHGetDesktopFolder(&desktop))){
-                DEFCONTEXTMENU def{};def.hwnd=owner;def.psf=desktop.Get();def.cidl=count;
-                // Absolute PIDLs are relative to the namespace root (Desktop).
-                // No child is rebound to a different item's physical parent.
-                std::vector<PCUITEMID_CHILD> children;
-                children.reserve(count);
-                for(UINT index=0;index<count;++index)children.push_back(reinterpret_cast<PCUITEMID_CHILD>(pidls[index]));
-                def.apidl=children.data();
-                SHCreateDefaultContextMenu(&def,IID_PPV_ARGS(&native_));
-            }
-        }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** out)override{

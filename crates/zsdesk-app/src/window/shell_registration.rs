@@ -12,7 +12,8 @@ pub(super) fn same_location(left:&ShellLocation,right:&ShellLocation)->bool {
     match (left,right) {
         (ShellLocation::Path(left),ShellLocation::Path(right))=>crate::explorer_forwarder::same_path(left,right),
         (ShellLocation::Shell{parsing_name:left,pidl:left_id,..},ShellLocation::Shell{parsing_name:right,pidl:right_id,..})=>{
-            if !left.trim().is_empty()&&!right.trim().is_empty(){left==right}
+            if zsdesk_windows::shell::is_recycle_bin_name(left) && zsdesk_windows::shell::is_recycle_bin_name(right){true}
+            else if !left.trim().is_empty()&&!right.trim().is_empty(){left==right}
             else{left_id.as_deref().zip(right_id.as_deref()).is_some_and(|(left,right)|
                 zsdesk_windows::shell::pidl::valid(left)&&zsdesk_windows::shell::pidl::valid(right)&&left==right)}
         },
@@ -34,7 +35,7 @@ pub(super) fn same_location(left:&ShellLocation,right:&ShellLocation)->bool {
 
 impl WindowState {
     pub(super) fn update_shell_registry(&mut self) {
-        if cfg!(test){return;}
+        if cfg!(test)||self.picker.is_some(){return;}
         let default_profile=std::path::absolute(&self.config_path).ok().zip(std::path::absolute(storage::config_path()).ok())
             .is_some_and(|(actual,default)|crate::explorer_forwarder::same_path(&actual,&default));
         let executable=std::env::current_exe().ok();
@@ -43,7 +44,7 @@ impl WindowState {
             if let Some(mut registry)=self.shell_registry.take(){registry.stop();}
             let changed=default_profile&&executable.as_ref().is_some_and(|exe|zsdesk_windows::integration::folder_integration_needs_attention(exe));
             if changed&&!self.shell_registration_warning {
-                self.show_message("文件夹接管的处理程序或隐藏标志已被修改；可在“系统集成”中恢复后重新启用。".into());
+                self.show_message(zsdesk_core::i18n::text("文件夹接管的处理程序或隐藏标志已被修改；可在“系统集成”中恢复后重新启用。").into());
             }
             self.shell_registration_warning=changed;
             return;
@@ -82,11 +83,43 @@ impl WindowState {
             if request.child_pidl.as_deref().is_some_and(|bytes|!valid_relative_pidl(bytes)){continue;}
             crate::instance::request_activation(self.hwnd);
             unsafe{browser.focus();}
-            let pidl=request.child_pidl.as_ref().map_or(std::ptr::null(),|bytes|bytes.as_ptr().cast());
+            let pidl:*const windows::Win32::UI::Shell::Common::ITEMIDLIST=request.child_pidl.as_ref().map_or(std::ptr::null(),|bytes|bytes.as_ptr().cast());
+            // A file reveal can arrive before the view has finished populating its rows.
+            // For a replacement selection reuse the same bounded confirmation as --select.
+            let name = if request.flags & 1 != 0 && !pidl.is_null() {
+                use windows::{core::Interface,Win32::UI::Shell::{IFolderView2,IShellFolder,IShellItem,SHCreateItemWithParent,SIGDN_FILESYSPATH}};
+                (|| {
+                    let parent:IShellFolder = unsafe { view.cast::<IFolderView2>().ok()?.GetFolder() }.ok()?;
+                    let item:IShellItem = unsafe { SHCreateItemWithParent(None,&parent,pidl) }.ok()?;
+                    let raw=unsafe{item.GetDisplayName(SIGDN_FILESYSPATH)}.ok()?;
+                    let path=unsafe{raw.to_string()}.ok().map(PathBuf::from);
+                    unsafe{windows::Win32::System::Com::CoTaskMemFree(Some(raw.0.cast()))};
+                    let path=path?;
+                    let folder=request.location.as_path()?;
+                    crate::explorer_forwarder::same_path(path.parent()?,folder).then(||path.file_name().map(|n|n.to_owned())).flatten()
+                })()
+            } else {None};
+            let mut pending_names=if name.is_some() && request.flags & 4==0 {
+                self.pending_reveal_names().or_else(||{
+                    let selected=browser.selection_paths_limit(129);
+                    if selected.len()>128{return None;}
+                    let folder=request.location.as_path()?;
+                    selected.into_iter().map(|path|{
+                        let path=PathBuf::from(path);
+                        if !crate::explorer_forwarder::same_path(path.parent()?,folder){return None;}
+                        path.file_name().map(|name|name.to_owned())
+                    }).collect::<Option<Vec<_>>>()
+                })
+            }else{Some(Vec::new())};
+            self.deferred_selection=None;
             // Keep the Shell's per-item selection semantics. In particular,
             // only its first callback may ask to deselect previous items.
             if let Err(error)=unsafe{view.SelectItem(pidl,request.flags&(1|4|8|16))}{
                 diagnostics::record("shell-registration","selection-failed",Some(error.code().0));
+            }
+            if let (Some(names),Some(name))=(&mut pending_names,name) {
+                if !names.contains(&name){names.push(name);}
+                if names.len()<=128 {self.defer_selection(std::mem::take(names),false);}
             }
         }
     }

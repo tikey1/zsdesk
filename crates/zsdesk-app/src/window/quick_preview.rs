@@ -38,11 +38,12 @@ pub(super) struct QuickPreview { state: Rc<PreviewState> }
 impl QuickPreview {
     pub(super) fn create_worker(owner:HWND,provider:PreviewProviderPreference,dark:bool,hover:bool,bounds:Option<RECT>)->Result<Self>{
         let preview=Self::open_impl(owner,Path::new(""),true,true,provider,dark,hover,bounds)?;
-        *preview.state.notice.borrow_mut()="正在加载预览…".into();preview.state.invalidate();Ok(preview)
+        *preview.state.notice.borrow_mut()=zsdesk_core::i18n::text("正在加载预览…").into();preview.state.invalidate();Ok(preview)
     }
+    pub(super) fn take_activation(&self) -> Option<PathBuf> { self.state.activation.take() }
     pub(super) fn window(&self)->HWND{self.state.hwnd.get()}
     pub(super) fn status(&self)->(String,String){
-        let kind=match &*self.state.content.borrow(){Content::Empty=>"information",Content::Handler(preview)=>if preview.rendered.is_some(){"wps"}else{"system"},Content::Text(_)=>"text",Content::Image(_)=>"image",Content::Media(_)=>"media"};
+        let kind=match &*self.state.content.borrow(){Content::Empty=>"information",Content::Handler(preview)=>if preview.rendered.is_some(){"wps"}else{"system"},Content::Text(_)=>"text",Content::Folder(_)=>"folder",Content::Image(_)=>"image",Content::Media(_)=>"media"};
         (kind.into(),self.state.notice.borrow().clone())
     }
     pub(super) fn open(owner: HWND, path: &Path) -> Result<Self> {
@@ -57,18 +58,19 @@ impl QuickPreview {
         provider: PreviewProviderPreference, dark: bool, hover: bool, embedded:Option<RECT>) -> Result<Self> {
         let _dpi = PreviewDpiScope::for_window(owner);
         let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
-        let class = WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance,
+        let class = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(window_proc), hInstance: instance,
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? }, lpszClassName: CLASS_NAME, ..Default::default() };
         if unsafe { RegisterClassW(&class) } == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
             return Err(Error::from_thread().into());
         }
         let colors=current_preview_colors(dark);
         let state = Rc::new(PreviewState { hwnd: Cell::new(HWND::default()), path: RefCell::new(PathBuf::new()),
+            dates: RefCell::default(), activation: RefCell::default(), text_percent:Cell::new(100),
             summary: RefCell::new(String::new()), notice: RefCell::new(String::new()), content: RefCell::new(Content::Empty),
             font: Cell::new(HFONT::default()), brush:Cell::new(unsafe { CreateSolidBrush(COLORREF(colors.background)) }),
             colors:Cell::new(colors),requested_dark:Cell::new(dark),refreshing_theme:Cell::new(false),laying_out:Cell::new(false),allow_system_handler, provider, hover,embedded:embedded.is_some() });
         let bounds = embedded.unwrap_or_else(||initial_bounds(owner));
-        let hwnd = unsafe { CreateWindowExW(if embedded.is_some(){WINDOW_EX_STYLE::default()}else{WS_EX_TOOLWINDOW | if hover { WS_EX_NOACTIVATE } else { WINDOW_EX_STYLE::default() }}, CLASS_NAME, windows::core::w!("快速预览"),
+        let hwnd = unsafe { CreateWindowExW(if embedded.is_some(){WINDOW_EX_STYLE::default()}else{WS_EX_TOOLWINDOW | if hover { WS_EX_NOACTIVATE } else { WINDOW_EX_STYLE::default() }}, CLASS_NAME, windows::core::PCWSTR(zsdesk_core::i18n::wide("快速预览").as_ptr()),
             if embedded.is_some(){WS_CHILD|WS_CLIPCHILDREN}else{WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN},
             bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
             Some(owner), None, Some(instance), Some((&state as *const Rc<PreviewState>).cast()))? };
@@ -102,33 +104,60 @@ impl QuickPreview {
         !preview.0.is_null() && (hwnd == preview || unsafe { IsChild(preview, hwnd) }.as_bool())
     }
 
+    pub(super) fn set_text_percent(&self,percent:u16) {
+        let percent=percent.clamp(100,150);
+        if self.state.text_percent.replace(percent)!=percent {
+            self.state.update_font();self.state.layout_content();self.state.invalidate();
+        }
+    }
     pub(super) fn set_dark(&self,dark:bool){if self.state.requested_dark.replace(dark)!=dark{self.state.refresh_theme();}}
     pub(super) fn update(&mut self, path: &Path) -> Result<()> {
         let _dpi=PreviewDpiScope::for_window(self.state.hwnd.get());
-        if path.as_os_str().is_empty(){self.state.release_content();self.state.path.borrow_mut().clear();self.state.summary.borrow_mut().clear();*self.state.notice.borrow_mut()="选择文件以显示预览".into();self.state.invalidate();return Ok(());}
+        if path.as_os_str().is_empty(){self.state.release_content();self.state.path.borrow_mut().clear();self.state.summary.borrow_mut().clear();*self.state.notice.borrow_mut()=zsdesk_core::i18n::text("选择文件以显示预览").into();self.state.invalidate();return Ok(());}
         if !self.is_open() || self.state.path.borrow().as_path() == path { return Ok(()); }
         self.state.release_content();
         if !self.is_open() { return Ok(()); }
         *self.state.path.borrow_mut() = path.to_path_buf();
-        *self.state.notice.borrow_mut()="正在加载预览…".into();
+        *self.state.notice.borrow_mut()=zsdesk_core::i18n::text("正在加载预览…").into();
         // Paint the themed empty surface before a decoder/COM handler pumps its
         // own messages. The old content must not leave an unpainted white frame.
         self.state.paint_pending();
-        let title = format!("{} — 快速预览", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
+        let title = zsdesk_core::tr_format!("{} — 快速预览", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
         let _ = unsafe { SetWindowTextW(self.state.hwnd.get(), PCWSTR(wide(&title).as_ptr())) };
         let metadata = match fs::metadata(path) {
             Ok(metadata) => metadata,
             Err(error) => {
                 self.state.summary.borrow_mut().clear();
-                *self.state.notice.borrow_mut() = format!("无法读取此文件。\r\n{error}");
+                *self.state.notice.borrow_mut() = zsdesk_core::tr_format!("无法读取此文件。\r\n{error}", error=error);
                 self.state.invalidate();
                 return Ok(());
             }
         };
-        *self.state.summary.borrow_mut() = if metadata.is_dir() { "文件夹".into() }
+        if self.state.embedded {
+            use std::os::windows::fs::MetadataExt;
+            use crate::quick_search::details::date;
+            self.state.dates.replace(Some([
+                format!("{}  {}",zsdesk_core::i18n::text("修改时间"),date(metadata.last_write_time())),
+                format!("{}  {}",zsdesk_core::i18n::text("创建时间"),date(metadata.creation_time())),
+            ]));
+        }
+        *self.state.summary.borrow_mut() = if metadata.is_dir() { zsdesk_core::i18n::text("文件夹").into() }
             else { format!("{} · {}", file_type(path), zsdesk_ui::chrome::format_size(metadata.len())) };
         if metadata.is_dir() {
-            *self.state.notice.borrow_mut() = "请选择文件以显示内容预览。".into();
+            if self.state.embedded {
+                let colors=self.state.colors.get();
+                match super::folder_preview::create(self.state.hwnd.get(),path,self.state.font.get(),colors.background,colors.text,||image_request_cancelled(path)){
+                    Ok((list,total,shown))=>{
+                        let child=TextPreview(list);
+                        if !self.is_open() || self.state.path.borrow().as_path()!=path || image_request_cancelled(path){return Ok(());}
+                        let name=path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                        *self.state.summary.borrow_mut()=if shown==total{zsdesk_core::tr_format!("{name} · {total} 个项目",name=name,total=total)}
+                            else{zsdesk_core::tr_format!("{name} · {total} 个项目，预览 {shown} 项",name=name,total=total,shown=shown)};
+                        *self.state.content.borrow_mut()=Content::Folder(child);self.state.layout_content();
+                    }
+                    Err(error)=>*self.state.notice.borrow_mut()=error.to_string()
+                }
+            } else {*self.state.notice.borrow_mut() = zsdesk_core::i18n::text("请选择文件以显示内容预览。").into();}
             self.state.invalidate();
             return Ok(());
         }
@@ -142,12 +171,12 @@ impl QuickPreview {
             let bounds=((rect.right-rect.left).max(1)as u32,(rect.bottom-rect.top).max(1)as u32);
             match image_decode::decode(path,self.state.colors.get().background,bounds,||self.state.hwnd.get()!=hwnd||image_request_cancelled(path)) {
                 Ok(image)=>Some(Content::Image(image)),
-                Err(error)=>{handler_error=Some(format!("图片预览失败：{error:#}"));None}
+                Err(error)=>{handler_error=Some(zsdesk_core::tr_format!("图片预览失败：{error:#}", error=error));None}
             }
         } else {None};
         let content=content.or_else(||if media_preview::supported(path)&&self.is_open()&&!image_request_cancelled(path){
             match MediaPreview::open(hwnd,path,rect,self.state.colors.get().dark,self.state.hover){
-                Ok(media)=>Some(Content::Media(Rc::new(media))),Err(error)=>{handler_error=Some(format!("系统媒体预览不可用：{error:#}。可使用 QuickLook 或默认播放器打开。"));None}
+                Ok(media)=>Some(Content::Media(Rc::new(media))),Err(error)=>{handler_error=Some(zsdesk_core::tr_format!("系统媒体预览不可用：{error:#}。可使用 QuickLook 或默认播放器打开。", error=error));None}
             }
         }else{None});
         let content = content.or_else(||if self.state.allow_system_handler && !is_image_path(path)&&!media_preview::supported(path) && metadata.len() <= MAX_HANDLER_BYTES
@@ -164,7 +193,7 @@ impl QuickPreview {
                 let mut handler=system_preview_with_provider(hwnd,&rendered.pdf,rect,PreviewProviderPreference::System,self.state.colors.get())?;handler.rendered=Some(rendered);Ok(handler)
             }){
                 Ok(handler)=>Some(Content::Handler(handler)),
-                Err(error)=>{handler_error=Some(format!("WPS 文档预览失败：{error:#}"));None}
+                Err(error)=>{handler_error=Some(zsdesk_core::tr_format!("WPS 文档预览失败：{error:#}", error=error));None}
             }
         });
         let content = content.or_else(|| {
@@ -182,8 +211,8 @@ impl QuickPreview {
             Some(content) => { self.state.notice.borrow_mut().clear();*self.state.content.borrow_mut() = content; }
             None => {
                 *self.state.notice.borrow_mut() = if metadata.len() > MAX_HANDLER_BYTES {
-                    "文件较大，快速预览仅显示文件信息。".into()
-                } else { handler_error.unwrap_or_else(|| "此文件暂无可用的内容预览。".into()) };
+                    zsdesk_core::i18n::text("文件较大，快速预览仅显示文件信息。").into()
+                } else { handler_error.unwrap_or_else(|| zsdesk_core::i18n::text("此文件暂无可用的内容预览。").into()) };
             }
         }
         self.state.refresh_theme();
@@ -225,6 +254,7 @@ impl QuickPreview {
             Content::Empty => ("information", 0, None),
             Content::Handler(_) => ("system", 0, None),
             Content::Text(text) => ("text", 0, Some(text.0)),
+            Content::Folder(list) => ("folder", 0, Some(list.0)),
             Content::Image(image) => ("image", image.pixels.len(), None),
             Content::Media(_) => ("media", 0, None),
         };
@@ -244,6 +274,8 @@ pub(super) struct PreviewSnapshot {
 impl Drop for QuickPreview { fn drop(&mut self) { self.close(); } }
 
 struct PreviewState {
+    dates:RefCell<Option<[String;2]>>,
+    activation: RefCell<Option<PathBuf>>, text_percent:Cell<u16>,
     hwnd: Cell<HWND>, path: RefCell<PathBuf>, summary: RefCell<String>, notice: RefCell<String>,
     content: RefCell<Content>, font: Cell<HFONT>, brush: Cell<HBRUSH>, colors:Cell<PreviewColors>,requested_dark:Cell<bool>,refreshing_theme:Cell<bool>,laying_out:Cell<bool>,
     allow_system_handler: bool,
@@ -285,7 +317,7 @@ impl Drop for PreviewDpiScope {
     fn drop(&mut self) { if !self.0.0.is_null() { unsafe { SetThreadDpiAwarenessContext(self.0); } } }
 }
 
-enum Content { Empty, Handler(SystemPreview), Text(TextPreview), Image(ImagePreview),Media(Rc<MediaPreview>) }
+enum Content { Empty, Handler(SystemPreview), Text(TextPreview), Folder(TextPreview), Image(ImagePreview),Media(Rc<MediaPreview>) }
 struct TextPreview(HWND);
 impl Drop for TextPreview {
     fn drop(&mut self) { if unsafe { IsWindow(Some(self.0)) }.as_bool() { let _ = unsafe { DestroyWindow(self.0) }; } }
@@ -301,15 +333,17 @@ impl Drop for SystemPreview {
 
 impl PreviewState {
     fn s(&self, value: i32) -> i32 { zsdesk_ui::chrome::scale(value, unsafe { GetDpiForWindow(self.hwnd.get()) }.max(96)) }
-    fn release_content(&self) { let old = self.content.replace(Content::Empty); drop(old); }
+    fn release_content(&self) { self.dates.take(); let old = self.content.replace(Content::Empty); drop(old); }
     fn handler(&self) -> Option<IPreviewHandler> {
         match &*self.content.borrow() { Content::Handler(preview) => Some(preview.handler.clone()), _ => None }
     }
+    fn date_line_height(&self)->i32 { self.s(20 * i32::from(self.text_percent.get()) / 100) }
     fn content_rect(&self) -> RECT {
         let mut rect = RECT::default();
         let _ = unsafe { GetClientRect(self.hwnd.get(), &mut rect) };
         let margin = self.s(12);
-        RECT { left: margin, top: self.s(54), right: (rect.right - margin).max(margin), bottom: (rect.bottom - self.s(32)).max(self.s(54)) }
+        let top = self.s(54) + if self.dates.borrow().is_some() { 2*self.date_line_height() } else { 0 };
+        RECT { left: margin, top, right: (rect.right - margin).max(margin), bottom: (rect.bottom - self.s(32)).max(top) }
     }
     fn invalidate(&self) {
         let hwnd = self.hwnd.get();
@@ -331,7 +365,7 @@ impl PreviewState {
         zsdesk_windows::theme::set_dark_frame(self.hwnd.get(),colors.dark);
         let media=match &*self.content.borrow(){Content::Media(media)=>Some(media.clone()),_=>None};
         if let Some(media)=media{media.set_dark(colors.dark);}
-        let text=match &*self.content.borrow(){Content::Text(text)=>Some(text.0),_=>None};
+        let text=match &*self.content.borrow(){Content::Text(text)|Content::Folder(text)=>Some(text.0),_=>None};
         if let Some(text)=text{zsdesk_windows::theme::theme_control(text,colors.dark);let _=unsafe{InvalidateRect(Some(text),None,true)};}
         if let Some(visuals)=self.handler().and_then(|handler|handler.cast::<IPreviewHandlerVisuals>().ok()){
             let _=unsafe{visuals.SetBackgroundColor(COLORREF(colors.background))};let _=unsafe{visuals.SetTextColor(COLORREF(colors.text))};
@@ -360,11 +394,15 @@ impl PreviewState {
         let rect = self.content_rect();
         let _dpi = PreviewDpiScope::for_window(self.hwnd.get());
         let handler = self.handler();
-        let text = match &*self.content.borrow() { Content::Text(text) => Some(text.0), _ => None };
+        let text = match &*self.content.borrow() { Content::Text(text)|Content::Folder(text) => Some(text.0), _ => None };
         let media=match &*self.content.borrow(){Content::Media(media)=>Some(media.clone()),_=>None};
         if let Some(media)=media{media.layout(rect);}
         if let Some(handler) = handler { let _ = unsafe { handler.SetRect(&rect) }; }
         if let Some(hwnd) = text {
+            if matches!(&*self.content.borrow(),Content::Folder(_)){
+                crate::report_list::width(hwnd,0,(rect.right-rect.left-self.s(18)).max(1));
+                crate::report_list::style(hwnd,COLORREF(self.colors.get().background),COLORREF(self.colors.get().text));
+            }
             let _ = unsafe { MoveWindow(hwnd, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, true) };
             let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         }
@@ -373,10 +411,11 @@ impl PreviewState {
         let mut metrics = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
         if unsafe { SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, metrics.cbSize,
             Some((&mut metrics as *mut NONCLIENTMETRICSW).cast()), 0, GetDpiForWindow(self.hwnd.get()).max(96)) }.is_ok() {
+            metrics.lfMessageFont.lfHeight = metrics.lfMessageFont.lfHeight * i32::from(self.text_percent.get()) / 100;
             let next = unsafe { CreateFontIndirectW(&metrics.lfMessageFont) };
             if !next.0.is_null() {
                 let previous = self.font.replace(next);
-                let text=match &*self.content.borrow(){Content::Text(text)=>Some(text.0),_=>None};
+                let text=match &*self.content.borrow(){Content::Text(text)|Content::Folder(text)=>Some(text.0),_=>None};
                 // WM_SETFONT can synchronously dispatch color/destruction
                 // callbacks; retain only the HWND across that call.
                 if let Some(text)=text{unsafe { SendMessageW(text, WM_SETFONT, Some(WPARAM(next.0 as usize)), Some(LPARAM(1))); }}
@@ -411,8 +450,16 @@ impl PreviewState {
         let old_font = if !self.font.get().0.is_null() { Some(unsafe { SelectObject(dc, self.font.get().into()) }) } else { None };
         let mut header = RECT { left: self.s(12), top: self.s(10), right: client.right - self.s(12), bottom: self.s(42) };
         draw_text(dc, &self.summary.borrow(), &mut header, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if let Some(dates)=self.dates.borrow().as_ref() {
+            let height=self.date_line_height();
+            let mut row=RECT { left:header.left,right:header.right,top:header.bottom,bottom:header.bottom+height };
+            for line in dates {
+                draw_text(dc,line,&mut row,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+                row.top+=height;row.bottom+=height;
+            }
+        }
         let mut footer = RECT { left: self.s(12), top: (client.bottom - self.s(28)).max(0), right: client.right - self.s(12), bottom: client.bottom };
-        draw_text(dc, if self.embedded{"Alt+P 关闭预览窗格"}else{"空格 / Esc 关闭"}, &mut footer, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+        draw_text(dc, if self.embedded{zsdesk_core::i18n::text("Alt+P 关闭预览窗格")}else{zsdesk_core::i18n::text("空格 / Esc 关闭")}, &mut footer, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
         let content = self.content_rect();
         match &*self.content.borrow() {
             Content::Image(image) => {
@@ -454,6 +501,35 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: 
     unsafe { Rc::increment_strong_count(raw); }
     let state = unsafe { Rc::from_raw(raw) };
     match message {
+        WM_LBUTTONDBLCLK if state.embedded && matches!(&*state.content.borrow(), Content::Folder(_)) => {
+            state.activation.replace(Some(state.path.borrow().clone()));
+            LRESULT(0)
+        }
+        WM_NOTIFY if state.embedded && lp.0 != 0 => {
+            use windows::Win32::UI::Controls::*;
+            let h = unsafe { &*(lp.0 as *const NMHDR) };
+            if matches!(&*state.content.borrow(), Content::Folder(list) if list.0 == h.hwndFrom) {
+                let row = if h.code == NM_DBLCLK {
+                    let item = unsafe { &*(lp.0 as *const NMITEMACTIVATE) };
+                    Some(item.iItem)
+                } else if h.code == LVN_KEYDOWN && unsafe { (*(lp.0 as *const NMLVKEYDOWN)).wVKey } == 13 {
+                    crate::report_list::selected(h.hwndFrom).map(|i| i as i32)
+                } else { None };
+                if let Some(row) = row {
+                    let mut target = state.path.borrow().clone();
+                    if row >= 0 {
+                        let mut name = [0u16; 512];
+                        let mut item = LVITEMW { pszText: PWSTR(name.as_mut_ptr()), cchTextMax: name.len() as i32, ..Default::default() };
+                        let len = unsafe { SendMessageW(h.hwndFrom, LVM_GETITEMTEXTW, Some(WPARAM(row as usize)), Some(LPARAM(&mut item as *mut _ as isize))) }.0;
+                        if len <= 0 || len as usize >= name.len()-1 { return LRESULT(0); }
+                        use std::os::windows::ffi::OsStringExt;
+                        target.push(std::ffi::OsString::from_wide(&name[..len as usize]));
+                    }
+                    state.activation.replace(Some(target));
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEACTIVATE if state.hover => LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR if wp.0==hwnd.0 as usize && lp.0 as u16==HTCLIENT as u16=>{
             if let Ok(cursor)=unsafe{LoadCursorW(None,IDC_ARROW)}{unsafe{SetCursor(Some(cursor));}LRESULT(1)}
@@ -539,7 +615,7 @@ fn system_preview_with_provider(hwnd: HWND, path: &Path, rect: RECT, preference:
     let discovery = super::preview_handlers::discover(path, preference);
     let mut failures = Vec::new();
     for candidate in discovery.candidates.iter().take(12) {
-        if !unsafe{IsWindow(Some(hwnd))}.as_bool(){bail!("预览窗口已关闭");}
+        if !unsafe{IsWindow(Some(hwnd))}.as_bool(){bail!("{}", zsdesk_core::tr_format!("预览窗口已关闭"));}
         eprintln!("preview activate {:?} {:?} {}",candidate.clsid,candidate.context,candidate.label);
         // Never load an Office or third-party document decoder into this process.
         let first: IPreviewHandler = match unsafe { CoCreateInstance(&candidate.clsid, None, candidate.context) } {
@@ -548,10 +624,10 @@ fn system_preview_with_provider(hwnd: HWND, path: &Path, rect: RECT, preference:
         };
         let supported = [first.cast::<IInitializeWithStream>().is_ok(), first.cast::<IInitializeWithFile>().is_ok(), first.cast::<IInitializeWithItem>().is_ok()];
         eprintln!("preview interfaces {supported:?}");
-        if !supported.iter().any(|value| *value) { failures.push(format!("{} 未提供兼容的只读预览接口", candidate.label)); continue; }
+        if !supported.iter().any(|value| *value) { failures.push(zsdesk_core::tr_format!("{} 未提供兼容的只读预览接口", candidate.label)); continue; }
         let mut first = Some(first);
         for (kind, supported) in supported.into_iter().enumerate() {
-            if !unsafe{IsWindow(Some(hwnd))}.as_bool(){bail!("预览窗口已关闭");}
+            if !unsafe{IsWindow(Some(hwnd))}.as_bool(){bail!("{}", zsdesk_core::tr_format!("预览窗口已关闭"));}
             if !supported { continue; }
             let handler = match first.take() {
                 Some(handler) => handler,
@@ -574,29 +650,29 @@ fn initialize_preview(handler: IPreviewHandler, hwnd: HWND, path: &Path, rect: R
     let _dpi = PreviewDpiScope::for_window(hwnd);
     let site: IPreviewHandlerFrame = PreviewFrame { hwnd: hwnd.0 as isize,embedded:unsafe{GetWindowLongPtrW(hwnd,GWL_STYLE)}as u32&WS_CHILD.0!=0 }.into();
     let mut preview = SystemPreview { handler, _stream: None, _site: site, owner: hwnd, rendered:None };
-    let with_site = preview.handler.cast::<IObjectWithSite>().context("预览器未提供宿主连接")?;
-    unsafe { with_site.SetSite(&preview._site) }.context("预览器连接宿主失败")?;
-    if !unsafe{IsWindow(Some(hwnd))}.as_bool(){bail!("预览窗口已关闭");}
+    let with_site = preview.handler.cast::<IObjectWithSite>().context(zsdesk_core::i18n::text("预览器未提供宿主连接"))?;
+    unsafe { with_site.SetSite(&preview._site) }.context(zsdesk_core::i18n::text("预览器连接宿主失败"))?;
+    if !unsafe{IsWindow(Some(hwnd))}.as_bool(){bail!("{}", zsdesk_core::tr_format!("预览窗口已关闭"));}
     eprintln!("preview site connected");
     match kind {
         0 => {
             let initialize = preview.handler.cast::<IInitializeWithStream>()?;
             let stream = read_stream(path)?;
-            unsafe { initialize.Initialize(&stream, STGM_READ.0) }.context("预览器只读流初始化失败")?;
+            unsafe { initialize.Initialize(&stream, STGM_READ.0) }.context(zsdesk_core::i18n::text("预览器只读流初始化失败"))?;
             preview._stream = Some(stream);
         }
         1 => {
-            let initialize = preview.handler.cast::<IInitializeWithFile>().context("预览器未提供只读文件接口")?;
+            let initialize = preview.handler.cast::<IInitializeWithFile>().context(zsdesk_core::i18n::text("预览器未提供只读文件接口"))?;
             let file = wide_path(path);
-            unsafe { initialize.Initialize(PCWSTR(file.as_ptr()), STGM_READ.0) }.context("预览器只读文件初始化失败")?;
+            unsafe { initialize.Initialize(PCWSTR(file.as_ptr()), STGM_READ.0) }.context(zsdesk_core::i18n::text("预览器只读文件初始化失败"))?;
         }
         _ => {
             let initialize = preview.handler.cast::<IInitializeWithItem>()?;
             let item = unsafe { zsdesk_windows::shell::shell_item(&ShellLocation::Path(path.into()))? };
-            unsafe { initialize.Initialize(&item, STGM_READ.0) }.context("预览器只读项目初始化失败")?;
+            unsafe { initialize.Initialize(&item, STGM_READ.0) }.context(zsdesk_core::i18n::text("预览器只读项目初始化失败"))?;
         }
     }
-    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() { bail!("预览窗口已关闭"); }
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() { bail!("{}", zsdesk_core::tr_format!("预览窗口已关闭")); }
     // Set the requested palette before the handler creates/paints its child.
     // Applying it only after DoPreview permits a light first frame in dark mode.
     if let Ok(visuals)=preview.handler.cast::<IPreviewHandlerVisuals>(){
@@ -604,11 +680,11 @@ fn initialize_preview(handler: IPreviewHandler, hwnd: HWND, path: &Path, rect: R
         let _=unsafe{visuals.SetTextColor(COLORREF(colors.text))};
     }
     eprintln!("preview initialized; binding window");
-    unsafe { preview.handler.SetWindow(hwnd, &rect) }.context("预览器绑定窗口失败")?;
-    if !unsafe{IsWindow(Some(hwnd))}.as_bool(){bail!("预览窗口已关闭");}
+    unsafe { preview.handler.SetWindow(hwnd, &rect) }.context(zsdesk_core::i18n::text("预览器绑定窗口失败"))?;
+    if !unsafe{IsWindow(Some(hwnd))}.as_bool(){bail!("{}", zsdesk_core::tr_format!("预览窗口已关闭"));}
     eprintln!("preview bound; loading content");
-    unsafe { preview.handler.DoPreview() }.context("预览器加载内容失败")?;
-    if !unsafe{IsWindow(Some(hwnd))}.as_bool(){bail!("预览窗口已关闭");}
+    unsafe { preview.handler.DoPreview() }.context(zsdesk_core::i18n::text("预览器加载内容失败"))?;
+    if !unsafe{IsWindow(Some(hwnd))}.as_bool(){bail!("{}", zsdesk_core::tr_format!("预览窗口已关闭"));}
     eprintln!("preview loaded");
     Ok(preview)
 }
@@ -618,12 +694,12 @@ fn initialize_preview(handler: IPreviewHandler, hwnd: HWND, path: &Path, rect: R
 mod preview_lifecycle_regression;
 
 fn preview_handler_clsid(path: &Path) -> Result<windows::core::GUID> {
-    let extension = path.extension().and_then(|v| v.to_str()).context("文件没有预览类型")?;
+    let extension = path.extension().and_then(|v| v.to_str()).context(zsdesk_core::i18n::text("文件没有预览类型"))?;
     let extension = wide(&format!(".{extension}"));
     let iid = windows::core::w!("{8895B1C6-B41F-4C1C-A562-0D564250836F}");
     let mut length = 0;
     let _ = unsafe { AssocQueryStringW(ASSOCF_NOTRUNCATE, ASSOCSTR_SHELLEXTENSION, PCWSTR(extension.as_ptr()), iid, None, &mut length) };
-    if !(2..=1024).contains(&length) { bail!("没有已注册的预览器"); }
+    if !(2..=1024).contains(&length) { bail!("{}", zsdesk_core::tr_format!("没有已注册的预览器")); }
     let mut clsid = vec![0u16; length as usize];
     unsafe { AssocQueryStringW(ASSOCF_NOTRUNCATE, ASSOCSTR_SHELLEXTENSION, PCWSTR(extension.as_ptr()), iid, Some(PWSTR(clsid.as_mut_ptr())), &mut length).ok()?; }
     Ok(unsafe { CLSIDFromString(PCWSTR(clsid.as_ptr()))? })
@@ -651,8 +727,8 @@ fn read_text(path: &Path) -> Result<String> {
     File::open(path)?.take((MAX_TEXT_BYTES + 1) as u64).read_to_end(&mut bytes)?;
     let truncated = bytes.len() > MAX_TEXT_BYTES;
     bytes.truncate(MAX_TEXT_BYTES);
-    let mut text = decode_text(&bytes).context("文件不是可显示的文本")?;
-    if truncated { text.push_str("\r\n\r\n…仅显示前 256 KB"); }
+    let mut text = decode_text(&bytes).context(zsdesk_core::i18n::text("文件不是可显示的文本"))?;
+    if truncated { text.push_str(zsdesk_core::i18n::text("\r\n\r\n…仅显示前 256 KB")); }
     Ok(text)
 }
 
@@ -699,7 +775,7 @@ fn is_text_path(path: &Path) -> bool {
 }
 fn is_image_path(path: &Path) -> bool { matches!(extension(path).as_str(), "png"|"jpg"|"jpeg"|"jpe"|"jfif"|"bmp"|"dib"|"gif"|"tif"|"tiff"|"webp"|"ico"|"jxr"|"wdp"|"hdp"|"heic"|"heif"|"avif"|"dds") }
 fn extension(path: &Path) -> String { path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase() }
-fn file_type(path: &Path) -> String { let ext = extension(path); if ext.is_empty() { "文件".into() } else { format!("{} 文件", ext.to_uppercase()) } }
+fn file_type(path: &Path) -> String { let ext = extension(path); if ext.is_empty() { zsdesk_core::i18n::text("文件").into() } else { zsdesk_core::tr_format!("{} 文件", ext.to_uppercase()) } }
 fn wide(value: &str) -> Vec<u16> { value.encode_utf16().chain(Some(0)).collect() }
 fn wide_path(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;

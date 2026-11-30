@@ -1,10 +1,18 @@
 # ZSDesk Fork — Core UI 改造分支
 
 这是 [`qiu7824/zsdesk`](https://github.com/qiu7824/zsdesk) 的 fork（建 fork 时基于 v0.3.11，
-2026-11-15 已同步上游 **v0.3.12** `cb465e8`），用于把 UI 从 ZSUI 迁移到 Core UI、
-把图片预览与 GuoheView 强关联，并采用 Windows 10 / WinUI 3 / Fluent 风格。
+2026-11-15 同步上游 v0.3.12 `cb465e8`，2026-11-30 同步上游 **v0.4.5** `9fbb767`），
+用于把 UI 从 ZSUI 迁移到 Core UI、把图片预览与 GuoheView 强关联，并采用
+Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能，桌面格子（desktop fences）
+相关代码已按用户要求移除**（2026-11-30）。
 
-> **当前状态（2026-11-15）**：M0 验收闭环已达成 —— **第 15 次 CI**（run `43673089804`，
+> **最新状态（2026-11-30）**：同步上游 v0.4.5（48 提交）后，**按用户拍板彻底移除桌面格子功能**
+> （`crates/zsdesk-app/src/desktop/` 等 19 个 `.rs` + `model/desktop.rs` + 散落 shell 集成），
+> 仅保留文件管理器；唯一 edition `full` 的 features 由 `network,desktop` 改为 **`network`**；
+> 版本跟随上游 **0.4.5**。去桌面后的首次 CI 结果见 `PROJECT_STATE.md`（**未出结果前不得称通过**）。
+> 回滚锚点：本地 tag / 备份分支 `pre-upstream-0.4.5-pre-desktop-removal` = `7070c9a`（去桌面前全绿基线）。
+>
+> **当前状态（2026-11-15，历史）**：M0 验收闭环已达成 —— **第 15 次 CI**（run `43673089804`，
 > commit `63685f9`）三个 job 全部 `success`；纯文档提交 `9a3628b` 触发的**第 16 次 CI**
 > （run `43674268118`）同样全绿，产物 `ZSDesk-full-x64` 4,941,625 B ≈ 4.71 MiB（**历史值**）。
 >
@@ -56,9 +64,10 @@
 
 ## 交付形态（已拍板）
 
-**只做全量 x64 版本**：唯一 edition 为 `full`（features `network + desktop`，即默认 features），平台仅 `windows-x64`。不构建 / 不测试 / 不发布 `standard` / `network` / `desktop` / `themed` / `desktop-box` 单版，也不做 32 位 x86。功能集**不裁剪**（桌面栅栏、Everything、Listary、MinHook、SQLite 全保留）。
+**只做全量 x64 版本**：唯一 edition 为 `full`（features **`network`**，即默认 features），平台仅 `windows-x64`。不构建 / 不测试 / 不发布 `standard` / `network` / `themed` 单版，也不做 32 位 x86。
+**功能集范围（2026-11-30 收窄）**：桌面格子（desktop fences / 桌面栅栏 / 腾讯布局迁移）相关代码**已移除**；文件管理器、Listary、MinHook、SQLite 等保留。**Everything 不随包集成**（用户拍板）：默认使用内置索引搜索，用户可自行安装 Everything.exe 作为可选搜索后端；`package.ps1` 不再强制 `-EverythingDir`、不再带 pin 校验与引擎文件。上游 0.4.x 新增的 offline-setup 链（`compact-full.nsi` 等）随源码保留，但本 fork 的 CI 不产出该安装包。
 
-上游 `scripts/package.ps1` 本身已是 x64-only：强制校验 Visual C++ x64 Redistributable（C++ v14 运行库）、Everything engine pin `platform=windows-x64`，并生成逐文件 `bytes + SHA-256` manifest。CI 需从「多 edition 并行」收窄为「仅 full x64」，详见路线图 §3.6 / §4。
+上游 `scripts/package.ps1` 本身已是 x64-only：强制校验 Visual C++ x64 Redistributable（C++ v14 运行库），并生成逐文件 `bytes + SHA-256` manifest；本 fork 已移除其中的 Everything engine pin 校验（不随包集成 Everything）。CI 需从「多 edition 并行」收窄为「仅 full x64」，详见路线图 §3.6 / §4。
 
 ## 注意事项
 

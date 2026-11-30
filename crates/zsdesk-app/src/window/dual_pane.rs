@@ -7,7 +7,7 @@ static NEXT_BROWSER_SOURCE: AtomicUsize = AtomicUsize::new(1);
 /// Runtime state of the inactive pane. Persisted tabs live in secondary_pane;
 /// bookmarks, settings, next_id and the window frame are deliberately shared.
 pub(super) struct InactivePane {
-    browser: Option<ExplorerBrowserHost>,
+    pub(super) browser: Option<ExplorerBrowserHost>,
     browser_source: usize,
     folder_sizes: folder_sizes::FolderSizes,
     view_hwnd: HWND,
@@ -22,7 +22,7 @@ pub(super) struct InactivePane {
     search_scope: Option<ShellLocation>,
     search_result: Option<ShellLocation>,
     browser_role: BrowserRole,
-    native_theme_dark:Option<bool>,
+    pub(super) native_theme_dark:Option<bool>,
     fast_search: Option<crate::fast_search::FastSearch>,
     fast_generation: u64,
     fast_submitted: Option<integrated_search::SubmittedSearch>,
@@ -117,13 +117,15 @@ impl WindowState {
         self.folder_sizes.cancel();
         self.browser_source=NEXT_BROWSER_SOURCE.fetch_add(1,Ordering::Relaxed).max(1);
         self.view_hwnd=HWND::default();
-        let panes=Panes{preview:false,details:self.session.ui.show_details};
+        let panes=Panes{preview:false,details:self.session.ui.show_details && !self.columns.active};
         let browser=unsafe {
             if cfg!(test) { ExplorerBrowserHost::create_transient_with_source(self.hwnd,win_rect(self.layout.browser),self.modern,panes,self.browser_source) }
             else { ExplorerBrowserHost::create_with_source(self.hwnd,win_rect(self.layout.browser),self.modern,panes,self.browser_source) }
         }?;
+        browser.use_list_renderer(self.session.ui.interface_text_percent != 100);
         if !cfg!(test) { browser.set_view_state_name(&view_memory::property_bag_name(&self.config_path))?; }
         browser.set_context_menu_options(crate::context_preferences::native(&self.session.ui.context_menu));
+        if let Some(picker)=&self.picker{browser.set_picker(picker.pattern(),picker.options.multiple,picker.options.kind.folders());}
         browser.set_content_background(self.dark,colorref(self.palette.content));
         self.native_theme_dark=Some(self.dark);
         Ok(browser)
@@ -196,7 +198,7 @@ impl WindowState {
             let paths=zsdesk_windows::shell::file_transfer::selected_paths(&view)?;
             if paths.is_empty(){return Ok(());}
             if paths.iter().all(|path|path.parent().is_some_and(|parent|crate::explorer_forwarder::same_path(parent,&destination))){
-                return Err(windows::core::Error::new(windows::core::HRESULT(0x80070057u32 as i32),"两栏显示同一目录，无需复制或移动"));
+                return Err(windows::core::Error::new(windows::core::HRESULT(0x80070057u32 as i32),zsdesk_core::i18n::text("两栏显示同一目录，无需复制或移动")));
             }
             // Snapshot and submit one native batch. No clipboard roundtrip,
             // recursive Rust copy, or second enumeration of selected files.
@@ -294,15 +296,16 @@ impl WindowState {
         self.swap_pane_runtime();self.relayout();
         match self.create_browser() {
             Ok(browser)=>{self.browser=Some(browser);unsafe{self.navigate_current();}},
-            Err(error)=>{self.session.ui.dual_pane=false;self.status=format!("无法打开双栏：{error}");},
+            Err(error)=>{self.session.ui.dual_pane=false;self.status=zsdesk_core::tr_format!("无法打开双栏：{error}", error=error);},
         }
         self.swap_pane_runtime();self.background_pane=false;
         self.relayout();self.position_children();unsafe{self.update_address();}self.save();
     }
 
     pub(super) fn toggle_dual_pane(&mut self) {
-        self.session.ui.dual_pane=!self.session.ui.dual_pane;
-        self.ensure_dual_pane();self.invalidate();
+        use zsdesk_core::model::explorer::FolderLayout;
+        let next=if self.session.ui.dual_pane {FolderLayout::Single} else {FolderLayout::Dual};
+        self.choose_folder_layout(next);
     }
 
     pub(super) fn activate_pane(&mut self,right:bool) {

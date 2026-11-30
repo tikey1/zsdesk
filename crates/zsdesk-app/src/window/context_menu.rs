@@ -1,19 +1,50 @@
 //! Immediate common commands with explicit, isolated extension menus.
 use super::*;
 use std::collections::HashMap;
-use windows::{core::{Interface,Error,HRESULT},Win32::{System::{Com::CoTaskMemFree,SystemServices::SFGAO_FOLDER},UI::Shell::{IFolderView2,IPersistFolder2,IShellItem,IShellItemArray,IShellView,SVGIO_SELECTION,SIGDN_DESKTOPABSOLUTEPARSING,SICHINT_CANONICAL}}};
+use windows::{core::{Interface,Error,HRESULT},Win32::{System::{Com::CoTaskMemFree,SystemServices::SFGAO_FOLDER},UI::Shell::{Common::ITEMIDLIST,IFolderView2,IEnumIDList,IPersistFolder2,IShellFolder,IShellItem,IShellItemArray,IShellView,ILGetSize,SHCreateItemWithParent,SVGIO_SELECTION,SVSI_SELECT,SVSI_NOTAKEFOCUS,SVSI_FOCUSED,SVSI_SELECTIONMARK}}};
 use zsdesk_windows::shell::{file_transfer,menu::{self,MenuInterceptions,MenuOutcome}};
 use crate::context_menu_process::{AsyncClient as Client,Mode as WorkerMode};
 
 pub(super) const TIMER:usize=19;
+pub(super) const PREWARM_TIMER:usize=0x5a71;
+pub(super) fn schedule_prewarm(owner:HWND){
+    if crate::context_menu_process::prewarm::needed(){
+        unsafe{SetTimer(Some(owner),PREWARM_TIMER,crate::context_menu_process::prewarm::SETTLE_MS,None);}
+    }
+}
+pub(super) fn prewarm(owner:HWND){
+    let _=unsafe{KillTimer(Some(owner),PREWARM_TIMER)};
+    if unsafe{GetForegroundWindow()}==owner{prewarm_active_view(owner);}
+}
+pub(super) fn prewarm_active_view(owner:HWND){
+    if !crate::context_menu_process::prewarm::needed() ||
+        ACTIVE.with(|active|active.borrow().contains_key(&(owner.0 as isize))){return;}
+    let slot=unsafe{GetWindowLongPtrW(owner,GWLP_USERDATA)} as *const Slot;
+    if slot.is_null(){return;}
+    let (window,identity,folder,results,options)={
+        let Ok(state)=unsafe{&*slot}.try_borrow()else{return;};
+        let Some(state)=state.as_ref()else{return;};
+        if state.destroyed || state.pending.is_some() || state.picker.is_some(){return;}
+        let folder=match state.current_location(){ShellLocation::Path(path)=>Some(path.clone()),ShellLocation::ThisPc | ShellLocation::Search{..}=>None,_=>return};
+        let Some(identity)=state.identity_for_source(state.browser_source)else{return;};
+        let prefs=crate::context_preferences::current(&state.config_path).unwrap_or_else(||state.session.ui.context_menu.clone());
+        (state.view_hwnd,identity,folder,matches!(state.current_location(), ShellLocation::Search{..}),crate::context_preferences::native(&prefs))
+    };
+    if options.quick_first{return;}
+    let Ok(view)=menu::attached_menu_view(window)else{return;};
+    let Ok(parent)=background_pidl(&view)else{return;};
+    if !live_source(owner,window,identity){return;}
+    let context=crate::context_menu_process::MenuViewContext{folder:Some(parent.clone()),results,..Default::default()};
+    crate::context_menu_process::prewarm::start(owner,parent,folder,true,options,Some(context));
+}
 pub(super) type SourcePreferences=(bool,menu::ContextMenuOptions);
 impl WindowState{
     pub(super) fn menu_source_preferences(&self,source:usize)->windows::core::Result<SourcePreferences>{
-        let results=self.menu_source_is_results(source).ok_or_else(||failure("菜单源视图已改变"))?;
+        let results=self.menu_source_is_results(source).ok_or_else(||failure(zsdesk_core::i18n::text("菜单源视图已改变")))?;
         Ok((results,crate::context_preferences::native(&self.session.ui.context_menu)))
     }
 }
-struct Session{generation:u64,identity:super::pane_input::Identity,view_window:HWND,foreground:HWND,view:IShellView,pidls:Vec<Vec<u8>>,folder:Option<PathBuf>,background:Option<Vec<u8>>,client:Client,catalog:bool,input:Option<super::global_search::InputWatch>}
+struct Session{generation:u64,identity:super::pane_input::Identity,view_window:HWND,foreground:HWND,view:IShellView,pidls:Vec<Vec<u8>>,folder:Option<PathBuf>,background:Option<Vec<u8>>,client:Client,catalog:bool,input:Option<super::global_search::InputWatch>,visual:Option<VisualSelection>,invocation_authorized:bool,point:POINT,started:std::time::Instant,loading_notified:bool,mode:WorkerMode,extended:bool}
 thread_local!{static ACTIVE:RefCell<HashMap<isize,Session>>=RefCell::new(HashMap::new());}
 thread_local!{static GENERATIONS:RefCell<HashMap<isize,u64>>=RefCell::new(HashMap::new());static NEXT:Cell<u64>=const{Cell::new(1)};}
 fn generation(owner:HWND)->Option<u64>{GENERATIONS.with(|generations|generations.borrow().get(&(owner.0 as isize)).copied())}
@@ -32,43 +63,80 @@ fn snapshot(view:&IShellView)->windows::core::Result<Vec<Vec<u8>>>{
     let folder:IFolderView2=view.cast()?;
     if unsafe{folder.ItemCount(SVGIO_SELECTION)?}==0{return Ok(Vec::new());}
     let items:IShellItemArray=unsafe{folder.Items(SVGIO_SELECTION)?};let count=unsafe{items.GetCount()?};
-    if count>8192{return Err(failure("选择数量过多，请减少后重试"));}
+    if count>8192{return Err(failure(zsdesk_core::i18n::text("选择数量过多，请减少后重试")));}
     let mut pidls=Vec::with_capacity(count as usize);
-    for index in 0..count{let item=unsafe{items.GetItemAt(index)?};pidls.push(zsdesk_windows::shell::pidl::item_pidl(&item).ok_or_else(||failure("无法读取文件标识"))?);}
+    for index in 0..count{let item=unsafe{items.GetItemAt(index)?};pidls.push(zsdesk_windows::shell::pidl::item_pidl(&item).ok_or_else(||failure(zsdesk_core::i18n::text("无法读取文件标识")))?);}
     Ok(pidls)
 }
 fn same_identities(expected:&[Vec<u8>],current:&[Vec<u8>])->bool{
-    if expected.len()!=current.len(){return false;}
-    let mut a=expected.iter().collect::<Vec<_>>();let mut b=current.iter().collect::<Vec<_>>();a.sort();b.sort();
-    if a==b{return true;}
-    // Filesystem PIDLs also carry cached dates/attributes. A view can refresh
-    // those bytes without changing the selected Shell items. Confirm identity
-    // through Shell's canonical comparison, retaining an O(n log n) bound.
-    fn canonical(pidls:&[Vec<u8>])->windows::core::Result<Vec<(String,IShellItem)>>{
-        let mut result=Vec::with_capacity(pidls.len());let mut bytes=0usize;
-        for pidl in pidls{
-            let item=zsdesk_windows::shell::pidl::item_from_pidl(pidl)?;
-            let raw=unsafe{item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)}?;
-            let name=unsafe{raw.to_string()};unsafe{CoTaskMemFree(Some(raw.0.cast()));}
-            let name=name?;bytes=bytes.saturating_add(name.len());
-            if bytes>4*1024*1024{return Err(failure("选择标识过大"));}
-            result.push((name,item));
-        }
-        result.sort_by(|a,b|a.0.cmp(&b.0));Ok(result)
-    }
-    let (Ok(a),Ok(b))=(canonical(expected),canonical(current))else{return false;};
-    // Ambiguous provider names must not cause an unrelated item to be matched.
-    if a.windows(2).any(|p|p[0].0==p[1].0)||b.windows(2).any(|p|p[0].0==p[1].0){return false;}
-    a.iter().zip(&b).all(|((name,a),(other,b))|name==other&&unsafe{a.Compare(b,SICHINT_CANONICAL.0 as u32)}.is_ok_and(|order|order==0))
+    menu::same_item_identities(expected,current)
 }
-fn selection_matches(expected:&[Vec<u8>],current:&[Vec<u8>],allow_empty:bool)->bool{
-    (!expected.is_empty()&&current.is_empty()&&allow_empty)||same_identities(expected,current)
+struct ChildPidl(*mut ITEMIDLIST);
+impl Drop for ChildPidl{fn drop(&mut self){if !self.0.is_null(){unsafe{CoTaskMemFree(Some(self.0.cast()));}}}}
+impl ChildPidl{
+    fn bytes(&self)->windows::core::Result<Vec<u8>>{
+        if self.0.is_null(){return Err(failure(zsdesk_core::i18n::text("菜单选区返回空标识")));}
+        let size=unsafe{ILGetSize(Some(self.0))}as usize;
+        if !(2..=65536).contains(&size){return Err(failure(zsdesk_core::i18n::text("菜单选区标识大小无效")));}
+        let bytes=unsafe{std::slice::from_raw_parts(self.0.cast::<u8>(),size)};
+        if !zsdesk_windows::shell::pidl::valid(bytes){return Err(failure(zsdesk_core::i18n::text("菜单选区标识无效")));}Ok(bytes.to_vec())
+    }
+}
+struct VisualSelection{folder:Vec<u8>,children:Vec<Vec<u8>>,focused:Option<Vec<u8>>}
+impl VisualSelection{
+    fn capture(view:&IShellView)->windows::core::Result<(Self, Vec<Vec<u8>>)>{
+        let folder_view:IFolderView2=view.cast()?;let folder:IShellFolder=unsafe{folder_view.GetFolder()?};
+        let root=background_pidl(view)?;let selected:IEnumIDList=unsafe{folder_view.Items(SVGIO_SELECTION)?};
+        let count=unsafe{folder_view.ItemCount(SVGIO_SELECTION)}?;
+        if !(1..=8192).contains(&count){return Err(failure(zsdesk_core::i18n::text("菜单选区数量过多")));}
+        let mut children=Vec::with_capacity(count as usize);let mut absolute=Vec::with_capacity(count as usize);let mut bytes=0usize;
+        loop{
+            let mut raw=[std::ptr::null_mut()];let mut fetched=0;
+            let status=unsafe{selected.Next(&mut raw,Some(&mut fetched))};let child=ChildPidl(raw[0]);status.ok()?;
+            if fetched==0{break;}
+            if children.len()>=8192{return Err(failure(zsdesk_core::i18n::text("菜单选区数量过多")));}
+            let id=child.bytes()?;bytes=bytes.saturating_add(id.len());if bytes>3*1024*1024{return Err(failure(zsdesk_core::i18n::text("菜单选区标识过大")));}
+            let item:IShellItem=unsafe{SHCreateItemWithParent(None,&folder,child.0)}?;
+            absolute.push(zsdesk_windows::shell::pidl::item_pidl(&item).ok_or_else(||failure(zsdesk_core::i18n::text("无法确认菜单选区标识")))?);
+            children.push(id);
+        }
+        if absolute.len()!=count as usize || unsafe{folder_view.ItemCount(SVGIO_SELECTION)}? != count {return Err(failure(zsdesk_core::i18n::text("菜单选区在读取期间已改变")));}
+        let focused=unsafe{folder_view.GetFocusedItem()}.ok().filter(|index|*index>=0)
+            .and_then(|index|unsafe{folder_view.Item(index)}.ok()).and_then(|item|ChildPidl(item).bytes().ok())
+            .filter(|item|children.contains(item));
+        Ok((Self{folder:root,children,focused},absolute))
+    }
+    fn restore_if_cleared(&self,view:&IShellView,expected:&[Vec<u8>],permit:&dyn Fn()->bool)->bool{
+        let restore=(||->windows::core::Result<bool>{
+            if !permit(){return Ok(false);}
+            let folder:IFolderView2=view.cast()?;
+            // This count is cheap while a menu is open. Enumerate identities
+            // only after a clear or at an invocation validation barrier.
+            if unsafe{folder.ItemCount(SVGIO_SELECTION)?}!=0{return Ok(true);}
+            if !same_identities(std::slice::from_ref(&self.folder),&[background_pidl(view)?])||!permit(){return Ok(false);}
+            let parent:IShellFolder=unsafe{folder.GetFolder()?};let mut live=Vec::with_capacity(self.children.len());
+            for child in &self.children{
+                if !permit(){return Ok(false);}
+                let item:IShellItem=unsafe{SHCreateItemWithParent(None,&parent,child.as_ptr().cast())}?;
+                live.push(zsdesk_windows::shell::pidl::item_pidl(&item).ok_or_else(||failure(zsdesk_core::i18n::text("菜单选区标识已失效")))?);
+            }
+            if !same_identities(expected,&live)||!permit(){return Ok(false);}
+            for (index,child) in self.children.iter().enumerate(){
+                if !permit()||unsafe{folder.ItemCount(SVGIO_SELECTION)?}!=index as i32{return Ok(false);}
+                let mut flags=SVSI_SELECT.0|SVSI_NOTAKEFOCUS.0;
+                if self.focused.as_ref()==Some(child){flags|=SVSI_FOCUSED.0|SVSI_SELECTIONMARK.0;}
+                unsafe{view.SelectItem(child.as_ptr().cast(),flags as u32)}?;
+            }
+            Ok(same_identities(expected,&snapshot(view)?)&&permit())
+        })();
+        restore.unwrap_or(false)
+    }
 }
 fn same_selection(view:&IShellView,pidls:&[Vec<u8>],folder:&Option<PathBuf>,background:&Option<Vec<u8>>,input:Option<&super::global_search::InputWatch>)->bool{
     // Background verbs target this folder, not its current selection. DefView
     // can select its first drive asynchronously even after a blank-area click.
     let selected=pidls.is_empty()||snapshot(view).is_ok_and(|current|{
-        let same=selection_matches(pidls,&current,input.is_some_and(|watch|!watch.changed()));
+        let same=same_identities(pidls,&current);
         #[cfg(test)]if !same{eprintln!("context selection changed: expected_count={} actual_count={}",pidls.len(),current.len());}
         same
     });
@@ -86,6 +154,7 @@ pub(super) fn install(){
 }
 #[cfg(test)]pub(super) fn active_pid(owner:HWND)->Option<u32>{ACTIVE.with(|active|active.borrow().get(&(owner.0 as isize)).and_then(|session|session.client.pid()))}
 #[cfg(test)]pub(super) fn request_active(owner:HWND)->bool{ACTIVE.with(|active|active.borrow().contains_key(&(owner.0 as isize)))}
+#[cfg(test)]pub(super) fn selected_identities(view:&IShellView)->windows::core::Result<Vec<Vec<u8>>>{snapshot(view)}
 fn background_pidl(view:&IShellView)->windows::core::Result<Vec<u8>>{
     let folder:IFolderView2=view.cast()?;let persistent:IPersistFolder2=unsafe{folder.GetFolder()?};
     let value=unsafe{persistent.GetCurFolder()?};let bytes=zsdesk_windows::shell::pidl::pidl_bytes(value);unsafe{CoTaskMemFree(Some(value.cast()));}Ok(bytes)
@@ -98,8 +167,8 @@ pub(super) fn close(owner:HWND){
 pub(super) fn destroy(owner:HWND){close(owner);GENERATIONS.with(|generations|{generations.borrow_mut().remove(&(owner.0 as isize));});}
 pub(super) fn show(window:HWND,view:&IShellView,_source_window:HWND,position:LPARAM,target:menu::ViewMenuTarget)->windows::core::Result<()>{
     let owner=root(window);
-    let source=source(owner,window).ok_or_else(||failure("文件视图正在切换，请稍后重试"))?;
-    let identity=super::pane_input::identity(owner,source).ok_or_else(||failure("文件视图已切换，请重新打开菜单"))?;
+    let source=source(owner,window).ok_or_else(||failure(zsdesk_core::i18n::text("文件视图正在切换，请稍后重试")))?;
+    let identity=super::pane_input::identity(owner,source).ok_or_else(||failure(zsdesk_core::i18n::text("文件视图已切换，请重新打开菜单")))?;
     start(owner,window,view,identity,menu::context_menu_point(view,position)?,false,false,position.0==-1,target==menu::ViewMenuTarget::Background,None)
 }
 pub(super) fn show_new(owner:HWND,view:&IShellView,identity:super::pane_input::Identity,point:POINT,preferences:SourcePreferences)->windows::core::Result<()>{
@@ -109,13 +178,37 @@ pub(super) fn show_catalog(owner:HWND,view:&IShellView,identity:super::pane_inpu
     start(owner,unsafe{view.GetWindow()?},view,identity,POINT::default(),false,true,false,false,Some(preferences))
 }
 fn start(owner:HWND,window:HWND,view:&IShellView,identity:super::pane_input::Identity,point:POINT,new:bool,catalog:bool,keyboard:bool,background_click:bool,captured:Option<SourcePreferences>)->windows::core::Result<()>{
+    let extended=unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0;
+    // Repeated clicks on an unchanged target must not cancel a slow first
+    // request and restart Shell/XAML initialization from scratch.
+    let input=super::global_search::InputWatch::new();
+    // Capture both forms in one enumeration. The independent live snapshot at
+    // each worker authorization barrier still verifies every absolute identity.
+    let (visual,pidls)=if new||background_click {
+        (None,Vec::new())
+    }else if let Some((saved,items))=input.as_ref().and_then(|_|VisualSelection::capture(view).ok()) {
+        (Some(saved),items)
+    }else{(None,snapshot(view)?)};
+
+    let source_folder=match &visual {Some(saved)=>saved.folder.clone(),None=>background_pidl(view)?};
+    let background=pidls.is_empty().then(||source_folder.clone());
+    let repeated=if !new&&!catalog&&!keyboard{
+        ACTIVE.with(|active|{
+            let mut active=active.borrow_mut();let Some(session)=active.get_mut(&(owner.0 as isize))else{return false;};
+            if session.identity!=identity||session.view_window!=window||session.catalog||session.invocation_authorized
+                ||!matches!(session.mode,WorkerMode::More|WorkerMode::Background)||session.extended!=extended
+                ||session.point.x!=point.x||session.point.y!=point.y||!session.client.preparing()
+                ||session.background!=background||session.pidls!=pidls{return false;}
+            session.input=super::global_search::InputWatch::new();session.foreground=unsafe{GetForegroundWindow()};true
+        })
+    }else{false};
+    if repeated{return Ok(());}
     close(owner);let foreground=unsafe{GetForegroundWindow()};let generation=generation(owner).unwrap();
     // A newly materialized DefView can asynchronously clear its highlight.
-    // Only an observed absence of source-thread input permits keeping the
-    // frozen selection in that case. Failure to install the watch stays strict.
-    let input=super::global_search::InputWatch::new();
-    let pidls=if new||background_click{Vec::new()}else{snapshot(view)?};let folder=file_transfer::folder_path(view).ok();
-    let background=if pidls.is_empty(){Some(background_pidl(view)?)}else{None};
+    // Restore its visual selection only while the same source has had no input
+    // and before any command is authorized. Frozen targets alone are not proof
+    // that the visible selection still agrees with the command.
+    let folder=file_transfer::folder_path(view).ok();
     let options=if let Some((_,options))=&captured{options.clone()}else{
         let pointer=unsafe{GetWindowLongPtrW(owner,GWLP_USERDATA)}as*const Slot;
         let profile=if pointer.is_null(){None}else{unsafe{&*pointer}.try_borrow().ok().and_then(|slot|slot.as_ref().map(|state|state.config_path.clone()))};
@@ -123,17 +216,17 @@ fn start(owner:HWND,window:HWND,view:&IShellView,identity:super::pane_input::Ide
     };
     let mut mode=if catalog{WorkerMode::CatalogSelection}else{WorkerMode::More};
     let targets=if pidls.is_empty(){mode=if new{WorkerMode::New}else if catalog{WorkerMode::CatalogBackground}else{WorkerMode::Background};background.clone().into_iter().collect()}else{pidls.clone()};
-    let layout=zsdesk_windows::shell::capture_view_layout(view);
+    let layout=if pidls.is_empty(){zsdesk_windows::shell::capture_background_layout(view)}else{None};
     let pointer=unsafe{GetWindowLongPtrW(owner,GWLP_USERDATA)}as*const Slot;
     let results=captured.as_ref().map(|(results,_)|*results).or_else(||if pointer.is_null(){None}else{unsafe{&*pointer}.try_borrow().ok().and_then(|slot|slot.as_ref().and_then(|state|state.menu_source_is_results(identity.source)))})
-        .ok_or_else(||failure("菜单源视图已改变"))?;
-    let view_context=crate::context_menu_process::MenuViewContext{folder:Some(background_pidl(view)?),results,keyboard,
+        .ok_or_else(||failure(zsdesk_core::i18n::text("菜单源视图已改变")))?;
+    let view_context=crate::context_menu_process::MenuViewContext{folder:Some(source_folder),results,keyboard,
         f10:keyboard&&unsafe{GetKeyState(VK_F10.0 as i32)}<0};
-    let file_actions=!new&&!catalog&&if pidls.is_empty(){file_transfer::filesystem_folder_path(view).ok().flatten().is_some()}else{file_transfer::paths_from_pidls(&pidls).is_ok()};
+    let file_actions=!new&&!catalog&&if pidls.is_empty(){file_transfer::filesystem_folder_path(view).ok().flatten().is_some()}else{true};
     let client=Client::spawn_with_context(owner,point,targets,folder.clone(),options,MenuInterceptions{rename:true,open:true,file_actions},mode,unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0,layout,Some(view_context))
-        .map_err(|error|failure(&format!("无法启动系统菜单：{error:#}")))?;
+        .map_err(|error|failure(&zsdesk_core::tr_format!("无法启动系统菜单：{error:#}", error=error)))?;
     if !current(owner,generation){return Ok(());}
-    ACTIVE.with(|active|{active.borrow_mut().insert(owner.0 as isize,Session{generation,identity,view_window:window,foreground,view:view.clone(),pidls,folder,background,client,catalog,input});});
+    ACTIVE.with(|active|{active.borrow_mut().insert(owner.0 as isize,Session{generation,identity,view_window:window,foreground,view:view.clone(),pidls,folder,background,client,catalog,input,visual,invocation_authorized:false,point,started:std::time::Instant::now(),loading_notified:false,mode,extended});});
     unsafe{SetTimer(Some(owner),TIMER,50,None)};Ok(())
 }
 
@@ -168,58 +261,106 @@ pub(super) fn poll(owner:HWND){
     let generation=session.generation;let identity=session.identity;let window=session.view_window;let foreground=session.foreground;
     if !current(owner,generation)||!live_source(owner,window,identity){return;}
     let view=session.view.clone();let pidls=&session.pidls;let folder=&session.folder;let background=&session.background;let input=&session.input;
+    let visual=&session.visual;let invocation_authorized=&mut session.invocation_authorized;
+    let preserve=||visual.as_ref().is_none_or(|saved|saved.restore_if_cleared(&view,pidls,&||{
+        current(owner,generation)&&live_source(owner,window,identity)&&input.as_ref().is_some_and(|watch|!watch.changed())
+    }));
+    if !*invocation_authorized&&!preserve(){return;}
+    let worker=session.client.pid();
     let result=session.client.poll(&mut|before_invoke|{
         let source_valid=current(owner,generation)&&live_source(owner,window,identity);
-        let focus_valid=before_invoke||unsafe{GetForegroundWindow()}==foreground;
-        let selection_valid=same_selection(&view,pidls,folder,background,input.as_ref());
+        let active=unsafe{GetForegroundWindow()};
+        let focus_valid=before_invoke||active==owner||active==foreground
+            ||crate::context_menu_process::foreground_is_menu_worker(worker,owner);
+        let selection_valid=source_valid&&focus_valid&&(*invocation_authorized||preserve())
+            &&same_selection(&view,pidls,folder,background,input.as_ref());
         #[cfg(test)]if !(source_valid&&focus_valid&&selection_valid){
             eprintln!("context validation rejected: before_invoke={before_invoke} source={source_valid} focus={focus_valid} selection={selection_valid} source_id={} tab={} epoch={}",identity.source,identity.tab,identity.epoch);
         }
-        source_valid&&focus_valid&&selection_valid&&current(owner,generation)&&live_source(owner,window,identity)
+        let permit=source_valid&&focus_valid&&selection_valid&&current(owner,generation)&&live_source(owner,window,identity);
+        if permit&&before_invoke{*invocation_authorized=true;}permit
     });
     if !current(owner,generation)||!live_source(owner,window,identity){return;}
+    if session.loading_notified&&(result.is_some()||!session.client.preparing()){
+        session.loading_notified=false;super::pane_input::post(owner,identity,super::pane_input::Intent::TransferMessage(String::new()));
+    }
     // Full PIDL enumeration belongs to validation barriers, not every 50 ms
     // while the user reads a menu. Native callbacks can be costly for multi-select.
     let layout=session.client.take_layout();
     let created=session.client.take_created();
     let catalog=session.client.take_catalog();
     let created_any=!created.is_empty();
-    let valid=if layout.is_some()||!created.is_empty()||matches!(&result,Some(Ok(MenuOutcome::Rename|MenuOutcome::Open|MenuOutcome::Explore|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::Delete{..}))){
+    let valid=if layout.is_some()||matches!(&result,Some(Ok(MenuOutcome::Rename|MenuOutcome::Open|MenuOutcome::Explore|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::PinInExplorer|MenuOutcome::ChooseApplication|MenuOutcome::Share|MenuOutcome::Delete{..}))){
         same_selection(&session.view,&session.pidls,&session.folder,&session.background,session.input.as_ref())
             &&current(owner,generation)&&live_source(owner,window,identity)
     }else{true};
-    if valid&&matches!(&result,Some(Ok(MenuOutcome::ShellInvoked|MenuOutcome::NativeHandled))){
-        if let Some(layout)=layout{zsdesk_windows::shell::restore_view_layout(&session.view,&layout);}
-        for item in created{super::pane_input::post(owner,identity,super::pane_input::Intent::CreatedItem(item));}
+    if matches!(&result,Some(Ok(MenuOutcome::ShellInvoked|MenuOutcome::NativeHandled))){
+        if valid {if let Some(layout)=layout{zsdesk_windows::shell::restore_view_layout(&session.view,&layout);}}
+        // The Shell may already have selected the new item. Validate its destination
+        // and originating pane, not the selection that existed before creation.
+        if created_any && session.invocation_authorized && current(owner,generation) && live_source(owner,window,identity)
+            && session.input.as_ref().is_none_or(|input| !input.changed()) {
+            for item in created {
+                if item.path.parent().zip(session.folder.as_deref()).is_some_and(|(a,b)|crate::explorer_forwarder::same_path(a,b)) {
+                    super::pane_input::post(owner,identity,super::pane_input::Intent::CreatedItem(item));
+                }
+            }
+        }
     }
     match result{
         Some(Ok(_)) if session.catalog=>{super::pane_input::post(owner,identity,super::pane_input::Intent::ContextCatalog(catalog));},
-        None=>{ACTIVE.with(|active|{active.borrow_mut().insert(owner.0 as isize,session);});},
+        None=>{
+            if !session.loading_notified&&session.client.preparing()&&session.started.elapsed()>=std::time::Duration::from_millis(250){
+                session.loading_notified=true;super::pane_input::post(owner,identity,super::pane_input::Intent::TransferMessage(zsdesk_core::i18n::text("正在加载右键菜单…").into()));
+            }
+            ACTIVE.with(|active|{active.borrow_mut().insert(owner.0 as isize,session);});
+        },
+        Some(Ok(MenuOutcome::PinInExplorer)) if valid=>{
+            let owner_id=owner.0 as isize;
+            let result=crate::explorer_forwarder::show_start_pin_target(&session.pidls,move|result|{
+                let text=result.map_or_else(|e|e.to_string(),|()|zsdesk_core::i18n::text("请在系统资源管理器中右键所选文件夹，确认开始菜单固定操作。").to_owned());
+                super::pane_input::post(HWND(owner_id as *mut _),identity,super::pane_input::Intent::TransferMessage(text));
+            });
+            if let Err(e)=result{super::pane_input::post(owner,identity,super::pane_input::Intent::TransferMessage(e.to_string()));}
+        }
         Some(Ok(action @ (MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::Delete{..}))) if valid=>{
             if session.input.as_ref().is_some_and(|watch|watch.changed()){return;}
             file_transfer::note_user_input(window);
             let destination=if action==MenuOutcome::Paste{paste_destination(&session)}else{None};
             if action==MenuOutcome::Paste&&(!file_transfer::has_filesystem_clipboard()||destination.is_none()){
-                match Client::spawn(owner,POINT::default(),session.pidls.clone(),session.folder.clone(),menu::context_menu_options(),MenuInterceptions::default(),WorkerMode::Paste){
+                let (targets,mode)=if session.pidls.is_empty(){
+                    (session.background.clone().into_iter().collect(),WorkerMode::PasteBackground)
+                }else{(session.pidls.clone(),WorkerMode::Paste)};
+                match Client::spawn(owner,POINT::default(),targets,session.folder.clone(),menu::context_menu_options(),MenuInterceptions::default(),mode){
                     Ok(client)=>{session.client=client;ACTIVE.with(|active|{active.borrow_mut().insert(owner.0 as isize,session);});unsafe{SetTimer(Some(owner),TIMER,50,None);}},
-                    Err(error)=>{super::pane_input::post(owner,identity,super::pane_input::Intent::TransferMessage(format!("无法启动系统粘贴：{error:#}")));},
+                    Err(error)=>{super::pane_input::post(owner,identity,super::pane_input::Intent::TransferMessage(zsdesk_core::tr_format!("无法启动系统粘贴：{error:#}", error=error)));},
                 }
                 return;
             }
             let operation=(||->windows::core::Result<()>{
                 match action{
-                    MenuOutcome::Copy|MenuOutcome::Cut=>file_transfer::copy_items(window,&session.pidls,action==MenuOutcome::Cut),
+                    MenuOutcome::Copy=>file_transfer::copy_items(window,&session.pidls,false),
+                    MenuOutcome::Cut=>file_transfer::copy_view(&session.view,window,true),
                     MenuOutcome::Delete{permanent}=>file_transfer::delete_paths(window,file_transfer::paths_from_pidls(&session.pidls)?,permanent),
                     MenuOutcome::Paste=>{
-                        file_transfer::paste(window,destination.as_deref().ok_or_else(||failure("当前目录不支持路径粘贴"))?)
+                        file_transfer::paste(window,destination.as_deref().ok_or_else(||failure(zsdesk_core::i18n::text("当前目录不支持路径粘贴")))?)
                     },_=>unreachable!(),
                 }
             })();
             let message=match operation{
-                Ok(())=>match action{MenuOutcome::Copy=>format!("已复制 {} 个项目到剪贴板",session.pidls.len()),MenuOutcome::Cut=>format!("已剪切 {} 个项目到剪贴板",session.pidls.len()),MenuOutcome::Paste=>"正在粘贴…".into(),_=>"正在删除…".into()},
-                Err(error)=>format!("文件操作未完成：{}",file_transfer::error_message(&error)),
+                Ok(())=>match action{MenuOutcome::Copy=>zsdesk_core::tr_format!("已复制 {} 个项目到剪贴板", session.pidls.len()),MenuOutcome::Cut=>zsdesk_core::tr_format!("已剪切 {} 个项目到剪贴板", session.pidls.len()),MenuOutcome::Paste=>zsdesk_core::i18n::text("正在粘贴…").into(),_=>zsdesk_core::i18n::text("正在删除…").into()},
+                Err(error)=>zsdesk_core::tr_format!("文件操作未完成：{}", file_transfer::error_message(&error)),
             };
             super::pane_input::post(owner,identity,super::pane_input::Intent::TransferMessage(message));
+        },
+        Some(Ok(action @ (MenuOutcome::Share|MenuOutcome::ChooseApplication))) if valid=>{
+            if let Err(error)=zsdesk_windows::shell::file_dialogs::show(owner,action,&session.pidls){
+                if !file_transfer::is_cancelled(error.code()){
+                    let phase=if action==MenuOutcome::Share{"share-failed"}else{"open-with-failed"};
+                    super::diagnostics::record("context-menu",phase,Some(error.code().0));
+                    super::pane_input::post(owner,identity,super::pane_input::Intent::TransferMessage(error.to_string()));
+                }
+            }
         },
         Some(Ok(MenuOutcome::Rename)) if valid=>{
             let exact=if session.pidls.len()==1{file_transfer::paths_from_pidls(&session.pidls).ok().and_then(|paths|paths.into_iter().next())}else{None};
@@ -278,12 +419,13 @@ pub(super) fn poll(owner:HWND){
         std::fs::write(&path,b"changed cached size and attributes")?;
         let second=zsdesk_windows::shell::pidl::location_pidl(&ShellLocation::Path(path)).context("changed identity")?;
         assert_ne!(first,second,"fixture must exercise metadata-bearing PIDL differences");
-        assert!(same_identities(&[first.clone()],&[second]));
+        assert!(same_identities(&[first.clone()],&[second.clone()]));
         let other=root.join("其它文件.txt");std::fs::write(&other,b"a")?;
         let different=zsdesk_windows::shell::pidl::location_pidl(&ShellLocation::Path(other)).context("different identity")?;
-        assert!(!selection_matches(&[first.clone()],&[different],true),"a real replacement selection cannot use the frozen snapshot");
-        assert!(!selection_matches(&[first.clone()],&[],false),"unknown/user-cleared selection must be rejected");
-        assert!(selection_matches(&[first],&[],true),"an observed no-input asynchronous clear keeps the frozen targets");
+        assert!(same_identities(&[first.clone(),different.clone()],&[different.clone(),second]),"ordering and cached metadata do not change the selected set");
+        assert!(!same_identities(&[first.clone(),different.clone()],&[different.clone()]),"a removed target changes the selected set");
+        assert!(!same_identities(&[first.clone()],&[different]),"a real replacement selection cannot use the frozen snapshot");
+        assert!(!same_identities(&[first],&[]),"a cleared selection must be restored before granting a command");
         Ok(())
     }
     #[test]fn menu_input_watch_observes_source_thread_input()->Result<()>{

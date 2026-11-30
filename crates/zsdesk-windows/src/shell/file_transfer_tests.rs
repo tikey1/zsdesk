@@ -1,4 +1,38 @@
 use super::*;
+#[test]fn native_file_data_preserves_shell_formats_and_move_intent_without_changing_clipboard(){
+    use windows::Win32::System::{Com::{DVASPECT_CONTENT,FORMATETC,TYMED_HGLOBAL},Ole::ReleaseStgMedium};
+    unsafe{OleInitialize(None)}.unwrap();
+    struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{OleUninitialize();}}}let _apartment=Apartment;
+    let root=std::env::temp_dir().join(format!("zsdesk-data-object-{}-{}",std::process::id(),unsafe{GetCurrentThreadId()}));
+    std::fs::create_dir_all(root.join("另一目录")).unwrap();
+    struct Fixture(PathBuf);impl Drop for Fixture{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}let _fixture=Fixture(root.clone());
+    let paths=vec![root.join("文件一.txt"),root.join("另一目录").join("文件二.txt")];
+    for path in &paths{std::fs::write(path,b"clipboard-format-fixture").unwrap();}
+    let sequence=unsafe{GetClipboardSequenceNumber()};
+    let drag=file_data_object(HWND::default(),&paths,None).unwrap();
+    let files=FORMATETC{cfFormat:15,dwAspect:DVASPECT_CONTENT.0, lindex:-1,tymed:TYMED_HGLOBAL.0 as u32,..Default::default()};
+    assert!(unsafe{drag.QueryGetData(&files)}.is_ok());
+    for cut in [false,true]{
+        let data=file_data_object(HWND::default(),&paths,Some(cut)).unwrap();
+        for name in [CFSTR_SHELLIDLIST,CFSTR_PREFERREDDROPEFFECT]{
+            let format=unsafe{RegisterClipboardFormatW(name)};
+            let request=FORMATETC{cfFormat:format as u16,ptd:std::ptr::null_mut(),dwAspect:DVASPECT_CONTENT.0,lindex:-1,tymed:TYMED_HGLOBAL.0 as u32};
+            unsafe{data.QueryGetData(&request)}.unwrap();
+            let mut medium=unsafe{data.GetData(&request)}.unwrap();
+            if name==CFSTR_PREFERREDDROPEFFECT{
+                let memory=unsafe{medium.u.hGlobal};let pointer=unsafe{GlobalLock(memory)};assert!(!pointer.is_null());
+                assert_eq!(unsafe{pointer.cast::<u32>().read_unaligned()},if cut{2}else{1});let _=unsafe{GlobalUnlock(memory)};
+            }
+            unsafe{ReleaseStgMedium(&mut medium)};
+        }
+        // Shell expands 8.3 parent paths (for example a runner's TEMP path).
+        // Verify the same files in the same order, independent of that spelling.
+        let actual=crate::ole::hdrop_paths(&data).iter().map(std::fs::canonicalize).collect::<std::io::Result<Vec<_>>>().unwrap();
+        let expected=paths.iter().map(std::fs::canonicalize).collect::<std::io::Result<Vec<_>>>().unwrap();
+        assert_eq!(actual,expected);
+    }
+    assert_eq!(unsafe{GetClipboardSequenceNumber()},sequence);
+}
 #[test]fn shell_cancellation_and_production_collision_policy(){
     for code in [0x80270000u32,0x80270001,0x800704c7,0x80004004]{assert!(is_cancelled(HRESULT(code as i32)));}
     for code in [0u32,1,0x80070005,0x80070020,0x80270003]{assert!(!is_cancelled(HRESULT(code as i32)));}
@@ -13,6 +47,16 @@ use super::*;
     assert_eq!(completion_key(Path::new(r"\\?\C:\资料\甲")),completion_key(Path::new("c:/资料/甲/")));
     assert_eq!(completion_key(Path::new(r"\\?\UNC\server\share\目录")),completion_key(Path::new(r"\\server\share\目录")));
     assert_ne!(completion_key(Path::new(r"C:\Ä")),completion_key(Path::new(r"C:\ä")));
+}
+#[test]fn shell_reports_a_short_path_source_by_its_long_name(){
+    let short=Path::new(r"C:\RUNNER~1\A.TXT");
+    let long=Path::new(r"C:\Runner Admin\A.txt");
+    let mut state=ProgressState::new(Operation::Move);
+    state.expect_source(short,long);
+    assert!(state.record_completed(long));
+    assert!(state.record_completed(short));
+    assert_eq!(state.completed.len(),1);
+    assert!(!state.record_completed(Path::new(r"C:\Runner Admin\other.txt")));
 }
 #[test]fn transfer_dependencies_serialize_only_overlapping_files(){
     let a=Access::new(&[r"E:\source\a.txt".into()],Some(Path::new(r"E:\destination")),Operation::Copy);
@@ -387,18 +431,98 @@ fn exercise(root:&Path)->anyhow::Result<serde_json::Value>{
 fn native_file_transfers_are_batched_bounded_and_clipboard_safe()->anyhow::Result<()>{
     let root=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("isolated output required")?).join("file-transfer");
     ensure!(root.is_absolute(),"absolute output required");fs::create_dir_all(&root)?;
+    let destination=root.clone();
+    let mut cleanup = [false; 3];
+    let result=with_private_transfer_station(&mut cleanup, move || exercise(&destination));
+    let [restored, desktop_closed, station_closed] = cleanup;
+    let report=serde_json::json!({"state":if result.is_ok(){"passed"}else{"failed"},
+        "checks":result.as_ref().map_err(|error|format!("{error:#}")),"station_restored":restored,"desktop_closed":desktop_closed,"station_closed":station_closed});
+    fs::write(root.join("verification.current.json"),serde_json::to_vec_pretty(&report)?)?;println!("{report}");
+    result.map(|_| ())
+}
+
+fn with_private_transfer_station<T: Send + 'static>(
+    cleanup: &mut [bool; 3],
+    run: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
     let original=unsafe{GetProcessWindowStation()};ensure!(!original.is_null(),"current window station missing");
     let station_name=wide(Path::new(&format!("ZSDeskTransfer{}",std::process::id())));
     let station=unsafe{CreateWindowStationW(station_name.as_ptr(),0,0x000f037f,std::ptr::null())};ensure!(!station.is_null(),"isolated window station creation failed");
     if unsafe{SetProcessWindowStation(station)}==0{let _=unsafe{CloseWindowStation(station)};anyhow::bail!("SetProcessWindowStation failed");}
     let name=wide(Path::new("Default"));let desktop=unsafe{CreateDesktopW(name.as_ptr(),std::ptr::null(),std::ptr::null(),0,0x000f00ff,std::ptr::null())};
     if desktop.is_null(){let _=unsafe{SetProcessWindowStation(original)};let _=unsafe{CloseWindowStation(station)};anyhow::bail!("private desktop creation failed");}
-    let handle=desktop as usize;let destination=root.clone();
-    let result=thread::spawn(move||->anyhow::Result<serde_json::Value>{ensure!(unsafe{SetThreadDesktop(handle as*mut _)}!=0,"SetThreadDesktop failed");exercise(&destination)})
+    let handle=desktop as usize;
+    let result=thread::spawn(move||{ensure!(unsafe{SetThreadDesktop(handle as*mut _)}!=0,"SetThreadDesktop failed");run()})
         .join().map_err(|_|anyhow::anyhow!("file transfer native test panicked")).and_then(|value|value);
     let restored=unsafe{SetProcessWindowStation(original)}!=0;let desktop_closed=unsafe{CloseDesktop(desktop)}!=0;let station_closed=unsafe{CloseWindowStation(station)}!=0;
-    let report=serde_json::json!({"state":if result.is_ok()&&restored&&desktop_closed&&station_closed{"passed"}else{"failed"},
-        "checks":result.as_ref().map_err(|error|format!("{error:#}")),"station_restored":restored,"desktop_closed":desktop_closed,"station_closed":station_closed});
-    fs::write(root.join("verification.current.json"),serde_json::to_vec_pretty(&report)?)?;println!("{report}");
-    result?;ensure!(restored&&desktop_closed&&station_closed,"window station cleanup failed");Ok(())
+    *cleanup = [restored, desktop_closed, station_closed];
+    ensure!(restored&&desktop_closed&&station_closed,"window station cleanup failed");
+    result
+}
+
+#[test]
+fn ordinary_copy_and_move_preserve_the_expected_source() -> anyhow::Result<()> {
+    let root=std::env::temp_dir().join(format!("zsdesk-move-{}",std::process::id()));
+    std::fs::create_dir(&root)?;
+    struct Fixture(PathBuf);impl Drop for Fixture{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    let _fixture=Fixture(root.clone());
+    let dest=root.join("目标格子");std::fs::create_dir(&dest)?;
+    for (operation,name) in [(Operation::Copy,"copy.bin"),(Operation::Move,"move.bin")]{
+        let source=root.join(name);std::fs::write(&source,b"fixture data")?;
+        let job=request(HWND::default(),vec![source.clone()],Some(dest.clone()),operation,None);
+        let result=perform(&job,true)?;
+        assert!(!result.aborted && result.error.is_none(),"{operation:?} aborted={}, error={:?}, completed={}, outputs={:?}",result.aborted,result.error,result.completed,result.outputs);
+        assert_eq!(result.completed,1);
+        assert_eq!(std::fs::read(dest.join(name))?,b"fixture data");
+        assert_eq!(source.exists(),operation==Operation::Copy);
+    }
+    Ok(())
+}
+
+#[test]fn explicit_move_and_reordered_cut_selection_are_distinct_from_copy_permissions(){
+    assert!(move_intent(2));for mask in [0,1,3,4,5,7]{assert!(!move_intent(mask));}
+    let a=PathBuf::from(r"C:\first");let b=PathBuf::from(r"C:\second");
+    assert!(same_cut_selection(&[a.clone(),b.clone()],&[b.clone(),a.clone()]));
+    assert!(!same_cut_selection(&[a.clone(),b.clone()],&[a.clone(),a]));
+}
+
+#[test]
+#[ignore = "Run alone. Uses an isolated OLE clipboard without interacting with a file window."]
+fn filesystem_cut_publishes_move_before_marking_the_source() -> anyhow::Result<()> {
+    with_private_transfer_station(&mut [false; 3], || {
+        use std::cell::Cell;
+        unsafe { OleInitialize(None)?; }
+        let _apartment = Apartment;
+        let dir = std::env::temp_dir().join(format!("zsdesk-cut-object-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let paths = [dir.join("first.txt"), dir.join("second.txt")];
+        struct Fixture(PathBuf);
+        impl Drop for Fixture { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let _fixture = Fixture(dir);
+        for path in &paths { fs::write(path, b"cut fixture")?; }
+        let cut = file_data_object(HWND::default(), &paths, Some(true))?;
+        let copy = file_data_object(HWND::default(), &paths, Some(false))?;
+        let sequence = || unsafe { GetClipboardSequenceNumber() };
+        let marked = Cell::new(false);
+        publish_view_cut(&cut, sequence(), || Ok(true), || {
+            let (actual, effect, _) = clipboard_files().unwrap();
+            assert!(same_cut_selection(&actual, &paths) && move_intent(effect));
+            marked.set(true);
+        })?;
+        ensure!(marked.get(), "published the cut without notifying the source view");
+        for replace_object in [false, true] {
+            let first = Cell::new(true);
+            publish_view_cut(&cut, sequence(), || {
+                if first.replace(false) { return Ok(true); }
+                if replace_object { unsafe { windows::Win32::System::Ole::OleSetClipboard(&copy)?; } }
+                Ok(replace_object)
+            }, || panic!("marked a changed selection or superseded clipboard"))?;
+        }
+        ensure!(cut_clipboard_paths()?.is_empty(), "copy retained move intent");
+        let before = sequence();
+        ensure!(publish_view_cut(&cut, before, || Ok(false), || panic!("stale cut marked")).is_err());
+        ensure!(sequence() == before, "stale cut replaced the clipboard");
+        unsafe { windows::Win32::System::Ole::OleSetClipboard(None::<&windows::Win32::System::Com::IDataObject>)?; }
+        Ok(())
+    })
 }
