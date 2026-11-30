@@ -365,15 +365,35 @@ jobs:
             # 被缓存变量占满，真正的编译错误反被挤掉。
             # clang-cl 的诊断格式固定为 'file.cpp(12,5): error: ...'，
             # ninja 的失败行固定为 'FAILED: <target>'。
+            # 统计口径保持不变：原正则同时命中 error 与 warning，errorHits
+            # 仍可与历史基线（成功 534 / 失败 523）直接对比，不因本补丁失真。
+            # 但 emit 时【只让真正的 error / FAILED 行占用前 10 条 annotation
+            # 配额】——此前 warning 排在前面把配额吃满，真正的编译错误被挤出，
+            # 外部读者（job 日志 API 需 admin）完全看不到失败原因。
             $hits = @()
+            $errorLines = @()
             for ($i = 0; $i -lt $lines.Count; $i++) {
-              if ($lines[$i] -cmatch '\(\d+,\d+\): (error|warning):|error C[0-9]+:|fatal error:|^FAILED:') { $hits += $i }
+              $line = $lines[$i]
+              if ($line -cmatch '\(\d+,\d+\): (error|warning):|error C[0-9]+:|fatal error:|^FAILED:') {
+                $hits += $i
+                # warning 只计数、不 emit；error/FAILED 才进入配额。
+                # 扩展覆盖 clang-cl/lld-link 的裸 ': error:' 与 'LNK####'，
+                # 它们不在统计正则内（不影响 errorHits 口径），但必须被 emit。
+                if ($line -cmatch '\(\d+,\d+\): error:|error C[0-9]+:|fatal error:|^FAILED:|: error:|LNK[0-9]+:') {
+                  $errorLines += $i
+                }
+              }
             }
-            Write-Host "::error title=core-ui log stats::lines=$($lines.Count) bytes=$bytes errorHits=$($hits.Count)"
+            Write-Host "::error title=core-ui log stats::lines=$($lines.Count) bytes=$bytes errorHits=$($hits.Count) errorLines=$($errorLines.Count)"
             $shown = @()
-            foreach ($i in ($hits | Select-Object -First 10)) {
+            foreach ($i in $errorLines) {
+              # 总 emit 封顶 10 条；上下文行本身若是 warning 则跳过，避免噪声占位。
+              if ($shown.Count -ge 10) { break }
               $shown += $lines[$i]
-              if ($i + 1 -lt $lines.Count) { $shown += $lines[$i + 1] }
+              if ($i + 1 -lt $lines.Count -and $shown.Count -lt 10 -and
+                  ($lines[$i + 1] -cnotmatch '\(\d+,\d+\): warning:|warning C[0-9]+:')) {
+                $shown += $lines[$i + 1]
+              }
             }
             if ($shown.Count -eq 0) {
               foreach ($l in ($lines | Select-Object -Last 8)) { $shown += $l }
