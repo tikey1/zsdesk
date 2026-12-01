@@ -340,6 +340,11 @@ jobs:
           $mrc = [regex]::Match([string]$rcFileVer, '^(\d+)\.')
           if ($mrc.Success) { $rcMajor = [int]$mrc.Groups[1].Value }
           $rcOut = (& $rc --version 2>&1 | Out-String)
+          # llvm-rc 未必支持 --version；其非零退出码不能成为整个 step 的退出码。
+          # GitHub 的 pwsh wrapper 在 step 末尾执行 exit $LASTEXITCODE。
+          $rcExit = $LASTEXITCODE
+          if ($rcExit -ne 0) { Write-Host "::notice title=toolchain::llvm-rc --version exit=$rcExit（不影响构建，同目录契约为准）" }
+          $LASTEXITCODE = 0
           $m2 = [regex]::Match($rcOut, '(?mi)LLVM version\s+(\d+)')
           if ($m2.Success) { $rcMajor = [int]$m2.Groups[1].Value }
           if ($null -eq $rcMajor) {
@@ -352,6 +357,8 @@ jobs:
           "rc=$rc"     >> $env:GITHUB_OUTPUT
           Write-Host "clang-cl : $found (major=$major)"
           Write-Host "llvm-rc  : $rc"
+          # 收尾兜底：任何原生命令残留的非零退出码都不得让本 step 假红。
+          $global:LASTEXITCODE = 0
 
       - name: Ensure Ninja is available
         shell: pwsh
