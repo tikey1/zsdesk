@@ -225,31 +225,132 @@ jobs:
         id: toolchain
         shell: pwsh
         run: |
-          $candidates = @(
-            'C:\Program Files\LLVM\bin\clang-cl.exe',
-            'C:\Program Files (x86)\LLVM\bin\clang-cl.exe'
-          )
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          # 失败原因必须对外可见（run 级日志 API 需 admin，annotation 可公开读）。
+          function Emit-Error([string]$msg) {
+            $flat = ($msg -replace "`r",' ' -replace "`n",' ' -replace '%','%25')
+            Write-Host "::error title=toolchain::$flat"
+          }
+          function Die([string]$msg) { Emit-Error $msg; throw $msg }
+
+          # MSVC 14.52 的 STL 头要求 Clang>=22（STL1000 静态断言）。
+          # 阈值集中在此；将来门槛抬到 23 时可用仓库/组织变量 MIN_CLANG_MAJOR 覆盖。
+          $minMajor = 22
+          if ($env:MIN_CLANG_MAJOR -match '^\d+$') { $minMajor = [int]$env:MIN_CLANG_MAJOR }
+
+          $llvmVer    = '22.1.8'
+          $installDir = 'C:\Program Files\LLVM'   # 默认覆盖安装，不依赖 NSIS /D= 参数
+          $installer  = Join-Path $env:RUNNER_TEMP "LLVM-$llvmVer-win64.exe"
+          $url        = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvmVer/LLVM-$llvmVer-win64.exe"
+          $sha256     = '16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c'
+
+          # 解析“所选绝对路径二进制”的主版本；解析失败 -1 → Die，绝不默认通过。
+          # 用 [regex]::Match 而非 -match/$Matches：后者匹配失败会残留上一次成功值。
+          function Get-ClangMajor([string]$exe) {
+            if (-not (Test-Path -LiteralPath $exe)) { return $null }
+            $text = (& $exe --version 2>&1 | Out-String)
+            $m = [regex]::Match($text, '(?mi)^\s*clang version\s+(\d+)')
+            if (-not $m.Success) { return -1 }
+            return [int]$m.Groups[1].Value
+          }
+          # 候选数组：所有中间表达式均 [void]/置于条件内，返回显式数组，
+          # 杜绝 Return 被裸 Test-Path 污染成 Object[]{True,22}。
+          function Get-Candidates([string]$preferred) {
+            $list = New-Object System.Collections.Generic.List[string]
+            if ($preferred) { [void]$list.Add($preferred) }
+            foreach ($c in @(
+              'C:\Program Files\LLVM\bin\clang-cl.exe',
+              'C:\Program Files (x86)\LLVM\bin\clang-cl.exe'
+            )) { if (-not $list.Contains($c)) { [void]$list.Add($c) } }
+            $cmd = Get-Command clang-cl -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $src = @($cmd)[0].Source
+              if ($src -and -not $list.Contains($src)) { [void]$list.Add($src) }
+            }
+            return $list.ToArray()
+          }
+
+          # ---- 第一次定位（保留原 Locate 语义）----
           $found = $null
-          foreach ($c in $candidates) {
+          foreach ($c in [string[]](Get-Candidates $null)) {
             if (Test-Path -LiteralPath $c) { $found = $c; break }
           }
-          if (-not $found) {
-            $cmd = Get-Command clang-cl -ErrorAction SilentlyContinue
-            if ($cmd) { $found = $cmd.Source }
+          $major = $null
+          if ($found) {
+            $major = Get-ClangMajor -exe $found
+            Write-Host ("clang-cl before: {0} => {1}" -f $found, ((& $found --version | Select-Object -First 1) -join ''))
+            if ($major -eq -1) { Die "无法解析 clang-cl --version 主版本：$found（拒绝默认通过）" }
+          } else {
+            Write-Host 'clang-cl 未在候选中找到；将安装 LLVM 工具链'
           }
-          if (-not $found) {
-            throw 'clang-cl not found. Install LLVM, or pass -ClangClPath to build-clang-cl.ps1.'
+
+          # ---- 版本不足或未找到 → 下载 + SHA 校验 + NSIS 静默覆盖安装 ----
+          if (-not $found -or $major -lt $minMajor) {
+            Write-Host "::notice title=toolchain::clang-cl major=$major < $minMajor - installing LLVM $llvmVer"
+            if (-not (Test-Path -LiteralPath $installer)) {
+              & curl.exe -fL --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 600 --output $installer $url
+              if ($LASTEXITCODE -ne 0) { Die "LLVM 下载失败 curl exit=$LASTEXITCODE url=$url" }
+            }
+            $len = (Get-Item -LiteralPath $installer -ErrorAction SilentlyContinue).Length
+            if (-not $len -or $len -lt 100MB) { Die "LLVM 安装包缺失/过小(len=$len)：错误页或截断下载" }
+            $got = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($got -ne $sha256) { Die "LLVM 安装包 SHA256 不符 expected=$sha256 actual=$got" }
+
+            # NSIS 静默覆盖安装：仅 /S；runneradmin 为 elevated，C:\Program Files 免 UAC。
+            $proc = Start-Process -FilePath $installer -ArgumentList @('/S') -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { Die "LLVM NSIS 安装退出码 $($proc.ExitCode)" }
+
+            # ---- 装后重新定位 + 有界重试 ----
+            # NSIS 可能再起子进程令 -Wait 提前返回；重试 3×5s 避免误判 no-op。
+            # 关键：cmake 收的是绝对路径（PATH 刷新无效），必须重建候选数组、
+            # 把新装目录置顶并复验版本，否则仍会用旧的 clang 20，修复静默失效。
+            $preferred = Join-Path $installDir 'bin\clang-cl.exe'
+            $found = $null; $major = $null
+            for ($i = 0; $i -lt 3; $i++) {
+              foreach ($c in [string[]](Get-Candidates $preferred)) {
+                if (Test-Path -LiteralPath $c) { $found = $c; break }
+              }
+              if ($found) {
+                $major = Get-ClangMajor -exe $found
+                if ($major -ge $minMajor) { break }
+              }
+              if ($i -lt 2) { Start-Sleep -Seconds 5 }
+            }
+            if (-not $found) { Die "安装后仍找不到 clang-cl（期望 $preferred）" }
+            if ($major -eq -1) { Die "安装后无法解析 clang-cl --version：$found" }
+            if ($major -lt $minMajor) { Die "安装后 clang-cl 主版本仍为 $major < $minMajor（安装器 no-op / 覆盖失败）" }
+            $wantDir = [IO.Path]::GetFullPath((Split-Path -Parent $preferred)).TrimEnd('\')
+            $gotDir  = [IO.Path]::GetFullPath((Split-Path -Parent $found)).TrimEnd('\')
+            if ($gotDir -ne $wantDir) { Die "安装后选中了错误目录的 clang-cl：$found（期望 $wantDir）" }
+            Write-Host "LLVM toolchain installed: $found major=$major"
           }
+
+          if (-not $found) { Die 'clang-cl 定位失败' }
+          if ($null -eq $major -or $major -lt $minMajor) { Die "clang-cl 主版本 $major < $minMajor" }
+
+          # ---- llvm-rc 必须与 clang-cl 同目录（否则退回 rc.exe 会挂起）----
+          # 版本解析不到或与 clang-cl 不一致只 warning：真实契约只有“同目录”，
+          # 硬断言版本相等可能制造自找的假失败。
           $rc = Join-Path (Split-Path -Parent $found) 'llvm-rc.exe'
-          if (-not (Test-Path -LiteralPath $rc)) {
-            # 上游脚本只在 llvm-rc 与 clang-cl 同目录时才覆盖 CMAKE_RC_COMPILER。
-            # Windows SDK 的 rc.exe (10.0.26100) 在部分 ninja 子进程会挂起，
-            # 因此 llvm-rc 缺失必须显式失败，不能静默退回 rc.exe。
-            throw "llvm-rc.exe not found next to $found — the build would hang in rc.exe. Install LLVM with llvm-rc."
+          if (-not (Test-Path -LiteralPath $rc)) { Die "llvm-rc.exe 不在 $rc；会退回 rc.exe 并挂起" }
+          $rcMajor = $null
+          $rcFileVer = (Get-Item -LiteralPath $rc).VersionInfo.FileVersion
+          $mrc = [regex]::Match([string]$rcFileVer, '^(\d+)\.')
+          if ($mrc.Success) { $rcMajor = [int]$mrc.Groups[1].Value }
+          $rcOut = (& $rc --version 2>&1 | Out-String)
+          $m2 = [regex]::Match($rcOut, '(?mi)LLVM version\s+(\d+)')
+          if ($m2.Success) { $rcMajor = [int]$m2.Groups[1].Value }
+          if ($null -eq $rcMajor) {
+            Write-Host "::warning title=toolchain::llvm-rc 未报告可解析版本(FileVersion=$rcFileVer)，按同目录契约放行"
+          } elseif ($rcMajor -ne $major) {
+            Write-Host "::warning title=toolchain::llvm-rc 主版本=$rcMajor 与 clang-cl=$major 不一致；同目录契约仍满足，放行并记录"
           }
+
           "path=$found" >> $env:GITHUB_OUTPUT
           "rc=$rc"     >> $env:GITHUB_OUTPUT
-          Write-Host "clang-cl: $found"
+          Write-Host "clang-cl : $found (major=$major)"
           Write-Host "llvm-rc  : $rc"
 
       - name: Ensure Ninja is available
