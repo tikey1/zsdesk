@@ -48,6 +48,13 @@
 - **回滚锚点**：本地 tag + 备份分支 `pre-upstream-0.3.12` = `9a3628b`；`upstream` remote 已加（`git@github.com:qiu7824/zsdesk.git`）。刻意**不 push tag**：`build.yml` 的 `on: push` 无分支过滤，单独推 tag 会额外触发一次针对旧 commit 的 CI、干扰判读序列；远端锚点由 merge commit 的第一父 `9a3628b` 天然提供。
 - **诚实边界**：上游新增 28 个 `.rs` / +13,270 行（基线 138 / 42,150 → v0.3.12 166 / 55,420，合并后 174）首次进入 `cargo test --workspace --release --locked`；本机无 cargo/rustc，结论**已由第 17 次 CI 给出：逐 step 全 `success`、退出码 0 ⇒ workspace 编译通过，被收集且未被 ignore 的测试与 doctest 均未使进程失败**。但 runner 具体计数未公开；本机静态复核不得写成「已通过编译/测试」。
 
+### 2026-12-01 v0.4.5 同步 + 去桌面 + CI 全绿（当前最新基线）
+- **用户指令**：「同步上游更新的源码，去除关于桌面的代码，仅保留文件夹的代码，同步修改 README.md」+「everything 可不集成」；拍板「全量合并 0.4.x 再删桌面 / 彻底删散落集成 / 跟随上游 0.4.5 / 保留 full 名称仅 network / offline-setup 保留不接 CI / Everything 只去打包层强制集成」。
+- **已落地**：merge `9fbb767`（v0.4.5，`--no-ff`）→ 物理删除 19 个 `desktop/*.rs` + `model/desktop.rs` + `desktop_probe.rs` + `windows/desktop.rs`、共用函数迁 `shell/folder_services.rs`；package.ps1/zsdesk.iss 去桌面+去 Everything 强制集成；README/README-FORK 同步；远端网页提交 `5d949db` 已 merge 整合。回滚锚点本地 tag/分支 `pre-upstream-0.4.5-pre-desktop-removal` = `7070c9a`（未 push tag）。
+- **CI 失败链逐轮收口**（本机无 cargo/rustc/cmake，全部由 CI 判读）：#22 lock 漂移（孤儿 `libm`，`Cargo.lock` 删 6 行→blob `bfbfa40` = CI 期望）→ #23 i18n 键漂移（`SHORTCUTS` 删桌面段但 `strings.en.json` 键未同步，英文回退中文致单测失败，已同步该词条）→ #25 annotation 探针暴露真因（MSVC 14.52 STL 要求 Clang≥22，runner clang 20.1.8，STL1000）→ #26 工具链步骤假红（llvm-rc `--version` 非零退出码被 pwsh wrapper 当 step 退出码，已重置）。
+- **CI #27（run `46634038465`，commit `9387edc`）三个 job 全 `success`、逐 step 全 success**（唯一 skipped 是条件步骤 `Package job failure locator`，预期）：Rust 编译/测试全绿、core-ui 从源码构建出 DLL（Clang 22 安装路线生效）、package job 打包 + smoke probe 全过。**4 个当前有效 artifact**：`ZSDesk-full-x64` **5,498,340 B ≈ 5.24 MiB**、`zsdesk-app-full-x64` 2,883,850 B、`core-ui-x64` 1,977,279 B、`core-ui-build-log` 46,208 B。便携包未触 10 MB 红线。
+- **边界**：此次全绿证明「v0.4.5 合并 + 去桌面 + 上述修复链」在 CI 上完整编译/测试/构建 DLL/打包/smoke 全过；**CI 全绿 ≠ 功能完整**——M1 全量业务装配、真机首渲染（docs/13）、32 句柄与 `:root` 视觉核对、Inno Setup 安装包编译入 CI、Release 永久分发仍未做。
+
 ## 已完成
 | 产物 | 路径 |
 |---|---|
