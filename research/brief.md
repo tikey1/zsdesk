@@ -143,13 +143,16 @@
   → **`docs/07-UI-DESIGN-WINUI3.md` §10「发布包仍 ≤10MB」在加入 core-ui.dll 后已不可能满足**，
   且这还没算 exe 本体和 `native/routing`（ShellRoutingControl.exe + ZSDeskRevealRouter.dll）。
   `[MISSING]` CI 自建 core-ui.dll 的实际体积未测（4.56 MiB 是本机那份的数，不是 CI 产物的数）。
+  > 【历史快照标注 2026-12-02】上表「Everything 三件 3,308,230 B / 3.15 MiB」基于**已删除的随包 Everything**（`packaging/engines/everything.json` 与对应 License 已删），不再计入现行包体；现行便携包 `ZSDesk-full-x64` = **5,498,219 B ≈ 5.24 MiB**（CI #28 实测，artifact 权威值）。该行数值仅供还原当时决策过程，勿用于估算当前体积。
 
 - 其它固定项：`packaging/engines/everything.json` 已钉版本 + SHA-256 + `manifest.json` 哈希，
   打包时逐文件复校 → **Everything 可原样沿用，无需改动**。
+  > 【历史快照标注 2026-12-02】上述「`everything.json` 已钉版本 → Everything 可原样沿用，无需改动」**已作废**：`packaging/engines/everything.json` 与 `packaging/licenses/Everything-1.4.1.1032-License.txt` 已删除，`scripts/package.ps1` 已去掉 `-EverythingDir` 与 pin 校验。现行事实：打包层不再强制集成 Everything，用户可自行安装 `Everything.exe` 作为可选搜索后端；Rust 侧可选后端代码保留。
 
 **这要求用户拍板什么**：发布包体积红线 —— ① 维持 10 MB → 必须砍掉 Everything 随包（改为「检测到本机 Everything 才启用搜索」），
 或砍掉 240 个 crate 许可副本（改为单文件 NOTICE + 指向 Cargo.lock）；② 放宽到 ~20 MB → 现状可接受。
 **这是本简报里唯一一条「既有验收标准已经被新依赖打破」的问题，需要明确裁定。**
+> 【历史快照标注 2026-12-02】上述体积红线拍板讨论为历史记录：**已执行——打包层不再集成 Everything**（`packaging/engines/everything.json` 与对应 License 已删、`package.ps1` 去 pin 校验、search_backends 只留 `native_ntfs`）；Rust 侧 Everything 可选后端代码保留。现行包 5,498,219 B ≈ 5.24 MiB（CI #28 实测），10 MB 红线未触。原文保留为当时决策快照。
 
 ---
 

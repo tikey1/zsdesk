@@ -21,6 +21,12 @@ Rust 2018+ 规则（简化到本项目实际用到的形态）：
 
 只做**文件存在性**判定，不解析 Rust 类型（那是 rustc 的职责，本机没有）。
 
+支持 `#[path = "P"]` 与 `mod X;` 同行（含 `#[cfg(test)] #[path = "P"] mod X;`）：
+同行 path/mod 就地配对，path 不跨行泄漏给下一行 `mod`；搜索前对字符串
+字面量做等长掩码，避免 `let s = "mod fake;";` 造成假 FAIL。
+
+已知局限：一行多个 `mod` 声明只取首个（本仓库无此写法）。
+
 用法：
     python3 scripts/gates/rust_module_layout_check.py
     python3 scripts/gates/rust_module_layout_check.py --root <项目目录>
@@ -35,10 +41,12 @@ import sys
 from pathlib import Path
 
 # `pub mod` / `pub(crate) mod` / `mod`，末尾 ; 表示外部模块，{ 表示内联模块。
+# 无 ^ 锚：配合 .search() 识别同行 `#[path = "P"] mod X;`。
+# \b 防止在 `submod X;` 之类标识符中间误命中 `mod`。
 _MOD_DECL = re.compile(
-    r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])"
+    r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])"
 )
-_PATH_ATTR = re.compile(r'^\s*#\[path\s*=\s*"([^"]+)"\s*\]')
+_PATH_ATTR = re.compile(r'#\[path\s*=\s*"([^"]+)"\s*\]')
 _MOD_RS_NAMES = frozenset({"lib.rs", "main.rs", "mod.rs"})
 
 
@@ -90,11 +98,63 @@ def strip_comments(src: str) -> str:
     return "".join(out)
 
 
+def mask_strings(line: str) -> str:
+    """把字符串字面量内容替换为等长空格，引号与长度原样保留。
+
+    strip_comments 原样保留字符串，直接对原文 .search() 会把
+    `let s = "mod fake;";` 当成真实的 mod 声明。掩码只用于搜索定位；
+    `#[path]` 的取值仍从原文对应 span 提取（掩码版 [^\\"]+ 命中空格，
+    span 位置不变），因此两者不会错位。
+    """
+    out = []
+    in_str = False
+    i = 0
+    n = len(line)
+    while i < n:
+        c = line[i]
+        if in_str and c == "\\":
+            out.append(" " * min(2, n - i))  # 转义序列两字符都占位
+            i += 2
+            continue
+        if c == '"':
+            out.append('"')
+            in_str = not in_str
+            i += 1
+            continue
+        out.append(" " if in_str else c)
+        i += 1
+    return "".join(out)
+
+
 def rel(root: Path, path: Path) -> str:
     try:
         return str(path.resolve().relative_to(root))
     except ValueError:
         return str(path)
+
+
+def resolve_mod(name: str, tail: str, path_value, is_mod_rs: bool,
+                path: Path, root: Path, lineno: int, fails: list, seen: set) -> None:
+    """解析一条 `mod NAME;`：`path_value` 是同行/暂存下来的 #[path] 值（或 None）。"""
+    if tail == "{":
+        return  # 内联模块，不需要文件
+    if path_value:
+        candidates = [path.parent / path_value]
+    elif is_mod_rs:
+        candidates = [path.parent / f"{name}.rs", path.parent / name / "mod.rs"]
+    else:
+        base = path.parent / path.stem
+        candidates = [base / f"{name}.rs", base / name / "mod.rs"]
+
+    found = next((c for c in candidates if c.is_file()), None)
+    if found is None:
+        tried = ", ".join(rel(root, c) for c in candidates)
+        fails.append(
+            f"{rel(root, path)}:{lineno}: mod {name} 找不到模块文件"
+            f"（已试 {tried}）—— rustc 会报 E0583"
+        )
+    else:
+        check_file(found, root, fails, seen)
 
 
 def check_file(path: Path, root: Path, fails: list, seen: set) -> None:
@@ -114,42 +174,31 @@ def check_file(path: Path, root: Path, fails: list, seen: set) -> None:
     pending_path = None  # type: str | None
 
     for lineno, line in enumerate(clean.splitlines(), 1):
-        m = _PATH_ATTR.match(line)
-        if m:
-            pending_path = m.group(1)
-            continue
+        masked = mask_strings(line)  # 字符串内容置空格，位置与原文一一对应
+        pm = _PATH_ATTR.search(masked)
+        dm = _MOD_DECL.search(masked)
 
-        d = _MOD_DECL.match(line)
-        if d:
-            name, tail = d.group(1), d.group(2)
-            if tail == "{":
+        if pm and dm:
+            # ① 同行 path + mod：就地配对，path 值从原文取，绝不泄漏给下一行。
+            value = line[pm.start(1):pm.end(1)]
+            name, tail = dm.group(1), dm.group(2)
+            resolve_mod(name, tail, value, is_mod_rs,
+                        path, root, lineno, fails, seen)
+            pending_path = None
+        elif dm:
+            # ② 仅 mod：用之前暂存下来的 pending_path（如有）。
+            name, tail = dm.group(1), dm.group(2)
+            resolve_mod(name, tail, pending_path, is_mod_rs,
+                        path, root, lineno, fails, seen)
+            pending_path = None
+        elif pm:
+            # ③ 仅 path：暂存给下一行的 mod。
+            pending_path = line[pm.start(1):pm.end(1)]
+        else:
+            # ④ 皆无：保留原有「#[cfg] 等属性不打断」逻辑。
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#[") and not stripped.startswith("#!["):
                 pending_path = None
-                continue  # 内联模块，不需要文件
-
-            if pending_path:
-                candidates = [path.parent / pending_path]
-            elif is_mod_rs:
-                candidates = [path.parent / f"{name}.rs", path.parent / name / "mod.rs"]
-            else:
-                base = path.parent / path.stem
-                candidates = [base / f"{name}.rs", base / name / "mod.rs"]
-
-            found = next((c for c in candidates if c.is_file()), None)
-            if found is None:
-                tried = ", ".join(rel(root, c) for c in candidates)
-                fails.append(
-                    f"{rel(root, path)}:{lineno}: mod {name} 找不到模块文件"
-                    f"（已试 {tried}）—— rustc 会报 E0583"
-                )
-            else:
-                check_file(found, root, fails, seen)
-            pending_path = None
-            continue
-
-        # 允许 #[cfg(...)] 等属性夹在 #[path] 与 mod 之间；其余非空行视为打断。
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#[") and not stripped.startswith("#!["):
-            pending_path = None
 
 
 def main() -> int:

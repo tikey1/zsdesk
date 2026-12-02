@@ -278,6 +278,8 @@ zsdesk  main = 6aec0c2a82acabdc80251c9ccb0e7637bbab6f4f
 | 换行/二进制属性规则 | `.gitattributes`（`*.rs` lf、`*.ps1` crlf、`*.rc` crlf、`packaging/licenses/** -text`） | 直接沿用 |
 | 忽略规则 | `.gitignore`（`/target/`、`/data/`、`/releases/**/*.exe|dll|zip` 等） | 直接沿用 |
 
+> 【历史快照标注 2026-12-02】上表「Everything 版本钉死 + SHA256 清单 → 直接沿用」一行：**打包强制集成资产已作废**——`packaging/engines/everything.json` 与 `packaging/licenses/Everything-1.4.1.1032-License.txt` 已删除，`scripts/package.ps1` 已去掉 `-EverythingDir` 与 pin 校验，search_backends 只留 `native_ntfs`；**Rust 可选后端代码保留**（`crates/zsdesk-app/src/fast_search/everything*.rs`、`window/everything_regression.rs` 等仍作为可选搜索后端存在）。用户拍板「只去掉打包层强制集成，Rust 侧可选后端代码保留」。原文保留为调研快照，勿按「直接沿用」执行。
+
 **core-ui 侧可继承**：
 | 资产 | 位置 | 说明 |
 |---|---|---|

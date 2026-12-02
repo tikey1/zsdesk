@@ -100,6 +100,18 @@
 **D22** = 钉 Python 3.11 + 门禁脚本保持 3.9 兼容；**D23** = 可能失败的步骤必须 emit `::error::`。
 **第二十轮新登记（非阻断）**：迁移矩阵重算列为 M1 前置、S14 多属性同行漏检、`forbid(unsafe_code)` 契约失真，见 `DECISIONS.md`。
 
+## 债务登记（非阻断，2026-12-02 成员互查补登，登记入账不修复）
+
+**债务 4 — `forbid(unsafe_code)` 声明与实现脱节 + S9/S10 执行器未落地**（QA 与架构师均判非阻断；呼应「下一步 3」的「一并入账」。本次**不修复、不改 Rust 代码**）：
+
+- ① **事实**：`spec/crate-layout.md:41/:115` 声明除 `zsdesk-coreui` / `zsdesk-windows` 外各 crate 一律 `#![forbid(unsafe_code)]`；但 S9/S10 执行器从未落地（无 `scripts/gates/check_crate_dag.py`，`.github/workflows/build.yml` 无 S9/S10 step），且 `forbid` 全仓仅 `zsdesk-ui/src/lib.rs:3` 一处落地（core / platform / app 三个 crate root 均无）。`crate-layout.md:41` 称 coreui 是「全仓唯一允许 unsafe」，`:115` 却列 coreui + windows 两个例外——同一文档自相矛盾。
+- ② **风险定性**（架构师）：真写进 crate root 的 `forbid` 不依赖 S9/S10 即有编译期保证；真正风险是**声明与实现脱节造成虚假安全感**——契约文本让人误以为 unsafe 已被机械拦截，实际没有。
+- ③ **处置建议（二选一，留待 M1 前置或后续独立提交）**：
+  - (a) 补齐 S9/S10 执行器（`scripts/gates/check_crate_dag.py`）+ `build.yml` 对应 CI step，并把 `forbid` 实际写入各 crate root；或
+  - (b) 把 `crate-layout.md:41/:115` 措辞改为「设计约束，待补执行器」，去掉「一律 forbid」的既成事实表述，先消除虚假安全感。
+- ④ **硬约束**：**补 `forbid` 必须跑完整 CI 验证；本机无 rustc，禁止盲加**——`zsdesk-app` 等 crate 若已有 unsafe，盲加 `forbid` 会直接编译失败，须由 CI（`cargo test --workspace --release --locked`）证明通过后方可落地。
+- 附记：`crate-layout.md` 门禁表缺 S14 行的问题已由另一名成员本次补上（第 398 行，已含 S14 覆盖范围说明），**不重复登记为待办**。
+
 ## 风险（Top 3）
 1. ~~上游 v0.3.12 新增代码首次编译~~ **已由第 17 次 CI 关闭**：+28 个 `.rs` / +13,270 行、新增 `roxmltree` / MediaFoundation / WinHttp / WinRT features 全部通过 `cargo test --workspace --release --locked`（`.rs` `#[test]` 402→527、`#[ignore` 59→84）。**残余风险**：runner 具体 passed/ignored 无公开通道；84 个 ignored 未执行；S14 对 18 个同行 `#[path]` 声明漏检（防御纵深缺口，见「下一步 2」；**该漏检为既存债务**：合并前 `9a3628b` 已有 8 个同行声明在盲区，v0.3.12 扩大至 18，+10 / 2.25 倍，不是本次 merge 从 0 引入）。若日后 CI 红，按 `git revert -m 1 <merge>` 回滚（**禁止** `reset --hard` + force push）。
 2. **真机渲染仍未验证**：CI 证明「能编译、能打包、smoke-probe 退出码 0」，**不等于**界面观感正确。Win10 / WinUI 3 / Fluent 呈现、32 个句柄是否全部取到、`:root` 注入是否被 core-ui 先定义者吃掉，仍须按 `docs/13` 真机清单核对。
