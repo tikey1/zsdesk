@@ -32,7 +32,7 @@ fn paint_navigation_band(cv: &Canvas, layout: &ChromeLayout, top: i32, bottom: i
 }
 
 pub(super) const UI_TEXT: f32 = 12.0;
-const ICON_DIP: i32 = 16;
+use zsdesk_ui::chrome::TAB_ICON_DIP as ICON_DIP;
 
 fn pixel_aligned_icon(rect: RectF) -> RectF {
     RectF::new(rect.x.round(), rect.y.round(), rect.w.round().max(1.0), rect.h.round().max(1.0))
@@ -221,15 +221,16 @@ impl WindowState {
                 }
             }
             let icon_size = self.sf(ICON_DIP as f32);
-            let icon_rect = RectF::new(r.x + self.sf(12.0), r.y + (r.h - icon_size) / 2.0, icon_size, icon_size);
-            if self.session.tabs[slot.index].locked&&!slot.show_close{cv.glyph("\u{E72E}",icon_rect,self.sf(14.0),text);}
+            let icon_rect = RectF::new(r.x + self.sf(if self.layout.vertical_tabs{12.0}else{8.0}), r.y + (r.h - icon_size) / 2.0, icon_size, icon_size);
+            let show_close = slot.show_close || hovered;
+            if self.session.tabs[slot.index].locked&&!show_close{cv.glyph("\u{E72E}",icon_rect,self.sf(14.0),text);}
             else if let Some(Some(bitmap)) = icons.get(n) { cv.image(bitmap, pixel_aligned_icon(icon_rect), 1.0); }
             else { cv.glyph(if matches!(self.session.tabs[slot.index].current(),ShellLocation::Search{..}){glyph::SEARCH}else{glyph::FOLDER}, icon_rect, self.sf(14.0), text); }
-            let title_right = if slot.show_close { slot.close.x as f32 - self.sf(2.0) } else { r.right() - self.sf(10.0) };
+            let title_right = if show_close { slot.close.x as f32 - self.sf(2.0) } else { r.right() - self.sf(10.0) };
             let title = self.session.tabs[slot.index].current().title();
-            let title_x = icon_rect.right() + self.sf(8.0);
+            let title_x = icon_rect.right() + self.sf(if self.layout.vertical_tabs{8.0}else{5.0});
             cv.text(&title, RectF::new(title_x, r.y, (title_right - title_x).max(0.0), r.h), &self.ui_style().weight(appearance.weight), text);
-            if slot.show_close {
+            if show_close {
                 let close = rf(slot.close);
                 if self.hover == Hit::TabClose(slot.index) { cv.round(close, self.sf(4.0), c(p.hover)); }
                 cv.glyph(if self.session.tabs[slot.index].locked{"\u{E72E}"}else{glyph::CLOSE_SMALL}, close, self.sf(10.0), text);
@@ -387,6 +388,7 @@ impl WindowState {
                 CommandId::Cut | CommandId::Copy | CommandId::Rename | CommandId::Delete | CommandId::Share => selected,
                 CommandId::ExtractHere => selected && self.current_location().as_path().is_some(),
                 CommandId::Paste => can_paste,
+                CommandId::Custom(index) => self.custom_command_enabled(*index as usize, selected),
                 _ => true,
             };
             let hit = Hit::Command(*id);
@@ -399,13 +401,26 @@ impl WindowState {
                 let side=self.sf(16.0).min(bounds.h).min(bounds.w);
                 let icon=RectF::new((bounds.x+(bounds.w-side)/2.).round(),(bounds.y+(bounds.h-side)/2.).round(),side,side);
                 let accent=if enabled {c(p.accent)} else {color};
-                zsdesk_windows::shell::menu::paint_command_icon(cv,icon,id.preference(),color,accent,c(p.layer));
+                match (id, id.preference()) {
+                    (CommandId::Custom(index), _) => {
+                        let key = self.session.ui.command_bar.custom.get(*index as usize).map_or("", |custom| custom.icon.as_str());
+                        zsdesk_windows::shell::menu::paint_custom_command_icon(cv,icon,key,color,accent,c(p.layer));
+                    }
+                    (_, Some(item)) => zsdesk_windows::shell::menu::paint_command_icon(cv,icon,item,color,accent,c(p.layer)),
+                    _ => {}
+                }
             };
             if l.compact_commands {
                 draw_icon(r);
                 continue;
             }
-            match id.label() {
+            let label = match id {
+                CommandId::Custom(index) => self.session.ui.command_bar.custom.get(*index as usize)
+                    .filter(|custom| custom.show_label && !custom.name.trim().is_empty()).map(|custom| custom.name.trim())
+                    .filter(|_| rect.width > self.s(40)),
+                _ => id.label(),
+            };
+            match label {
                 None => draw_icon(r),
                 Some(label) => {
                     let icon = RectF::new(r.x + self.sf(8.0), r.y, self.sf(20.0), r.h);
@@ -505,6 +520,14 @@ impl WindowState {
                 cv.line(middle,split.y,middle,split.bottom(),c(p.divider),1.0);
             }}
         }
+        if let Some(rect)=self.preview_rect{
+            let grip_width=self.s(8) as f32;
+            let x=rect.x as f32-grip_width/2.0;
+            cv.line(x,rect.y as f32,x,rect.bottom() as f32,c(p.divider),1.0);
+            let mid=(rect.y+rect.height/2) as f32;
+            cv.round(RectF::new(x-self.sf(1.5),mid-self.sf(14.0),self.sf(3.0),self.sf(28.0)),self.sf(1.5),
+                c(if self.hover==Hit::PreviewSplitter||self.preview_resize.is_some(){p.accent}else{p.text_secondary}));
+        }
         if !l.bookmark_splitter.is_empty()&&self.session.ui.navigation_divider.visible(self.hover==Hit::BookmarkSplitter,self.bookmark_resize.is_some())&&(self.hover==Hit::BookmarkSplitter||self.bookmark_resize.is_some()){cv.fill(rf(l.bookmark_splitter),c(p.hover));}
         if !l.splitter.is_empty() && self.session.ui.navigation_divider.visible(self.hover==Hit::Splitter,self.splitter_drag.is_some()) {
             let x = l.splitter.x as f32 + l.splitter.width as f32 / 2.0;
@@ -538,7 +561,14 @@ impl WindowState {
             if let Some(bytes) = self.view_status.selected_bytes { text.push_str(&format!("  {}", format_size(bytes))); }
         }
         let style = TextStyle::ui(self.sf(UI_TEXT - 0.5));
-        let left = r.x + self.sf(12.0);
+        let mut left = r.x + self.sf(12.0);
+        if let Some((label,[red,green,blue]))=self.selected_color.and_then(file_colors::color) {
+            let size=self.sf(10.0);
+            cv.round(RectF::new(left,r.y+(r.h-size)/2.0,size,size),size/2.0,Color::rgba8(red,green,blue,255));
+            left+=size+self.sf(5.0);
+            text=format!("{}   {text}",zsdesk_core::i18n::text(label));
+        }
+        if let Some(filter)=&self.folder_filter {text.push_str(&format!("    {} {}",zsdesk_core::i18n::text("筛选"),filter.value));}
         let (w, _) = cv.gfx().measure(&text, &style, r.w);
         cv.text(&text, RectF::new(left, r.y, w + 2.0, r.h), &style, c(p.text_secondary));
         if !self.status.is_empty() || self.search_progress.is_some() || folder_progress.is_some() {
@@ -593,6 +623,13 @@ impl WindowState {
         } else {
             self.bookmark_order.iter().map(|&i| width(&self.session.bookmarks[i].display_name)).collect()
         };
+        // Custom command buttons: icon (8 + 20 + 6) + label + 10, at most 180 DIP.
+        let padding = self.s(8 + 20 + 6 + 10);
+        let max_width = self.s(180);
+        self.custom_command_widths = self.session.ui.command_bar.custom.iter().map(|custom| {
+            let name = custom.name.trim();
+            if !custom.show_label || name.is_empty() { 0 } else { (gfx.measure(name, &style, 600.0).0.ceil() as i32 + padding).min(max_width) }
+        }).collect();
     }
 }
 

@@ -197,6 +197,15 @@ pub(crate) fn runtime_profile(args:&[OsString])->Result<Option<PathBuf>>{
     Ok(Some(std::path::absolute(options.profile.map(|p|p.join("explorer-session.json")).unwrap_or_else(storage::config_path))?))
 }
 pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
+    if args.first().is_some_and(|arg|arg=="--active-folder") {
+        let profile=match &args[1..] {
+            []=>crate::storage::config_path(),
+            [option,dir] if option=="--profile-dir" && PathBuf::from(dir).is_absolute()=>PathBuf::from(dir).join("explorer-session.json"),
+            _=>bail!("Usage: ZSDesk --active-folder [--profile-dir DIRECTORY]"),
+        };
+        if let Some(path)=crate::window::active_folder(&profile){println!("{}",path.display());}
+        return Ok(());
+    }
     if args.first().is_some_and(|arg| arg == "--build-info") {
         if args.len() != 1 { bail!("--build-info 不能与其他参数混用"); }
         println!("{}", serde_json::json!({"product":"ZSDesk", "version":env!("CARGO_PKG_VERSION"),

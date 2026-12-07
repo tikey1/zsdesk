@@ -10,7 +10,6 @@ param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [string]$OutputDir,
     [string]$RoutingDir,
-    [string]$RuntimeDir,
     [string]$InnoCompiler,
     [string]$CompactCompiler,
     [string]$CompactPython = "python",
@@ -137,7 +136,7 @@ try {
             $flags += '--no-default-features'
             if ($definition.Features.Count) { $flags += @('--features',($definition.Features -join ',')) }
         }
-        $state=[ordered]@{project='ZSDesk';version=$version;edition=$edition;source=$root;target=$TargetDir;profile='release';features=$definition.Features;runtime_source=$RuntimeDir;pid=$PID;state='running';started=[DateTimeOffset]::Now.ToString('o')}
+        $state=[ordered]@{project='ZSDesk';version=$version;edition=$edition;source=$root;target=$TargetDir;profile='release';features=$definition.Features;pid=$PID;state='running';started=[DateTimeOffset]::Now.ToString('o')}
         Write-Json (Join-Path $WorkDir 'package-state.current.json') $state
         if (-not $SkipBuild) {
             & cargo @flags --message-format=json-render-diagnostics 1>(Join-Path $WorkDir "cargo.$edition.current.jsonl")
@@ -151,9 +150,6 @@ try {
         $windowHook=(Get-Content -LiteralPath (Join-Path $TargetDir 'release\ZSDeskWindowHook.name') -Raw).Trim()
         if($windowHook -notmatch '^ZSDeskWindowHook-[0-9a-f]{16}\.dll$'){throw 'Invalid window hook identity'}
         Copy-Item -LiteralPath (Join-Path $TargetDir "release\$windowHook") -Destination (Join-Path $stage $windowHook)
-        foreach ($runtime in $runtimeFiles) {
-            Copy-Item -LiteralPath (Join-Path $RuntimeDir $runtime) -Destination (Join-Path $stage $runtime)
-        }
         Copy-Item -LiteralPath (Join-Path $root 'packaging\licenses') -Destination (Join-Path $stage 'licenses') -Recurse
         Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $stage 'LICENSE.txt')
         Copy-Item -LiteralPath (Join-Path $root 'CHANGELOG.md') -Destination (Join-Path $stage 'CHANGELOG.md')

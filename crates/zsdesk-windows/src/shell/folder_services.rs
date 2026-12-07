@@ -10,15 +10,18 @@ use windows::{
         Foundation::HWND,
         System::{
             Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER},
+            Ole::IDropTarget,
             Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ},
+            SystemServices::{SFGAO_FLAGS, SFGAO_GHOSTED},
         },
         UI::{
             Shell::{
                 Common::{ITEMIDLIST, STRRET},
-                FileOpenDialog, IFileOpenDialog, IShellFolder, IShellItem, SHBindToParent,
-                SHGetKnownFolderPath, ShellExecuteExW, StrRetToStrW, FOLDERID_Desktop,
-                FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, KF_FLAG_DEFAULT, SEE_MASK_INVOKEIDLIST,
-                SHGDN_FOREDITING, SHGDN_INFOLDER, SHELLEXECUTEINFOW,
+                FileOpenDialog, IEnumIDList, IFileOpenDialog, IShellFolder, IShellItem, ILCombine,
+                SHBindToParent, SHGetKnownFolderPath, ShellExecuteExW, StrRetToStrW,
+                FOLDERID_Desktop, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, KF_FLAG_DEFAULT,
+                SEE_MASK_INVOKEIDLIST, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS,
+                SHGDN_FOREDITING, SHGDN_INFOLDER, SHGDN_NORMAL, SHELLEXECUTEINFOW,
                 SIGDN_FILESYSPATH,
             },
             WindowsAndMessaging::SW_SHOWNORMAL,
@@ -33,6 +36,11 @@ pub fn data_object(owner: HWND, pidls: &[Vec<u8>]) -> Result<windows::Win32::Sys
     items_ui_object(owner, pidls)
 }
 
+/// Drop target of a folder item (Shell copy/move semantics).
+pub fn item_drop_target(owner: HWND, pidl: &[u8]) -> Result<IDropTarget> {
+    items_ui_object(owner, &[pidl.to_vec()])
+}
+
 /// Background folder for "新建" / "粘贴" in a folder view.
 pub fn folder_for_path(path: &Path) -> Result<IShellFolder> {
     let item: IShellItem = unsafe { crate::shell::shell_item(&zsdesk_core::model::explorer::ShellLocation::Path(path.to_path_buf()))? };
@@ -45,6 +53,51 @@ fn display_name(folder: &IShellFolder, child: *const ITEMIDLIST, flags: u32) -> 
     let mut text = windows::core::PWSTR::null();
     unsafe { StrRetToStrW(&mut value, Some(child), &mut text) }.ok()?;
     Some(unsafe { crate::shell::take(text) })
+}
+
+/// A SendTo destination. Only the three fields the SendTo menu needs are kept,
+/// so this stays independent of the retired desktop module's full `ShellEntry`.
+pub struct SendToEntry {
+    pub name: String,
+    pub pidl: Vec<u8>,
+    pub ghosted: bool,
+}
+
+/// Enumerates a SendTo folder into destination entries.
+///
+/// Every entry carries a desktop-absolute PIDL (parent + child combined), which
+/// is what the drop target expects. Handing over only the relative child PIDL
+/// would resolve against the wrong folder and send to the wrong destination.
+pub fn enumerate_sendto_folder(path: &Path) -> Result<Vec<SendToEntry>> {
+    let item: IShellItem = unsafe { crate::shell::shell_item(&zsdesk_core::model::explorer::ShellLocation::Path(path.to_path_buf()))? };
+    let parent = crate::shell::pidl::item_pidl(&item).unwrap_or_else(|| vec![0, 0]);
+    let folder: IShellFolder = unsafe { item.BindToHandler(None, &windows::Win32::UI::Shell::BHID_SFObject)? };
+    // Include hidden items so ghosted/desktop.ini entries can be filtered by the caller.
+    let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0 | SHCONTF_INCLUDEHIDDEN.0) as u32;
+    let mut items = None;
+    unsafe { folder.EnumObjects(HWND::default(), flags, &mut items) }.ok()?;
+    let Some(items) = items else { return Ok(Vec::new()) };
+    let mut entries = Vec::new();
+    loop {
+        let mut child = [std::ptr::null_mut::<ITEMIDLIST>()];
+        let mut fetched = 0u32;
+        if unsafe { items.Next(&mut child, Some(&mut fetched)) }.is_err() || fetched == 0 || child[0].is_null() { break; }
+        let absolute = unsafe { ILCombine(Some(parent.as_ptr().cast()), Some(child[0])) };
+        if !absolute.is_null() {
+            let pidl = crate::shell::pidl::pidl_bytes(absolute);
+            unsafe { CoTaskMemFree(Some(absolute.cast())) };
+            if let Some(name) = display_name(&folder, child[0], SHGDN_NORMAL.0 as u32) {
+                let mut attrs = SFGAO_FLAGS(SFGAO_GHOSTED.0);
+                let children = [child[0] as *const ITEMIDLIST];
+                let _ = unsafe { folder.GetAttributesOf(&children, &mut attrs.0 as *mut u32 as *mut _) };
+                let ghosted = attrs.0 & SFGAO_GHOSTED.0 != 0;
+                entries.push(SendToEntry { name, pidl, ghosted });
+            }
+        }
+        unsafe { CoTaskMemFree(Some(child[0].cast())) };
+        if entries.len() >= 3000 { break; }
+    }
+    Ok(entries)
 }
 
 /// Renames through the parent folder (`IShellFolder::SetNameOf`).
@@ -69,10 +122,15 @@ pub fn open(owner: HWND, pidl: &[u8], verb: Option<&str>) -> Result<()> {
     unsafe { ShellExecuteExW(&mut info) }
 }
 
+/// Resolves a Shell known folder to a filesystem path.
+pub(crate) fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    let path = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()? };
+    Some(PathBuf::from(unsafe { crate::shell::take(path) }))
+}
+
 /// The user's Desktop folder path (a Shell known folder).
 pub fn user_desktop() -> Option<PathBuf> {
-    let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()? };
-    Some(PathBuf::from(unsafe { crate::shell::take(path) }))
+    known_folder(&FOLDERID_Desktop)
 }
 
 /// Folder picker ("选择要映射的文件夹").

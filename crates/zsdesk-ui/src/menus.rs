@@ -158,6 +158,34 @@ pub const COMMAND_BAR_CHOICES: &[(&str, CommandBarItem)] = &[
     ("更多", CommandBarItem::More), ("预览", CommandBarItem::PreviewPane),
 ];
 
+/// Adds, edits and orders user-defined command-bar buttons. Ids start with
+/// `custom-command-` and are handled by the window host.
+pub fn custom_commands_menu(bar: &CommandBarPreferences) -> Vec<MenuItemSpec> {
+    let mut items = vec![
+        item(zsdesk_core::i18n::text("添加自定义命令…"), "custom-command-add"),
+        submenu(zsdesk_core::i18n::text("从模板添加"), zsdesk_core::model::explorer::custom_command_templates().into_iter()
+            .map(|(key, label, _)| item(zsdesk_core::i18n::text(label), &format!("custom-command-template-{key}"))).collect()),
+    ];
+    if !bar.custom.is_empty() { items.push(MenuItemSpec::Separator); }
+    let last = bar.custom.len().saturating_sub(1);
+    for (index, command) in bar.custom.iter().enumerate() {
+        let name = if command.name.trim().is_empty() { command.command.trim() } else { command.name.trim() };
+        items.push(submenu(&name.replace('&', "&&"), custom_command_actions(index, last)));
+    }
+    items
+}
+
+/// Edit, move and delete actions for one custom button.
+pub fn custom_command_actions(index: usize, last: usize) -> Vec<MenuItemSpec> {
+    vec![
+        item(zsdesk_core::i18n::text("编辑…"), &format!("custom-command-edit-{index}")),
+        entry(zsdesk_core::i18n::text("左移"), &format!("custom-command-left-{index}"), index > 0, false),
+        entry(zsdesk_core::i18n::text("右移"), &format!("custom-command-right-{index}"), index < last, false),
+        MenuItemSpec::Separator,
+        item(zsdesk_core::i18n::text("删除"), &format!("custom-command-delete-{index}")),
+    ]
+}
+
 /// A submenu whose id selects its glyph in [`command_glyph`].
 pub fn group(label: &str, id: &str, items: Vec<MenuItemSpec>) -> MenuItemSpec {
     MenuItemSpec::Submenu { id: Some(id.into()), label: label.into(), enabled: true, menu: menu(items) }
@@ -185,6 +213,8 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
     }).collect();
     buttons.push(MenuItemSpec::Separator);
     buttons.push(item(zsdesk_core::i18n::text("恢复默认按钮"), "command-bar-defaults"));
+    buttons.push(MenuItemSpec::Separator);
+    buttons.push(submenu(zsdesk_core::i18n::text("自定义命令"), custom_commands_menu(&ui.command_bar)));
     group(zsdesk_core::i18n::text("布局"), "settings-layout", vec![
         entry(zsdesk_core::i18n::text("命令栏"), "command-bar-visible", true, ui.command_bar.visible),
         submenu(zsdesk_core::i18n::text("命令栏按钮"), buttons),
@@ -217,6 +247,7 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
                 entry(zsdesk_core::i18n::text("隐藏分割线"),"navigation-divider-hidden",true,ui.navigation_divider==NavigationDivider::Hidden),
             ]),
         submenu(zsdesk_core::i18n::text("导航窗格选项"), vec![
+            item(zsdesk_core::i18n::text("从快速访问移除…"), "quick-access-remove"),
             entry(zsdesk_core::i18n::text("展开到当前文件夹"), "navigation-auto-expand", true, ui.navigation_auto_expand.unwrap_or(false)),
             submenu(zsdesk_core::i18n::text("库"),vec![
                 entry(zsdesk_core::i18n::text("跟随系统"),"navigation-libraries-system",true,ui.navigation_show_libraries.is_none()),
@@ -274,6 +305,7 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
 
 fn preview_settings(ui: &ExplorerUi) -> MenuItemSpec {
     group(zsdesk_core::i18n::text("预览与操作"), "settings-preview", vec![
+        item(zsdesk_core::i18n::text("文件颜色标签…"), "file-colors"),
         entry(zsdesk_core::i18n::text("双击空白处返回上一级"),"double-click-blank-up",true,ui.double_click_blank_up),
         entry(zsdesk_core::i18n::text("单击文件夹空白处返回上一级"),"single-click-blank-up",true,ui.single_click_blank_up),
         submenu(zsdesk_core::i18n::text("空格预览方式"),vec![
@@ -297,6 +329,7 @@ fn preview_settings(ui: &ExplorerUi) -> MenuItemSpec {
 fn search_settings(ui: &ExplorerUi) -> MenuItemSpec {
     let builtin=ui.search_backend.is_builtin();
     group(zsdesk_core::i18n::text("搜索"), "settings-search", vec![
+        item(zsdesk_core::i18n::text("筛选当前文件夹… (Ctrl+Shift+F)"), "folder-filter"),
         entry(zsdesk_core::i18n::text("自带搜索"), "search-backend-native", true, builtin),
         entry(zsdesk_core::i18n::text("Everything 搜索"), "search-backend-everything", true, !builtin),
         submenu(zsdesk_core::i18n::text("自带搜索选项"),vec![
@@ -323,17 +356,20 @@ fn search_settings(ui: &ExplorerUi) -> MenuItemSpec {
 }
 
 /// Applies a recognized settings choice; the host then saves and relayouts.
-pub fn interface_requires_dialog(choice:&str)->bool{matches!(choice,"tab-color-selected"|"tab-color-inactive"|"search-everything-program"|"search-backend-everything"|"startup-folder"|"new-tab-folder")}
+pub fn interface_requires_dialog(choice:&str)->bool{matches!(choice,"folder-filter"|"quick-access-remove"|"file-colors"|"local-keys"|"tab-color-selected"|"tab-color-inactive"|"search-everything-program"|"search-backend-everything"|"startup-folder"|"new-tab-folder")}
 
 /// Settings entries that run an action instead of toggling a preference.
 pub fn interface_action(choice:&str)->bool{
     matches!(choice,"system-text-size"|"search-rebuild-index"|"search-index-settings"|"search-engine-status"|"dual-pane"|"startup-restore"|"startup-this-pc"|"new-tab-this-pc"|"new-tab-current")||interface_requires_dialog(choice)
+        // Custom command management opens dialogs in the window host.
+        ||choice.starts_with("custom-command-")
 }
 
 pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
     match choice {
         "command-bar-visible" => ui.command_bar.visible = !ui.command_bar.visible,
-        "command-bar-defaults" => ui.command_bar = CommandBarPreferences::default(),
+        // Built-in buttons only; user-defined commands are kept.
+        "command-bar-defaults" => ui.command_bar = CommandBarPreferences { custom: std::mem::take(&mut ui.command_bar.custom), ..Default::default() },
         "interface-navigation" => ui.show_tree = !ui.show_tree,
         "navigation-auto-expand" => ui.navigation_auto_expand = Some(!ui.navigation_auto_expand.unwrap_or(false)),
         "navigation-expand-system" => ui.navigation_auto_expand = None,
@@ -517,7 +553,11 @@ pub fn app_menu_with_capabilities(state: AppMenuState, ui: &ExplorerUi, themed: 
     items.extend([
         MenuItemSpec::Separator,
         item(zsdesk_core::i18n::text("文件夹选项"), "folder-options"),
-        item(zsdesk_core::i18n::text("键盘快捷键"), "shortcuts"),
+        submenu(zsdesk_core::i18n::text("键盘快捷键"),vec![
+            item(zsdesk_core::i18n::text("自定义文件窗口快捷键…"),"local-keys"),
+            item(zsdesk_core::i18n::text("搜索快捷键设置"),"shortcuts-global"),
+            item(zsdesk_core::i18n::text("查看快捷键列表"),"shortcuts"),
+        ]),
         item(zsdesk_core::i18n::text("诊断日志…"), "diagnostics"),
         item(zsdesk_core::i18n::text("关于 ZSDesk"), "about"),
     ]);
@@ -669,6 +709,14 @@ mod tests {
         assert_eq!(ui.command_bar, CommandBarPreferences::default());
         assert!(!ui.show_bookmarks, "restoring command buttons must preserve the bookmark preference");
         assert_eq!(COMMAND_BAR_CHOICES.len(), CommandBarItem::ALL.len());
+        // Restoring built-in buttons keeps user-defined commands.
+        ui.command_bar.custom = vec![Default::default()];
+        let ids = nested_ids(&interface_settings_menu(&ui));
+        for id in ["custom-command-add", "custom-command-template-codex", "custom-command-edit-0", "custom-command-delete-0"] {
+            assert!(ids.contains(&id.to_string()) && interface_action(id), "{id}");
+        }
+        assert!(apply_interface_setting(&mut ui, "command-bar-defaults"));
+        assert_eq!(ui.command_bar.custom.len(), 1);
     }
     #[test]
     fn navigation_expansion_is_an_explicit_reversible_preference() {

@@ -11,6 +11,14 @@
 **工作仓库 = 用户自己的 fork `tikey1/zsdesk`（public，默认分支 main）。**
 
 ## 当前阶段
+**2026-12-07 同步上游 v0.4.6（tag `df610ab`，18 提交 / 85 文件 / +4,046 行）进行中，待 CI 判读。**
+- 用户拍板两项：① **保留动态 CRT**（拒上游 `.cargo/config.toml` 的 `+crt-static` 与 package.ps1/zsdesk.iss 的 CRT 删除，保 Gate S7 契约与便携包 REDIST）；② **全量吸收文件夹侧新功能**（自定义命令/搜索列记忆/PDF 与重命名预览/文件颜色/文件夹过滤/SelectionTo 动态子菜单等），只删桌面格子专属代码。
+- 三轮成员互查闸门（架构→QA→架构→QA→架构→QA）收敛 8 项精确清单后转 Go；QA 抓到并闭合 4 个 P0：selection_extras 路径与 ShellEntry 漏项、coreui workspace member 必保、menu.rs 4 条命令返回路径与 ID 区间、i18n 计数口径假阴性。
+- 合并裁决：`git merge --no-ff upstream/main`（未 commit 时）逐文件解决 3 内容冲突（build.yml/app.rs/package.ps1 均取 fork 侧，另手动吸收 `RUST_TEST_THREADS: '1'`）+ 6 个桌面 modify/delete（全删，含新增 `inventory.rs`）；CRT 三类删除全拒；`Cargo.toml/lock` 自动合并正确（保 coreui member+lock 块、5 crate 升 0.4.6、roxmltree 统一 0.21.1）。
+- Rust 移植：后端把 `selection_extras.rs` 的 4 处 `desktop::` 引用改走 `shell/folder_services.rs`，新增 `known_folder`/`item_drop_target`/`enumerate_sendto_folder`（**绝对 PIDL**：ILCombine→pidl_bytes→CoTaskMemFree）+ 精简 `SendToEntry`（3 字段，不迁 12 字段 ShellEntry）；纠正 `IDropTarget` 实际在 `System::Ole`（非 Com）；app 侧 `desktop::folder_for_path` 改走 shell 模块。
+- 本机静态验证：`git diff --check`=0；S14 PASS（覆盖 210 文件）；`desktop::` 引用清零；i18n 键门禁 PASS（1247 = 基线 1148 + 99，零丢失/重复/空值，必需键在）；crt-static 零残留。**本机无 cargo，编译结论以 CI 为准。**
+- 回滚锚点（本地，未 push）：tag `pre-v0.4.6-merge` + branch `backup/pre-v0.4.6-merge` = `e4b360d`。
+
 **Phase 1 调研与定案 → Phase 4 验收**：事实核对、Spec、契约、迁移矩阵、界面资产、QA 复核均已完成。
 **2026-11-15 第 15 次 CI（run `43673089804`，commit `63685f9`）三个 job 全部 `success` —— M0「可由 GitHub Actions 编译并打包出可运行程序」的验收闭环达成**；第 16 次 CI 同样全绿。
 **同日新任务「同步上游更新的源码」已收口**：v0.3.12 以 `--no-ff` merge 合入（merge commit `aa44acc`），

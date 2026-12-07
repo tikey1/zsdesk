@@ -1,16 +1,24 @@
 # ZSDesk Fork — Core UI 改造分支
 
 这是 [`qiu7824/zsdesk`](https://github.com/qiu7824/zsdesk) 的 fork（建 fork 时基于 v0.3.11，
-2026-11-15 同步上游 v0.3.12 `cb465e8`，2026-11-30 同步上游 **v0.4.5** `9fbb767`），
+2026-11-15 同步上游 v0.3.12 `cb465e8`，2026-11-30 同步上游 v0.4.5 `9fbb767`，
+2026-12-07 同步上游 **v0.4.6** `df610ab`），
 用于把 UI 从 ZSUI 迁移到 Core UI、把图片预览与 GuoheView 强关联，并采用
 Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能，桌面格子（desktop fences）
 相关代码已按用户要求移除**（2026-11-30）。
 
-> **最新状态（2026-11-30）**：同步上游 v0.4.5（48 提交）后，**按用户拍板彻底移除桌面格子功能**
+> **最新状态（2026-12-07，v0.4.6 同步，CI 待判读）**：同步上游 v0.4.6（18 提交 / 85 文件），
+> **按用户拍板保留动态 CRT**（拒上游 `+crt-static`，保 Gate S7 与便携包 REDIST）、
+> **全量吸收文件夹侧新功能**（自定义命令 / 搜索列记忆 / PDF 与重命名预览 / 文件颜色 / 文件夹过滤 /
+> 动态「发送到」子菜单等），**桌面格子代码仍彻底删除**（含上游新增 `desktop/inventory.rs`）。
+> 唯一 edition `full` 的 features 仍为 **`network`**；版本跟随上游 **0.4.6**。
+> 本轮 CI 结果见 `PROJECT_STATE.md`（**未出结果前不得称通过**）。
+> 回滚锚点：本地 tag / 备份分支 `pre-v0.4.6-merge` = `e4b360d`（合并前全绿基线）。
+>
+> **历史状态（2026-11-30，v0.4.5）**：同步 v0.4.5（48 提交）后彻底移除桌面格子
 > （`crates/zsdesk-app/src/desktop/` 等 19 个 `.rs` + `model/desktop.rs` + 散落 shell 集成），
-> 仅保留文件管理器；唯一 edition `full` 的 features 由 `network,desktop` 改为 **`network`**；
-> 版本跟随上游 **0.4.5**。去桌面后的首次 CI 结果见 `PROJECT_STATE.md`（**未出结果前不得称通过**）。
-> 回滚锚点：本地 tag / 备份分支 `pre-upstream-0.4.5-pre-desktop-removal` = `7070c9a`（去桌面前全绿基线）。
+> edition `full` features 由 `network,desktop` 改为 `network`，版本 0.4.5，CI #27/#28 全绿。
+> 历史回滚锚点：`pre-upstream-0.4.5-pre-desktop-removal` = `7070c9a`。
 >
 > **当前状态（2026-11-15，历史）**：M0 验收闭环已达成 —— **第 15 次 CI**（run `43673089804`，
 > commit `63685f9`）三个 job 全部 `success`；纯文档提交 `9a3628b` 触发的**第 16 次 CI**

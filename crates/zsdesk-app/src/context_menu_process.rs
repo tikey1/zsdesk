@@ -992,6 +992,11 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             if request.folder.is_some() && (warm_background || warm_extensions) {
                 if let Some(folder)=request.view_context.as_ref().and_then(|context|context.folder.as_deref()) {
                     background_view::prepare_folder(folder,&request,events)?;
+                    // The classic Windows 10 menu binds the real handlers on
+                    // every request; load them now so the first one is warm.
+                    if warm_background && !effective.drawn {
+                        let _=background_view::warm_extensions(window,folder,&request,events);
+                    }
                 }
             }
             return Ok(MenuOutcome::Dismissed);
@@ -1014,6 +1019,15 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             }else{crate::flyout_menu::native(window,&first,anchor)};
             match choice.as_deref(){
                 Some("more")=>{},
+                Some("new-folder") if request.mode==Mode::Background && request.folder.is_some()=>{
+                    state.allow(true)?;
+                    let path=request.folder.as_ref().unwrap();
+                    let folder=zsdesk_windows::shell::folder_services::folder_for_path(path)?;
+                    let menu=ShellMenu::for_folder_background(window,&folder)?;
+                    menu.populate_for_invoke(false)?;
+                    menu.invoke_verb(window,"NewFolder",false)?;
+                    return Ok(MenuOutcome::ShellInvoked);
+                }
                 Some("properties")=>properties=true,
                 Some(id)=>{
                     if let Some(action)=common::outcome(id){
@@ -1044,9 +1058,16 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         // hidden browser can wait indefinitely for non-folder rows. Bind the
         // full menu directly to the captured absolute items instead.
         let result_selection=request.view_context.as_ref().is_some_and(|source|source.results) && !is_background;
-        let classic_selection=(legacy_shell || result_selection)
+        // The full classic menu can bind directly to the selected objects. A hidden
+        // duplicate folder view is unnecessary and can time out in large directories.
+        let direct_classic = (!effective_options.modern && !effective_options.drawn || classic_gesture)
+            && !is_background && request.mode == Mode::More
+            && request.pidls.iter().all(|id| zsdesk_windows::shell::pidl::item_from_pidl(id).is_ok_and(|item|
+                unsafe{item.GetParent().and_then(|p|p.GetAttributes(windows::Win32::System::SystemServices::SFGAO_FILESYSTEM))}
+                    .is_ok_and(|flags|flags.contains(windows::Win32::System::SystemServices::SFGAO_FILESYSTEM))));
+        let classic_selection=(legacy_shell || result_selection || direct_classic)
             &&!request.pidls.is_empty()&&!is_background;
-        let compact_selection=if legacy_shell || result_selection {None}else{background_view::compact_selection(window,&request,&effective_options)?};
+        let compact_selection=if classic_selection {None}else{background_view::compact_selection(window,&request,&effective_options)?};
         let background_view=if compact_selection.is_some(){None}
             else if let Some(item)=&background{Some(background_view::BackgroundView::create(item,&request,events)?)}
             else if !request.pidls.is_empty()&&!classic_selection{
@@ -1091,6 +1112,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             state.allow(true)?;menu.invoke_verb(window,verb,false)?;return Ok(MenuOutcome::ShellInvoked);
         }
         menu.populate(request.rename,request.extended)?;
+        if request.mode==Mode::Background && request.folder.is_some(){menu.expose_new_folder();}
         #[cfg(test)]watch.menu.set(menu.hmenu());
         state.status.populate_microseconds=started.elapsed().as_micros()as u64;
         #[cfg(test)]if request.probe.as_deref()==Some("query-compact-catalog"){
