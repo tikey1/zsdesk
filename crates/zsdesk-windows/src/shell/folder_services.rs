@@ -224,7 +224,7 @@ pub fn try_open_program(path: &Path, verb: Option<&str>) -> Option<Result<()>> {
         .encode_wide()
         .chain(Some(0))
         .collect();
-    Some(unsafe {
+    let launched = unsafe {
         ShellExecuteW(
             None,
             PCWSTR(operation.as_ptr()),
@@ -233,6 +233,16 @@ pub fn try_open_program(path: &Path, verb: Option<&str>) -> Option<Result<()>> {
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
+    };
+    // ShellExecuteW returns HINSTANCE: a value > 32 means success, otherwise
+    // the value itself is a shell error code. Preserve the Option<Result<()>>
+    // contract so the three call sites need no change.
+    Some(if launched.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err(windows::core::Error::from_hresult(
+            windows::core::HRESULT::from_win32(launched.0 as u32),
+        ))
     })
 }
 
