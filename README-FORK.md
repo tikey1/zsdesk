@@ -2,17 +2,22 @@
 
 这是 [`qiu7824/zsdesk`](https://github.com/qiu7824/zsdesk) 的 fork（建 fork 时基于 v0.3.11，
 2026-11-15 同步上游 v0.3.12 `cb465e8`，2026-11-30 同步上游 v0.4.5 `9fbb767`，
-2026-12-07 同步上游 **v0.4.6** `df610ab`），
+2026-12-07 同步上游 **v0.4.6** `df610ab`，2026-12-12 同步上游 **v0.4.7** `498a75f`），
 用于把 UI 从 ZSUI 迁移到 Core UI、把图片预览与 GuoheView 强关联，并采用
 Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能，桌面格子（desktop fences）
 相关代码已按用户要求移除**（2026-11-30）。
 
-> **最新状态（2026-12-07，v0.4.6 同步，CI 待判读）**：同步上游 v0.4.6（18 提交 / 85 文件），
+> **最新状态（2026-12-12，v0.4.7 同步，CI 待判读）**：同步上游 `498a75f`（v0.4.7，8 提交 / 62 文件 / +2,594-850）。
+> **用户拍板两项**：① `try_open_program` 采用**纯本地移植**（`ShellExecuteW`，不依赖已删除的桌面 Shell 视图）；② 版本号同步升 **0.4.7**。
+> **fork 三条契约保持**：桌面格子代码物理删除、Everything 不强制集成、动态 CRT（`/MD`，禁 `target-feature=+crt-static`，Gate S7 / REDIST 不变）。
+> 文件夹侧改动全量保留（explorer 转发、快捷方式解析、270 对话框与书签导入等）；`crates/zsdesk-coreui` 的 workspace member 与 lock 中 `zsdesk-coreui 0.1.0` 保持不动。
+> 本机无 cargo/rustc，仅做静态复核，**未经编译，以 CI 判读为准**（未出结果前不得称通过）。
+>
+> **历史状态（2026-12-07，v0.4.6 同步，CI #30 全绿）**：同步上游 v0.4.6（18 提交 / 85 文件），
 > **按用户拍板保留动态 CRT**（拒上游 `+crt-static`，保 Gate S7 与便携包 REDIST）、
 > **全量吸收文件夹侧新功能**（自定义命令 / 搜索列记忆 / PDF 与重命名预览 / 文件颜色 / 文件夹过滤 /
 > 动态「发送到」子菜单等），**桌面格子代码仍彻底删除**（含上游新增 `desktop/inventory.rs`）。
-> 唯一 edition `full` 的 features 仍为 **`network`**；版本跟随上游 **0.4.6**。
-> 本轮 CI 结果见 `PROJECT_STATE.md`（**未出结果前不得称通过**）。
+> 唯一 edition `full` 的 features 仍为 **`network`**；版本跟随上游 **0.4.6**；CI #30 三 job 全绿，详见 `PROJECT_STATE.md`。
 > 回滚锚点：本地 tag / 备份分支 `pre-v0.4.6-merge` = `e4b360d`（合并前全绿基线）。
 >
 > **历史状态（2026-11-30，v0.4.5）**：同步 v0.4.5（48 提交）后彻底移除桌面格子
@@ -64,7 +69,8 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 ## 上游基线
 
 - 建 fork 时的上游基线：`6aec0c2 Release ZSDesk 0.3.11 fixes`
-- **已同步的上游 HEAD**：`cb465e862b`（v0.3.12，2 提交 / 108 文件，2026-11-15 以 `--no-ff` merge 合入）；**merge commit `aa44acc` = 本地 `main` = 远端 `origin/main`**，第一父 `9a3628b` 提供远端回滚锚点
+- **最新同步的上游 HEAD**：`498a75f`（v0.4.7，8 提交 / 62 文件，2026-12-12 以 `--no-ff` merge 合入，本地提交，未 push；CI 判读待定）
+- 历史同步节点：`cb465e862b`（v0.3.12，2 提交 / 108 文件，2026-11-15 合入）；**merge commit `aa44acc`** 的第一父 `9a3628b` 提供远端回滚锚点
 - 合并前全绿锚点：本地 tag / 备份分支 `pre-upstream-0.3.12` = `9a3628b`（第 15 / 16 次 CI 全绿）；合并用 merge 而非 rebase，以保留 `docs/12` 的 `6ea629f` 等历史引用可解析
 - 语言：Rust 为主，少量 C++ / C / PowerShell / C#
 - 许可：MIT，`Copyright (c) 2026 ZSDesk contributors`；上游 `LICENSE` 与 `THIRD-PARTY-NOTICES.txt` 原样保留

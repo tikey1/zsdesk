@@ -9,6 +9,7 @@
 mod bookmarks;
 mod geometry;
 mod window_actions;
+mod close_prompt;
 mod tab_transfer;
 mod detail_columns;
 mod input;
@@ -413,13 +414,12 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
     drop(pane_preview);
     let _ = unsafe { DestroyAcceleratorTable(accelerators) };
     // Posted payloads still own their allocation even after the receiver is destroyed.
-    for message in [WM_SHELL_NAVIGATED, WM_SHELL_FOLDER_INVOKED, WM_BOOKMARK_PATH_DROPPED, WM_OPEN_REQUEST, WM_TREE_NAVIGATE, WM_SHELL_SELECTION_CHANGED,crate::routing_control::WM_RESULT,WM_DIAGNOSTIC] {
+    for message in [WM_SHELL_NAVIGATED, WM_SHELL_FOLDER_INVOKED, WM_BOOKMARK_PATH_DROPPED, WM_TREE_NAVIGATE, WM_SHELL_SELECTION_CHANGED,crate::routing_control::WM_RESULT,WM_DIAGNOSTIC] {
         while unsafe { PeekMessageW(&mut msg, Some(hwnd), message, message, PM_REMOVE) }.as_bool() {
             if msg.lParam.0 == 0 { continue; }
             unsafe {
                 match message {
-                    WM_BOOKMARK_PATH_DROPPED => drop(Box::from_raw(msg.lParam.0 as *mut PathBuf)),
-                    WM_OPEN_REQUEST => drop(Box::from_raw(msg.lParam.0 as *mut crate::instance::OpenRequest)),
+                    WM_BOOKMARK_PATH_DROPPED => drop(Box::from_raw(msg.lParam.0 as *mut Vec<PathBuf>)),
                     WM_SHELL_SELECTION_CHANGED => acknowledge_selection_changed(msg.lParam.0),
                     crate::routing_control::WM_RESULT => drop(Box::from_raw(msg.lParam.0 as *mut String)),
                     WM_DIAGNOSTIC=>drop(Box::from_raw(msg.lParam.0 as *mut crate::instance::DiagnosticRequest)),
@@ -533,6 +533,8 @@ struct WindowState {
     view_status: ViewStatus,
     view_mode: (i32, i32),
     bookmark_widths: Vec<i32>,
+    bookmark_measurements: HashMap<u64,(u32,String,i32)>,
+    bookmark_job: Option<bookmarks::FolderJob>,
     custom_command_widths: Vec<i32>,
     bookmark_order:Vec<usize>,
     drop_registration: Option<DropRegistration>,
@@ -544,7 +546,7 @@ struct WindowState {
     closed_tabs: Vec<ExplorerTab>,
     status: String,
     launch_selection: Option<std::ffi::OsString>,
-    launch_selections: Vec<std::ffi::OsString>,
+    open_inbox: std::collections::VecDeque<crate::instance::OpenRequest>,
     deferred_selection: Option<deferred_selection::Pending>,
     rename_follow: Option<rename_follow::Watch>,
     open_requests: std::collections::VecDeque<crate::instance::OpenRequest>,
@@ -587,10 +589,10 @@ impl WindowState {
             crumbs: Vec::new(), crumb_slots: Vec::new(), crumbs_for: None, address_editing: false, open_chevron: None,
             hover: Hit::None, hover_crumb: None, pressed: None, tracking_mouse: false, right_tab_press:None, tab_drag: None,bookmark_drag:None, splitter_drag: None,bookmark_resize:None,preview_resize:None,folder_filter:None,selected_color:None,
             side_tab_resize:None,side_tab_scroll_drag:None,side_tab_first:None,side_tab_wheel:0,
-            icons: HashMap::new(), view_status: ViewStatus::default(), view_mode: (0, 0), bookmark_widths: Vec::new(), custom_command_widths: Vec::new(),bookmark_order:Vec::new(),
+            icons: HashMap::new(), view_status: ViewStatus::default(), view_mode: (0, 0), bookmark_widths: Vec::new(), bookmark_measurements:HashMap::new(), bookmark_job:None, custom_command_widths: Vec::new(),bookmark_order:Vec::new(),
             drop_registration: None, drop_zones: Rc::new(Cell::new(DropZones::default())), last_focus: HWND::default(),
             pending: None, queued: None, shown_tab: None, closed_tabs: Vec::new(), status: String::new(),
-            launch_selection, launch_selections:Vec::new(), deferred_selection:None, rename_follow:None, open_requests: Default::default(), search_scope: None, search_result: None,
+            launch_selection, open_inbox:Default::default(), deferred_selection:None, rename_follow:None, open_requests: Default::default(), search_scope: None, search_result: None,
             browser_role:BrowserRole::Fresh,native_theme_dark:None,fast_search:None,fast_generation:0,fast_submitted:None,fast_found:0,search_progress:None,fast_events:Default::default(),
             fast_reset_pending:false,fast_clearing:None,fast_restore:None,
             search_settings_job:None,
@@ -642,7 +644,9 @@ impl WindowState {
         self.theme_children();
         self.position_children();
         unsafe { SetTimer(Some(hwnd), TIMER_STATUS, 1200, None); }
-        unsafe { self.navigate_current(); }
+        let mut first = NavigationRequest::new(self.session.active_tab().clone());
+        first.selection = self.launch_selection.take().into_iter().collect();
+        unsafe { self.request_navigation(first); }
         if self.session.ui.dual_pane { self.ensure_dual_pane(); }
         #[cfg(not(test))]
         if self.picker.is_none(){
@@ -844,6 +848,7 @@ impl WindowState {
         }
     }
     unsafe fn update_font(&mut self) {
+        self.bookmark_measurements.clear();
         zsdesk_windows::flyout::set_text_percent(self.hwnd,self.session.ui.interface_text_percent);
         let mut metrics = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
         let _ = unsafe { SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, metrics.cbSize, Some((&mut metrics as *mut NONCLIENTMETRICSW).cast()), 0, self.dpi) };
@@ -960,7 +965,13 @@ impl WindowState {
     }
 
     fn save(&mut self) {
-        if self.picker.is_some(){return;}
+        if let Err(e) = self.try_save() {
+            self.show_message(zsdesk_core::tr_format!("保存会话失败：{e}", e=e));
+        }
+    }
+
+    fn try_save(&mut self) -> Result<storage::BookmarkRemap> {
+        if self.picker.is_some(){return Ok(Default::default());}
         if self.secondary_window{
             match crate::instance::try_own_session(&self.config_path){
                 Ok(Some(owner))=>{self.session_ownership=Some(owner);self.secondary_window=false;},
@@ -968,21 +979,25 @@ impl WindowState {
                 Err(error)=>{diagnostics::record("session","ownership-check-failed",None);crate::runtime::trace(&format!("session ownership: {error:#}"));},
             }
         }
-        if let Ok(saved)=storage::load(&self.config_path){self.session.ui.file_dialog_takeover=saved.ui.file_dialog_takeover;self.session.ui.folder_layouts=saved.ui.folder_layouts;}
-        if let Some(options)=crate::context_preferences::current(&self.config_path){self.session.ui.context_menu=options;}
-        match storage::save_window_with_shared_preferences(&self.config_path,&self.canonical_session(),self.secondary_window,&self.search_saved_preferences,&self.bookmarks_saved){
-            Ok((preferences,bookmarks))=>{
-                self.session.ui.apply_search_preferences(&preferences);self.search_saved_preferences=preferences;
-                self.session.next_id=self.session.next_id.max(bookmarks.iter().map(|b|b.id).max().unwrap_or(0).saturating_add(1));
-                if self.session.bookmarks!=bookmarks{
-                    self.session.bookmarks=bookmarks.clone();
-                    if self.rename_id.is_some()&&self.renamed_bookmark_index().is_none(){unsafe{self.cancel_rename();}}
-                    self.measure_bookmarks();self.relayout();self.position_children();
-                }
-                self.bookmarks_saved=bookmarks;
-            },
-            Err(e)=>self.show_message(zsdesk_core::tr_format!("保存会话失败：{e}", e=e)),
+        if let Ok(saved)=storage::load(&self.config_path) {
+            self.session.ui.file_dialog_takeover=saved.ui.file_dialog_takeover;
+            self.session.ui.folder_layouts=saved.ui.folder_layouts;
         }
+        if let Some(options)=crate::context_preferences::current(&self.config_path){self.session.ui.context_menu=options;}
+        let (preferences,bookmarks,remap) = storage::save_window_preferences(
+            &self.config_path, &self.canonical_session(), self.secondary_window,
+            &self.search_saved_preferences, Some(&self.bookmarks_saved),
+        )?;
+        if let Some(id) = self.rename_id.and_then(|id| remap.get(&id)) { self.rename_id = Some(*id); }
+        self.session.ui.apply_search_preferences(&preferences);self.search_saved_preferences=preferences;
+        self.session.next_id=self.session.next_id.max(bookmarks.iter().map(|b|b.id).max().unwrap_or(0).saturating_add(1));
+        if self.session.bookmarks!=bookmarks{
+            self.session.bookmarks=bookmarks.clone();
+            if self.rename_id.is_some()&&self.renamed_bookmark_index().is_none(){unsafe{self.cancel_rename();}}
+            self.measure_bookmarks();self.relayout();self.position_children();
+        }
+        self.bookmarks_saved=bookmarks;
+        Ok(remap)
     }
 
     fn toggle_file_dialog_takeover(&mut self){
@@ -1009,6 +1024,17 @@ impl WindowState {
             // Return while the UI is closing, before Shell COM teardown can
             // delay completion and cause the original caller to reappear.
             let _=picker.options.events.send(picker::Event::Finished{token:picker.options.token,result:Ok(picker.result.borrow().clone())});
+            if unsafe { GetForegroundWindow() } == self.hwnd {
+                if let Some((raw, expected)) = picker.options.owner {
+                    let caller = HWND(raw as *mut _);
+                    let mut pid = 0;
+                    unsafe { GetWindowThreadProcessId(caller, Some(&mut pid)); }
+                    if pid != 0 && pid == expected && unsafe { IsWindowVisible(caller) }.as_bool()
+                        && unsafe { IsWindowEnabled(caller) }.as_bool() {
+                        let _ = unsafe { SetForegroundWindow(caller) };
+                    }
+                }
+            }
             unsafe{let _=ShowWindow(self.hwnd,SW_HIDE);}
         }
         #[cfg(test)]println!("window teardown: registry");
@@ -1016,6 +1042,7 @@ impl WindowState {
         pane_input::discard(self.hwnd);
         diagnostics::record("window","close",None);diagnostics::close(self.hwnd);
         context_menu::destroy(self.hwnd);
+        self.bookmark_job=None;
         self.folder_sizes.cancel();
         self.cancel_fast_search();self.fast_search=None;
         #[cfg(test)]println!("window teardown: capture");
@@ -1317,7 +1344,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let accepted=unsafe{&*pointer}.try_borrow().ok().is_some_and(|slot|slot.as_ref().is_some_and(|state|{
                     if state.pending.is_some()||state.queued.is_some()||!state.current_location().as_path().is_some_and(|path|crate::explorer_forwarder::same_path(path,&folder)){return false;}
                     if names.is_empty(){return true;}
-                    let selected=state.browser.as_ref().map(|browser|browser.selection_paths_limit(128)).unwrap_or_default();
+                    let selected=state.browser.as_ref().map(|browser|browser.selection_paths_limit(names.len() as u32+1)).unwrap_or_default();
                     selected.len()==names.len()&&names.iter().all(|name|selected.iter().any(|path|crate::explorer_forwarder::same_path(std::path::Path::new(path),&folder.join(name))))
                 }));
                 return LRESULT(accepted as isize);
@@ -1338,19 +1365,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if data.lpData.is_null() || data.cbData>1024*1024{return LRESULT(0);}
                 let bytes=unsafe{std::slice::from_raw_parts(data.lpData as *const u8,data.cbData as usize)};
                 let Some((folder,selections))=crate::reveal::decode(bytes) else{return LRESULT(0);};
-                let payload=Box::into_raw(Box::new(crate::instance::OpenRequest{location:ShellLocation::Path(folder),selection:None,selections}));
-                if unsafe{PostMessageW(Some(hwnd),WM_OPEN_REQUEST,WPARAM(0),LPARAM(payload as isize))}.is_err(){unsafe{drop(Box::from_raw(payload));}return LRESULT(0);}
-                return LRESULT(1);
+                return navigation::accept_open(hwnd, crate::instance::OpenRequest {
+                    location: ShellLocation::Path(folder), selection: None, selections,
+                });
             }
             if data.dwData != crate::instance::OPEN_MAGIC || data.cbData > 65536 || data.lpData.is_null() { return LRESULT(0); }
             let bytes = unsafe { std::slice::from_raw_parts(data.lpData.cast::<u8>(), data.cbData as usize) };
             let Ok((target, selection)) = serde_json::from_slice::<(Option<ShellLocation>, Option<String>)>(bytes) else { return LRESULT(0) };
             if let Some(location) = target {
-                let payload = Box::into_raw(Box::new(crate::instance::OpenRequest { location, selection: selection.map(Into::into), selections:Vec::new() }));
-                if unsafe { PostMessageW(Some(hwnd), WM_OPEN_REQUEST, WPARAM(0), LPARAM(payload as isize)) }.is_err() {
-                    unsafe { drop(Box::from_raw(payload)); }
-                    return LRESULT(0);
-                }
+                return navigation::accept_open(hwnd, crate::instance::OpenRequest {
+                    location, selection: selection.map(Into::into), selections: Vec::new(),
+                });
             }
             return LRESULT(1);
         }
@@ -1399,7 +1424,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     drop(slot);
     flush_deferred(hwnd,live);
     if take_deferred_paint(hwnd)&&live { let _ = unsafe { InvalidateRect(Some(hwnd), None, false) }; }
-    result.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+    result.unwrap_or_else(|| unsafe {
+        if msg == close_prompt::LAST_TAB { DefWindowProcW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) }
+        else { DefWindowProcW(hwnd, msg, wp, lp) }
+    })
 }
 
 /// Hover/press state of the caption buttons. Without Mica the strip is opaque and
@@ -1437,7 +1465,9 @@ fn track_caption_buttons(hwnd: HWND, msg: u32, wp: WPARAM) {
 /// Messages that arrive while a modal loop holds the state.
 unsafe fn reentrant(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        crate::language::CHANGED=>{defer_message(hwnd,msg,wp,lp);LRESULT(0)},
+        crate::language::CHANGED | WM_INPUT_PREFERENCES_CHANGED | close_prompt::LAST_TAB => {
+            defer_message(hwnd,msg,wp,lp); LRESULT(0)
+        }
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT && !text_input_window(HWND(wp.0 as *mut _)) => {
             if let Ok(cursor)=unsafe{LoadCursorW(None,IDC_ARROW)} {unsafe{SetCursor(Some(cursor));}}
             LRESULT(1)
@@ -1486,8 +1516,7 @@ fn flush_deferred(hwnd:HWND,live:bool){
         if live && unsafe{PostMessageW(Some(h),message,wp,lp)}.is_ok(){continue;}
         if lp.0==0{continue;}
         unsafe{match message{
-            WM_BOOKMARK_PATH_DROPPED=>drop(Box::from_raw(lp.0 as *mut PathBuf)),
-            WM_OPEN_REQUEST=>drop(Box::from_raw(lp.0 as *mut crate::instance::OpenRequest)),
+            WM_BOOKMARK_PATH_DROPPED=>drop(Box::from_raw(lp.0 as *mut Vec<PathBuf>)),
             WM_SHELL_SELECTION_CHANGED=>acknowledge_selection_changed(lp.0),
             crate::routing_control::WM_RESULT=>drop(Box::from_raw(lp.0 as *mut String)),
             WM_DIAGNOSTIC=>drop(Box::from_raw(lp.0 as *mut crate::instance::DiagnosticRequest)),
@@ -1537,11 +1566,29 @@ impl WindowState {
         let point = || POINT { x: x_lparam(lp.0), y: y_lparam(lp.0) };
         match msg {
             picker::WM_NATIVE_REPLY=>{self.picker_native_reply(wp.0 as u64,lp.0);return Some(LRESULT(0));},
+            m if m != 0 && m == crate::update_shutdown::message() => {
+                self.session_ending = true;
+                post(self.hwnd, WM_CLOSE, 0, 0);
+                return Some(LRESULT(0));
+            },
             WM_QUERYENDSESSION=>return Some(LRESULT(1)),
             WM_ENDSESSION=>{self.session_ending=wp.0!=0;if self.session_ending{self.save();}return None;},
             // Release Shell hosts while the owner is still a live window.
             // WM_DESTROY is the fallback for direct/native destruction.
-            WM_CLOSE=>{if !self.session_ending&&self.picker_close_pending(){return Some(LRESULT(0));}unsafe{self.destroy();}return None;},
+            WM_CLOSE | close_prompt::LAST_TAB => {
+                if !self.session_ending {
+                    let action = if msg == close_prompt::LAST_TAB {
+                        // A navigation or another tab may have arrived before this posted request.
+                        if !self.is_last_window_tab(wp.0 as u64) { return Some(LRESULT(0)); }
+                        if lp.0 != 0 { close_prompt::Action::Transfer } else { close_prompt::Action::LastTab }
+                    } else {
+                        close_prompt::Action::Window
+                    };
+                    if self.picker_close_pending() || !self.allow_close(action) { return Some(LRESULT(0)); }
+                }
+                unsafe { self.destroy(); }
+                return None;
+            },
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = unsafe { BeginPaint(self.hwnd, &mut ps) };
@@ -1558,7 +1605,11 @@ impl WindowState {
                 let active = activation != WA_INACTIVE;
                 if active {
                     if let Ok(saved)=storage::load(&self.config_path) {
+                        self.sync_tree_input(&saved.ui);
+                        self.session.ui.confirm_close_tab = saved.ui.confirm_close_tab;
+                        self.session.ui.confirm_close_window = saved.ui.confirm_close_window;
                         self.session.ui.local_shortcuts=saved.ui.local_shortcuts;
+                        self.session.ui.saved_view_preset=saved.ui.saved_view_preset;
                         self.session.ui.file_colors=saved.ui.file_colors;
                         self.session.ui.hide_file_colors=saved.ui.hide_file_colors;
                         self.session.ui.columns=saved.ui.columns;
@@ -1592,6 +1643,7 @@ impl WindowState {
             rename_follow::WM_CHANGED=>{self.renamed_item_notification(wp,lp);}
             folder_sizes::WM_CHANGED=>{let change=zsdesk_windows::shell::notify::read_change(wp,lp);if change.event!=0{self.folder_sizes_changed();}}
             WM_TIMER => {
+                if wp.0==bookmarks::FOLDER_TIMER || wp.0==TIMER_STATUS { self.poll_bookmark_job(); }
                 if wp.0==deferred_selection::TIMER{self.poll_pane_selections();}
                 if wp.0==rename_follow::TIMER{self.poll_rename_follow();}
                 if wp.0==TIMER_PLACEMENT{let _=unsafe{KillTimer(Some(self.hwnd),TIMER_PLACEMENT)};self.remember_placement();self.save();}
@@ -1711,8 +1763,10 @@ impl WindowState {
                 let location = unsafe { *Box::from_raw(lp.0 as *mut ShellLocation) };
                 if wp.0 != 0 { unsafe { self.new_tab(location); } } else { unsafe { self.navigate_from_tree(location); } }
             },
-            WM_BOOKMARK_PATH_DROPPED => if lp.0 != 0 { self.add_bookmark_path(unsafe { *Box::from_raw(lp.0 as *mut PathBuf) }); },
-            WM_OPEN_REQUEST => if lp.0 != 0 { unsafe { self.open_requested(*Box::from_raw(lp.0 as *mut crate::instance::OpenRequest)); } },
+            WM_BOOKMARK_PATH_DROPPED => if lp.0 != 0 {
+                self.add_dropped_bookmarks(unsafe { *Box::from_raw(lp.0 as *mut Vec<PathBuf>) });
+            } else { self.show_message(zsdesk_core::i18n::text("一次可拖入 1 至 32 项，请分批操作").into()); },
+            WM_OPEN_REQUEST => if let Some(request) = self.open_inbox.pop_front() { unsafe { self.open_requested(request); } },
             WM_FAST_SEARCH => self.poll_pane_searches(),
             WM_DIAGNOSTIC=>if lp.0!=0{let request=unsafe{Box::from_raw(lp.0 as *mut crate::instance::DiagnosticRequest)};let _=self.write_diagnostics(&request);},
             crate::language::CHANGED=>{
@@ -1724,11 +1778,16 @@ impl WindowState {
                 pane_input::invalidate_blank_clicks(self.hwnd);
                 self.session.ui.single_click_blank_up=saved.ui.single_click_blank_up;
                 self.session.ui.double_click_blank_up=saved.ui.double_click_blank_up;
+                self.session.ui.local_shortcuts=saved.ui.local_shortcuts.clone();
+                self.invalidate_rect(self.layout.bookmarks_row);
+                self.sync_tree_input(&saved.ui);
                 if self.session.ui.navigation_show_libraries != saved.ui.navigation_show_libraries {
                     self.session.ui.navigation_show_libraries = saved.ui.navigation_show_libraries;
                     self.rebuild_navigation_tree();
                 }
                 self.session.ui.right_click_close_tab = saved.ui.right_click_close_tab;
+                self.session.ui.confirm_close_tab = saved.ui.confirm_close_tab;
+                self.session.ui.confirm_close_window = saved.ui.confirm_close_window;
                 if self.session.ui.bookmark_display!=saved.ui.bookmark_display||self.session.ui.navigation_divider!=saved.ui.navigation_divider||self.session.ui.interface_text_percent!=saved.ui.interface_text_percent{
                     unsafe{self.commit_bookmark_rename();}self.session.ui.bookmark_display=saved.ui.bookmark_display;self.session.ui.navigation_divider=saved.ui.navigation_divider;
                     if self.session.ui.interface_text_percent!=saved.ui.interface_text_percent{self.set_text_percent(saved.ui.interface_text_percent);}
@@ -1786,17 +1845,20 @@ impl DropHandler for ChromeDrop {
     fn leave(&self) { self.accepted.set(false); }
     fn dropped(&self, data: &windows::Win32::System::Com::IDataObject, _keys: u32, point: POINT, _allowed: DROPEFFECT) -> DROPEFFECT {
         let Some(bookmarks) = self.zone(point).filter(|_| self.accepted.get()) else { return DROPEFFECT_NONE };
-        let paths=hdrop_paths(data).into_iter().take(32).collect::<Vec<_>>();
+        let paths=hdrop_paths(data);
+        if !bookmarks::valid_drop_count(paths.len()) {
+            post(HWND(self.hwnd as *mut _), WM_BOOKMARK_PATH_DROPPED, 0, 0);
+            return DROPEFFECT_NONE;
+        }
         if !bookmarks{
             let sent=self.zones.get().identity.is_some_and(|identity|
                 pane_input::post_tab_paths(HWND(self.hwnd as*mut _),identity,paths));
             return if sent{DROPEFFECT_LINK}else{DROPEFFECT_NONE};
         }
-        for path in paths {
-            let payload = Box::into_raw(Box::new(path));
-            if unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_BOOKMARK_PATH_DROPPED, WPARAM(0), LPARAM(payload as isize)) }.is_err() {
-                unsafe { drop(Box::from_raw(payload)); }
-            }
+        let payload = Box::into_raw(Box::new(paths));
+        if unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_BOOKMARK_PATH_DROPPED, WPARAM(0), LPARAM(payload as isize)) }.is_err() {
+            unsafe { drop(Box::from_raw(payload)); }
+            return DROPEFFECT_NONE;
         }
         DROPEFFECT_LINK
     }

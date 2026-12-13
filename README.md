@@ -5,14 +5,14 @@
 > **Fork 说明**：本仓库是 [`qiu7824/zsdesk`](https://github.com/qiu7824/zsdesk) 的 fork（基于 v0.4.5），
 > 目标为把 UI 从 ZSUI 迁移到 [`ghboke/core-ui`](https://github.com/ghboke/core-ui)、将图片预览与
 > GuoheView强关联，并采用 Windows 10 / WinUI 3 / Fluent 风格；
-> 仅构建 x86-64、仅保留文件管理器（桌面格子功能已移除）。当前构建仍包含 ZSUI（MPL-2.0）依赖，
+> 仅构建 x86-64、仅保留文件管理器。当前构建仍包含 ZSUI（MPL-2.0）依赖，
 > 全量业务功能（M1）尚未装配，详见 [README-FORK.md](README-FORK.md)。
 
 Windows 原生多标签文件管理器，使用 Rust、Win32/COM、Direct2D 和 DirectWrite。
 
 [下载安装](https://github.com/qiu7824/zsdesk/releases/latest) · [使用说明](docs/user-guide.md) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/qiu7824/zsdesk/issues)
 
-适用于 Windows 10 1809（17763）及以上的 64 位 Windows。当前版本为 **0.4.6**，支持简体中文和英文界面。
+适用于 Windows 10 1809（17763）及以上的 64 位 Windows。当前版本为 **0.4.7**，支持简体中文和英文界面。
 
 English UI is available. Non-Chinese Windows systems use English by default. Choose **≡ → Language → English** to change the application language immediately. Each package includes `README.en.txt`.
 
@@ -20,7 +20,7 @@ English UI is available. Non-Chinese Windows systems use English by default. Cho
 
 | 版本 | Cargo features | 功能 |
 |---|---|---|
-| 全量版 | `network` | 文件管理器功能（桌面格子已移除），本 fork 默认且唯一构建版本 |
+| 全量版 | `network` | 文件管理器功能，本 fork 默认且唯一构建版本 |
 
 全量版提供小于 5 MB 的完整离线安装包（`-full-x64-offline-setup.exe`，源码随上游保留、本 fork 的 CI 不产出），可安装到空目录。
 本 fork 仅产出便携 ZIP（`ZSDesk-<版本>-full-x64.zip`），解压后运行 `ZSDesk.exe`，保留整个程序目录和 `data` 配置目录。
@@ -80,7 +80,7 @@ English UI is available. Non-Chinese Windows systems use English by default. Cho
 ## 0.3.17 更新
 
 - 增加英文界面和语言设置，修复网络文件夹搜索、剪切图标变浅及搜索后导航。
-- 分离鼠标观察与桌面绘制，减少图标完成后的重复重绘，修复索引空闲释放，限制空闲菜单进程和文件窗口线程。
+- 修复索引空闲释放，限制空闲菜单进程和文件窗口线程。
 - 增加文件管理器托盘开关与右侧收藏夹宽度调整，改善任务栏分组、远程文件剪贴板及安装升级退出。
 
 - 个别环境中当前标签难以辨认时，可开启“≡ → 布局 → 当前标签增强对比”；默认关闭，不改变既有主题，增强模式使用中性色轮廓而非蓝色短线。
@@ -90,7 +90,6 @@ English UI is available. Non-Chinese Windows systems use English by default. Cho
 - 启动时每天最多检查一次更新，可在“关于”中关闭；发现新版本后由用户决定下载。下载自动匹配版本类型并核对 SHA-256，安装版可启动安装程序，便携版打开已校验的 ZIP 后手动替换程序，保留 `data`。
 - 包含文件选择窗口、上传文件夹识别与外部目录定位的修复。
 - 原选择窗口具有额外选择动作或自定义确认下拉时，保留完整原生选择器及其回调。
-- 桌面图标拖动时按可见窗口避让，历史布局中的不可见项目不占用落点；从格子拖出保留实际抓取点。
 
 ## 反馈问题
 

@@ -204,6 +204,38 @@ pub fn set_autostart(value_name: &str, expected: &str, enabled: bool) -> Result<
     }
 }
 
+/// Opens an executable or shortcut through the local Windows Shell.
+/// Returns `Some` once the request has been submitted (even on error), so the
+/// caller does not start the same item a second time.
+pub fn try_open_program(path: &Path, verb: Option<&str>) -> Option<Result<()>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    let ext = path.extension()?;
+    if !path.is_absolute()
+        || !(ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk"))
+        || verb.is_some_and(|value| !value.eq_ignore_ascii_case("open"))
+        || !path.is_file()
+    {
+        return None;
+    }
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // `encode_wide` belongs to OsStr; a plain &str has no such method.
+    let operation: Vec<u16> = std::ffi::OsStr::new(verb.unwrap_or("open"))
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    Some(unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    })
+}
+
 #[cfg(test)]
 mod autostart_tests {
     use super::*;

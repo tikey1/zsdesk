@@ -33,10 +33,8 @@ pub(super) struct InactivePane {
     fast_clearing: Option<std::time::Instant>,
     fast_restore: Option<global_search::SelectionRestore>,
     wheel_remainder: i32,
-    launch_selection: Option<std::ffi::OsString>,
-    launch_selections: Vec<std::ffi::OsString>,
     deferred_selection: Option<deferred_selection::Pending>,
-    open_requests: std::collections::VecDeque<crate::instance::OpenRequest>,
+    pub(super) open_requests: std::collections::VecDeque<crate::instance::OpenRequest>,
 }
 
 impl Default for InactivePane {
@@ -46,8 +44,7 @@ impl Default for InactivePane {
             view_mode:(0,0), search_panel:Default::default(), search_scope:None, search_result:None,
             browser_role:BrowserRole::Fresh,native_theme_dark:None, fast_search:None, fast_generation:0, fast_submitted:None,
             fast_found:0, search_progress:None, fast_events:Default::default(), fast_reset_pending:false,
-            fast_clearing:None, fast_restore:None, wheel_remainder:0, launch_selection:None,
-            launch_selections:Vec::new(), deferred_selection:None, open_requests:Default::default() }
+            fast_clearing:None, fast_restore:None, wheel_remainder:0, deferred_selection:None, open_requests:Default::default() }
     }
 }
 
@@ -137,7 +134,7 @@ impl WindowState {
         swap!(browser,browser_source,folder_sizes,view_hwnd,navigation_epoch,pending,queued,shown_tab,closed_tabs,view_status,
             view_mode,search_panel,search_scope,search_result,browser_role,native_theme_dark,fast_search,fast_generation,
             fast_submitted,fast_found,search_progress,fast_events,fast_reset_pending,fast_clearing,
-            fast_restore,wheel_remainder,launch_selection,launch_selections,deferred_selection,open_requests);
+            fast_restore,wheel_remainder,deferred_selection,open_requests);
         std::mem::swap(&mut self.session.tabs,&mut self.session.secondary_pane.tabs);
         std::mem::swap(&mut self.session.active_tab,&mut self.session.secondary_pane.active_tab);
         self.active_pane_right=!self.active_pane_right;
@@ -248,8 +245,12 @@ impl WindowState {
 
     /// Closing the final tab of one pane retains the other pane as the single
     /// view; closing the window is reserved for its final visible tab.
+    pub(super) fn has_other_pane_tabs(&self) -> bool {
+        self.session.ui.dual_pane && self.other_pane.browser.is_some() && !self.session.secondary_pane.tabs.is_empty()
+    }
+
     pub(super) fn close_last_pane_tab(&mut self)->bool {
-        if !self.session.ui.dual_pane || self.other_pane.browser.is_none() || self.session.secondary_pane.tabs.is_empty(){return false;}
+        if !self.has_other_pane_tabs() {return false;}
         unsafe{self.capture_active();}
         let closed=self.session.active_tab().clone();
         self.folder_sizes.cancel();self.cancel_fast_search();self.browser=None;

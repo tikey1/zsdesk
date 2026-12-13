@@ -11,7 +11,13 @@
 **工作仓库 = 用户自己的 fork `tikey1/zsdesk`（public，默认分支 main）。**
 
 ## 当前阶段
-**2026-12-07 同步上游 v0.4.6（tag `df610ab`，18 提交 / 85 文件 / +4,046 行）已完成，CI #30 全绿。** CI #30（run `47729526103`，commit `17f10b8`）三 job 全 `success`、逐 step 全 success（唯一 skipped 是条件步骤 `Package job failure locator`，预期）、4 artifact 齐全（`ZSDesk-full-x64` 5,523,143 B ≈5.27 MiB）。本机静态验证全绿（diff-check=0 / S14 210 文件 / i18n 1247 键 / desktop:: 清零 / crt-static 零残留），85 文件大变更与 fork 三条契约首次编译通过。
+**2026-12-12 同步上游 v0.4.7（`498a75f`，8 提交 / 62 文件 / +2,594-850）本地合并完成，CI 判读待定。**
+- 用户拍板两项：① `try_open_program` 采用**纯本地移植**（`ShellExecuteW`，不依赖已删除的桌面 Shell 视图）；② 版本号同步升 **0.4.7**。
+- 合并动作：`git merge --no-ff --no-commit upstream/main`；`app.rs` 取 fork 全文（同时清掉无冲突自动并入的 `edition::DESKTOP` 守卫）；物理删除 14 个桌面文件及上游新增 `program_launch.rs` / `launch_ownership_tests.rs`；`try_open_program` 落在 `shell/folder_services.rs`，`shell/mod.rs` 改从 folder_services 重导出。
+- fork 三条契约保持：桌面格子物理删除、Everything 不强制集成、动态 CRT（`/MD`，禁 `target-feature=+crt-static`，Gate S7 / REDIST 不变）；文件夹侧改动全量保留；`crates/zsdesk-coreui` 的 workspace member 与 lock 中 `zsdesk-coreui 0.1.0` 保持不动。
+- 本机无 cargo/rustc：仅静态复核，**未经编译，以 CI 为准**；合并未提交前不预写「CI 全绿」。
+
+**历史基线 — 2026-12-07 同步上游 v0.4.6（tag `df610ab`，18 提交 / 85 文件 / +4,046 行）已完成，CI #30 全绿。** CI #30（run `47729526103`，commit `17f10b8`）三 job 全 `success`、逐 step 全 success（唯一 skipped 是条件步骤 `Package job failure locator`，预期）、4 artifact 齐全（`ZSDesk-full-x64` 5,523,143 B ≈5.27 MiB）。本机静态验证全绿（diff-check=0 / S14 210 文件 / i18n 1247 键 / desktop:: 清零 / crt-static 零残留），85 文件大变更与 fork 三条契约首次编译通过。
 - 用户拍板两项：① **保留动态 CRT**（拒上游 `.cargo/config.toml` 的 `+crt-static` 与 package.ps1/zsdesk.iss 的 CRT 删除，保 Gate S7 契约与便携包 REDIST）；② **全量吸收文件夹侧新功能**（自定义命令/搜索列记忆/PDF 与重命名预览/文件颜色/文件夹过滤/SelectionTo 动态子菜单等），只删桌面格子专属代码。
 - 三轮成员互查闸门（架构→QA→架构→QA→架构→QA）收敛 8 项精确清单后转 Go；QA 抓到并闭合 4 个 P0：selection_extras 路径与 ShellEntry 漏项、coreui workspace member 必保、menu.rs 4 条命令返回路径与 ID 区间、i18n 计数口径假阴性。
 - 合并裁决：`git merge --no-ff upstream/main`（未 commit 时）逐文件解决 3 内容冲突（build.yml/app.rs/package.ps1 均取 fork 侧，另手动吸收 `RUST_TEST_THREADS: '1'`）+ 6 个桌面 modify/delete（全删，含新增 `inventory.rs`）；CRT 三类删除全拒；`Cargo.toml/lock` 自动合并正确（保 coreui member+lock 块、5 crate 升 0.4.6、roxmltree 统一 0.21.1）。

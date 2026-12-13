@@ -10,6 +10,7 @@ use content::InfoRow;
 #[path="utility_result_menu.rs"]mod result_menu;
 #[path="utility_table.rs"]mod result_table;
 #[path="utility_buttons.rs"] mod search_buttons;
+pub(crate) use search_buttons::Buttons as DialogButtons;
 #[path="utility_search.rs"] mod search_ui;
 use search_ui::{SearchView,FIRST_FILTER,FILTERS};
 use crate::{report_list,fast_search::everything::SearchSort,quick_search::details};
@@ -353,12 +354,9 @@ impl Panel{
                 self.search_error=event.error.is_some()&&self.paths.is_empty();
             }
         }
-        let warning=event.volumes.iter().find_map(|volume|volume.warning.as_ref()).cloned();
-        self.status=event.error.unwrap_or_else(||if event.finished{warning.map_or_else(||zsdesk_core::tr_format!("共 {total} 项 · 第 {page} 页",total=event.indexed,page=self.offset/PAGE_SIZE+1),|warning|format!("{} · {warning}",zsdesk_core::tr_format!("共 {total} 项 · 第 {page} 页",total=event.indexed,page=self.offset/PAGE_SIZE+1)))}
-            else if event.phase==crate::fast_search::IndexPhase::Snapshot{zsdesk_core::i18n::text("正在读取已有索引…").into()}
-            else if event.scanning{if event.volumes.len()==1{zsdesk_core::tr_format!("补充 {} · 已处理 {} 项 · {} 个结果" , event.volumes[0].root.display(), event.scanned, self.paths.len())}
-                else{zsdesk_core::tr_format!("{} 个结果 · 索引仍在更新" , self.paths.len())}}
-            else{zsdesk_core::tr_format!("正在搜索 · {} 个结果" , self.paths.len())});
+        self.status = if let Some(error) = event.error { error }
+            else if event.finished { zsdesk_core::tr_format!("共 {total} 项 · 第 {page} 页",total=event.indexed,page=self.offset/PAGE_SIZE+1) }
+            else { zsdesk_core::tr_format!("正在搜索 · {} 个结果", self.paths.len()) };
     }
         if !self.paths.is_empty()&&report_list::selected(self.list).is_none(){report_list::select_first(self.list);}self.page_buttons();
     }
@@ -404,8 +402,22 @@ impl Panel{
     fn open_selected(&mut self,location:bool){if self.awaiting_page{return;}let Some(path)=report_list::selected(self.list).and_then(|index|self.paths.get(index)).cloned()else{return;};
         if location||path.is_dir(){let args=location_arguments(&path,location);
             match crate::runtime::enqueue_local(&self.profile,args){Ok(true)=>{let _=unsafe{PostMessageW(Some(self.hwnd),WM_CLOSE,WPARAM(0),LPARAM(0))};},Ok(false)=>self.status=zsdesk_core::i18n::text("文件窗口暂时不可用，请重试").into(),Err(error)=>self.status=zsdesk_core::tr_format!("无法打开位置：{error:#}" , error=error)}
-        }else{let result=unsafe{ShellExecuteW(Some(self.hwnd),w!("open"),PCWSTR(wide(&path.to_string_lossy()).as_ptr()),None,None,SW_SHOWNORMAL)};
-            if result.0 as isize<=32{self.status=zsdesk_core::i18n::text("无法打开文件，请检查关联程序和文件位置").into();}else{let _=unsafe{PostMessageW(Some(self.hwnd),WM_CLOSE,WPARAM(0),LPARAM(0))};}}
+        } else {
+            let opened = match zsdesk_windows::shell::try_open_program(&path, Some("open")) {
+                Some(result) => result.is_ok(),
+                None => {
+                    use std::os::windows::ffi::OsStrExt;
+                    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+                    let result = unsafe { ShellExecuteW(Some(self.hwnd), w!("open"), PCWSTR(name.as_ptr()), None, None, SW_SHOWNORMAL) };
+                    result.0 as isize > 32
+                }
+            };
+            if opened {
+                let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            } else {
+                self.status = zsdesk_core::i18n::text("无法打开文件，请检查关联程序和文件位置").into();
+            }
+        }
     }
     fn update_result(&mut self,result:Result<crate::update_check::Outcome,String>){
         use crate::update_check::Outcome;

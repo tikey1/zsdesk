@@ -237,7 +237,7 @@ impl WindowState {
             Hit::PaneHeader(index) => (self.pane_title(index==1),self.layout.pane_headers[index]),
             _ => (String::new(), LayoutRect::default()),
         };
-        self.tooltip_text = wide(&text);
+        self.tooltip_text = wide(&local_keys::tooltip(self.hover,text,&self.session.ui.local_shortcuts));
         unsafe { SendMessageW(self.tooltip, TTM_POP, None, None); }
         let info = TTTOOLINFOW { cbSize: size_of::<TTTOOLINFOW>() as u32, uFlags: TTF_SUBCLASS, hwnd: self.hwnd, uId: 1,
             rect: win_rect(rect), lpszText: PWSTR(self.tooltip_text.as_mut_ptr()), ..Default::default() };
@@ -699,9 +699,35 @@ impl WindowState {
         let mut spec=menus::sort_menu(current.map(|(c, a)| (to_key(c), a)), group);
         spec.items.push(MenuItemSpec::Separator);
         let ordinary=self.current_location().as_path().is_some()&&self.pending.is_none();
+        let saved_view = self.session.ui.saved_view_preset.clone();
+        spec.items.push(menus::entry(zsdesk_core::i18n::text("保存当前分组、查看和排序"), "save-view-preset", ordinary, false));
+        spec.items.push(menus::entry(zsdesk_core::i18n::text("应用已保存的视图组合"), "apply-view-preset", ordinary && saved_view.is_some(), false));
+        spec.items.push(menus::entry(zsdesk_core::i18n::text("设计目录（类型分组、修改日期降序、大图标）"), "design-view", ordinary, false));
         spec.items.push(menus::entry(zsdesk_core::i18n::text("计算并按总大小排序"),"folder-size-sort",ordinary,false));
         spec.items.push(menus::entry(zsdesk_core::i18n::text("文件夹大小概览…"),"folder-size-ranking",ordinary,false));
         let choice = popup(self.hwnd, &spec, anchor);
+        if choice.as_deref() == Some("save-view-preset") {
+            let layout = self.browser.as_ref().and_then(|b|unsafe { b.current_view() }.ok())
+                .and_then(|view|zsdesk_windows::shell::capture_view_layout(&view));
+            if let Some(layout)=layout {
+                match storage::update_shared_ui(&self.config_path, |ui| ui.saved_view_preset=Some(layout.clone())) {
+                    Ok(()) => self.session.ui.saved_view_preset=Some(layout),
+                    Err(error) => self.show_message(error.to_string()),
+                }
+            } else { self.show_message(zsdesk_core::i18n::text("无法读取当前视图设置").into()); }
+            return;
+        }
+        if choice.as_deref() == Some("apply-view-preset") {
+            if let (Some(layout),Some(view))=(saved_view, self.browser.as_ref().and_then(|b|unsafe { b.current_view() }.ok())) {
+                if zsdesk_windows::shell::valid_menu_layout(&layout) {
+                    zsdesk_windows::shell::restore_view_layout(&view,&layout);
+                    unsafe { self.capture_active(); }
+                    self.save();
+                    self.refresh_status();
+                }
+            }
+            return;
+        }
         if choice.as_deref()==Some("folder-size-sort"){
             if !self.session.ui.everything_folder_sizes{self.session.ui.everything_folder_sizes=true;if !self.persist_search_preferences(){return;}self.cancel_folder_sizes();}
             let result=self.browser.as_ref().map(|browser|{browser.set_view_mode(4,16)?;zsdesk_windows::shell::folder_totals::ensure_size_visible(&unsafe{browser.current_view()}?) });
@@ -719,6 +745,9 @@ impl WindowState {
         let Some(browser) = &self.browser else { return };
         let (column, ascending) = current.unwrap_or((Column::Name, true));
         let result = match choice.as_deref() {
+            Some("design-view") => browser.set_view_mode(windows::Win32::UI::Shell::FVM_ICON.0, 96)
+                .and_then(|_| browser.set_group(Some(Column::Type)))
+                .and_then(|_| browser.set_sort(Column::Modified, false)),
             Some("sort-asc") => browser.set_sort(column, true),
             Some("sort-desc") => browser.set_sort(column, false),
             Some("group-none") => browser.set_group(None),
@@ -726,12 +755,39 @@ impl WindowState {
             Some(id) => match menus::sort_key(id) { Some(key) => browser.set_sort(to_column(key), ascending), None => Ok(()) },
             None => Ok(()),
         };
+        if choice.as_deref()==Some("design-view") && result.is_ok() {
+            unsafe { self.capture_active(); }
+            self.save();
+        }
         self.shell_result(Some(result));
     }
 
     unsafe fn more_menu(&mut self) {
         let anchor = self.layout.command_rect(CommandId::More);
         let mut spec=menus::more_menu(self.view_status.selected > 0, crate::edition::NETWORK);
+        let overflow=self.layout.overflow_commands.clone();
+        if !overflow.is_empty() {
+            let selected=self.view_status.selected>0;
+            let mut entries=Vec::new();
+            for (index,&id) in overflow.iter().enumerate() {
+                let (label,enabled)=match id {
+                    CommandId::Custom(i)=>(self.custom_command_tooltip(i as usize),self.custom_command_enabled(i as usize,selected)),
+                    _=>{
+                        let enabled=match id {
+                            CommandId::Cut|CommandId::Copy|CommandId::Rename|CommandId::Delete|CommandId::Share=>selected,
+                            CommandId::ExtractHere=>selected && self.current_location().as_path().is_some(),
+                            CommandId::Paste=>zsdesk_windows::shell::file_transfer::has_paste_content(),
+                            _=>true,
+                        };
+                        (local_keys::tooltip(Hit::Command(id),id.tooltip().into(),&self.session.ui.local_shortcuts),enabled)
+                    }
+                };
+                entries.push(menus::entry(&label,&format!("overflow-{index}"),enabled,false));
+            }
+            entries.push(MenuItemSpec::Separator);
+            entries.append(&mut spec.items);
+            spec.items=entries;
+        }
         let recycle=matches!(self.current_location(),ShellLocation::Shell{parsing_name,..} if zsdesk_windows::shell::is_recycle_bin_name(parsing_name));
         if recycle{spec.items.insert(0,menus::entry(zsdesk_core::i18n::text("清空回收站…"),"empty-recycle-bin",true,false));}
         if self.session.ui.dual_pane{
@@ -743,7 +799,13 @@ impl WindowState {
         }
         spec.items.push(MenuItemSpec::Separator);
         spec.items.push(self.search_options_menu());
+        local_keys::update_menu(&mut spec,&self.session.ui.local_shortcuts);
         let choice = popup(self.hwnd, &spec, anchor);
+        if let Some(id)=choice.as_deref().and_then(|s|s.strip_prefix("overflow-"))
+            .and_then(|s|s.parse::<usize>().ok()).and_then(|i|overflow.get(i)) {
+            unsafe{self.command(*id);}
+            return;
+        }
         if let Some(id)=choice.as_deref(){if unsafe{self.apply_search_option(id)}{return;}}
         let hwnd = self.hwnd;
         match choice.as_deref() {
@@ -818,7 +880,9 @@ impl WindowState {
         let mut menu_ui=self.session.ui.clone();
         if let Ok(saved)=storage::load(&self.config_path){menu_ui.language=saved.ui.language;menu_ui.file_dialog_takeover=saved.ui.file_dialog_takeover;}
         menu_ui.navigation_auto_expand=Some(self.navigation_auto_expand());
-        menus::app_menu_with_capabilities(state, &menu_ui, crate::edition::THEMED)
+        let mut spec=menus::app_menu_with_capabilities(state, &menu_ui, crate::edition::THEMED);
+        local_keys::update_menu(&mut spec,&menu_ui.local_shortcuts);
+        spec
     }
 
     /// Applies a checkable preference from ≡ while the menu stays open.
@@ -844,7 +908,6 @@ impl WindowState {
             let _=crate::quick_search::start_if_enabled(&self.config_path);return true;
         }
         if !menus::interface_action(id) && menus::apply_interface_setting(&mut self.session.ui.clone(), id) {
-            if id=="navigation-auto-expand" {self.session.ui.navigation_auto_expand=Some(self.navigation_auto_expand());}
             self.apply_interface_choice(id);
             return true;
         }
@@ -854,6 +917,8 @@ impl WindowState {
     unsafe fn app_menu(&mut self) {
         self.sync_search_preferences();
         if let Ok(saved)=storage::load(&self.config_path){self.session.ui.tab_selection_emphasis=saved.ui.tab_selection_emphasis;self.session.ui.tab_style=saved.ui.tab_style;self.session.ui.navigation_show_libraries=saved.ui.navigation_show_libraries;self.session.ui.right_click_close_tab=saved.ui.right_click_close_tab;self.session.ui.startup_location=saved.ui.startup_location;
+            self.session.ui.confirm_close_tab=saved.ui.confirm_close_tab;
+            self.session.ui.confirm_close_window=saved.ui.confirm_close_window;
             self.session.ui.single_click_blank_up=saved.ui.single_click_blank_up;
             self.session.ui.double_click_blank_up=saved.ui.double_click_blank_up;
             self.session.ui.context_menu=saved.ui.context_menu;crate::context_preferences::publish(&self.config_path,&self.session.ui.context_menu);}
@@ -1001,7 +1066,42 @@ impl WindowState {
         let target=Target{pid:std::process::id(),key:crate::instance::property(&self.config_path)};
         let _=unsafe{EnumWindows(Some(each),LPARAM(&target as*const Target as isize))};
     }
+    pub(super) fn sync_tree_input(&mut self, ui: &zsdesk_core::model::explorer::ExplorerUi) {
+        let old = &mut self.session.ui;
+        let rebuild = old.navigation_show_network != ui.navigation_show_network
+            || old.navigation_show_recycle_bin != ui.navigation_show_recycle_bin
+            || old.navigation_expand_this_pc != ui.navigation_expand_this_pc;
+        let expand = old.navigation_auto_expand != ui.navigation_auto_expand;
+        old.navigation_show_network = ui.navigation_show_network;
+        old.navigation_show_recycle_bin = ui.navigation_show_recycle_bin;
+        old.navigation_expand_this_pc = ui.navigation_expand_this_pc;
+        old.navigation_auto_expand = ui.navigation_auto_expand;
+        old.mouse_gestures = ui.mouse_gestures;
+        old.double_click_close_tab = ui.double_click_close_tab;
+        old.close_window_on_last_tab = ui.close_window_on_last_tab;
+        if rebuild { self.rebuild_navigation_tree(); }
+        else if expand && self.pending.is_none() && !matches!(self.current_location(), ShellLocation::Search{..}) {
+            if let Some(tree) = &self.tree {
+                unsafe { tree.select_location_with_policy(self.current_location(),self.navigation_auto_expand()); }
+            }
+        }
+    }
+
     pub(super) fn apply_interface_choice(&mut self, id: &str) {
+        if matches!(id,"navigation-recycle-bin"|"navigation-network"|"navigation-auto-expand"|
+            "navigation-expand-system"|"mouse-gestures"|"double-click-close-tab"|"close-window-last-tab")
+            || id.starts_with("navigation-this-pc-") {
+            let system_expand = self.navigation_auto_expand();
+            match storage::update_shared_ui(&self.config_path, |ui| {
+                if id == "navigation-auto-expand" { ui.navigation_auto_expand.get_or_insert(system_expand); }
+                menus::apply_interface_setting(ui,id);
+                ui.clone()
+            }) {
+                Ok(ui) => { self.sync_tree_input(&ui); self.publish_input_preferences(); },
+                Err(e) => self.show_message(zsdesk_core::tr_format!("保存会话失败：{e}", e=e)),
+            }
+            return;
+        }
         if id.starts_with("navigation-libraries-") {
             match storage::update_shared_ui(&self.config_path,|ui| {
                 menus::apply_interface_setting(ui,id);
@@ -1073,9 +1173,13 @@ impl WindowState {
             }
             return;
         }
-        if matches!(id, "tab-selection-emphasis" | "right-click-close-tab") {
-            let field: fn(&mut zsdesk_core::model::explorer::ExplorerUi) -> &mut bool =
-                if id == "right-click-close-tab" { |ui| &mut ui.right_click_close_tab } else { |ui| &mut ui.tab_selection_emphasis };
+        if matches!(id, "tab-selection-emphasis" | "right-click-close-tab" | "confirm-close-tab" | "confirm-close-window") {
+            let field: fn(&mut zsdesk_core::model::explorer::ExplorerUi) -> &mut bool = match id {
+                "right-click-close-tab" => |ui| &mut ui.right_click_close_tab,
+                "confirm-close-tab" => |ui| &mut ui.confirm_close_tab,
+                "confirm-close-window" => |ui| &mut ui.confirm_close_window,
+                _ => |ui| &mut ui.tab_selection_emphasis,
+            };
             match storage::toggle_tab_preference(&self.config_path, field) {
                 Ok(enabled) => { *field(&mut self.session.ui) = enabled; self.invalidate(); self.publish_input_preferences(); },
                 Err(error)=>self.show_message(zsdesk_core::tr_format!("无法保存标签显示设置：{error:#}", error=error)),
@@ -1097,7 +1201,7 @@ impl WindowState {
         if (id.starts_with("search-backend-")||id.starts_with("search-native-")||id=="everything-folder-sizes"||id=="search-everything-clear")&&!self.persist_search_preferences(){return;}
         if id=="search-applications" && self.session.ui.search_applications {crate::application_search::warm();}
         if id=="everything-folder-sizes" {self.cancel_folder_sizes();}
-        if id=="interface-navigation" || id=="navigation-recycle-bin" || id=="navigation-network" || id.starts_with("navigation-this-pc-") {self.rebuild_navigation_tree();}
+        if id=="interface-navigation" {self.rebuild_navigation_tree();}
         self.crumbs_for=None;
         if matches!(id,"search-all-files"|"search-current-folder"|"search-switch-scope"){
             let origin=self.search_scope.as_ref().unwrap_or_else(||self.current_location());
@@ -1110,7 +1214,7 @@ impl WindowState {
         self.measure_bookmarks();self.relayout();self.position_children();
         if id=="everything-folder-sizes" {self.poll_folder_sizes();}
         if id.starts_with("search-backend-")||id.starts_with("search-native-")||id=="search-everything-clear"{self.search_backend_changed();}
-        if (id=="navigation-auto-expand" || id=="navigation-expand-system" || id=="interface-navigation") && self.pending.is_none() && self.session.ui.show_tree {
+        if id=="interface-navigation" && self.pending.is_none() && self.session.ui.show_tree {
             if let Some(tree)=&self.tree {
                 let location=self.current_location();
                 if !matches!(location,ShellLocation::Search{..}) { unsafe {tree.select_location_with_policy(location,self.navigation_auto_expand());} }
@@ -1167,7 +1271,8 @@ impl WindowState {
 
     unsafe fn tab_menu(&mut self, index: usize) {
         if index >= self.session.tabs.len() { return; }
-        let spec = menus::tab_menu(self.session.tabs.len(), index, !self.closed_tabs.is_empty(),self.session.tabs[index].locked);
+        let mut spec = menus::tab_menu(self.session.tabs.len(), index, !self.closed_tabs.is_empty(),self.session.tabs[index].locked);
+        local_keys::update_menu(&mut spec,&self.session.ui.local_shortcuts);
         match popup(self.hwnd, &spec, None).as_deref() {
             Some("new") => unsafe { self.new_default_tab() },
             Some("duplicate") => { let location = self.session.tabs[index].current().clone(); unsafe { self.new_tab(location); } }
@@ -1189,6 +1294,7 @@ impl WindowState {
         let keep = self.session.tabs[index].id;
         let old = self.session.active_tab().id;
         let closable:std::collections::HashSet<_>=self.session.closable_tab_group(index,right_only).into_iter().collect();
+        if closable.is_empty() || !self.allow_close(close_prompt::Action::Tabs(closable.len())) { return; }
         unsafe { self.capture_active(); }
         self.session.tabs.retain(|tab| {
             let remove = closable.contains(&tab.id);

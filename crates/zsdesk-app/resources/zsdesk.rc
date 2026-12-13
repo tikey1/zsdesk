@@ -1,8 +1,8 @@
 #define RT_MANIFEST 24
 101 ICON "resources\\zsdesk.ico"
 1 VERSIONINFO
-FILEVERSION 0,4,6,0
-PRODUCTVERSION 0,4,6,0
+FILEVERSION 0,4,7,0
+PRODUCTVERSION 0,4,7,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -12,8 +12,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "ZSdesk\0"
       VALUE "ProductName", "ZSdesk\0"
-      VALUE "FileVersion", "0.4.6\0"
-      VALUE "ProductVersion", "0.4.6\0"
+      VALUE "FileVersion", "0.4.7\0"
+      VALUE "ProductVersion", "0.4.7\0"
       VALUE "OriginalFilename", "ZSDesk.exe\0"
     END
   END
@@ -88,4 +88,15 @@ BEGIN
     EDITTEXT 262, 12, 32, 276, 46, 0x50A10044
     DEFPUSHBUTTON "Run", 1, 174, 88, 54, 16
     PUSHBUTTON "Cancel", 2, 234, 88, 54, 16
+END
+
+270 DIALOGEX 0, 0, 238, 82
+STYLE 0x80C808C8
+EXSTYLE 0x00000001
+CAPTION "ZSDesk"
+FONT 10, "Segoe UI"
+BEGIN
+    LTEXT "", 271, 14, 13, 210, 28, 0x00000080
+    DEFPUSHBUTTON "Cancel", 2, 160, 50, 64, 20
+    PUSHBUTTON "Close", 1, 90, 50, 64, 20
 END
