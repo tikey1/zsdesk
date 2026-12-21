@@ -20,3 +20,12 @@ pub const fn key() -> &'static str { "full" }
 pub fn name() -> &'static str {
     zsdesk_core::i18n::text("全量版")
 }
+
+// The single build has no desktop/theme channel. These functions keep the
+// upstream call sites compiling while resolving every optional module to a
+// fixed, fork-consistent value. There is no runtime module manifest.
+pub fn desktop_only() -> bool { false }
+pub fn desktop() -> bool { false }
+pub fn network() -> bool { true }
+pub fn themed() -> bool { false }
+pub const fn desktop_startup_value() -> &'static str { "ZSDesk.Desktop" }

@@ -12,9 +12,25 @@ use content::InfoRow;
 #[path="utility_buttons.rs"] mod search_buttons;
 pub(crate) use search_buttons::Buttons as DialogButtons;
 #[path="utility_search.rs"] mod search_ui;
+// Reuse native dialog IDs, default actions and tab order. Only the faces
+// come from the same ZSUI renderer as search and cleanup.
+pub(crate) fn themed_actions(parent:HWND,dark:bool,primary:i32,buttons:&[i32],checks:&[i32]){
+    if zsdesk_windows::theme::high_contrast(){return;}
+    let group=Rc::new(DialogButtons::default());
+    group.appearance(dialog_palette(dark),unsafe{GetDpiForWindow(parent)});
+    for &id in buttons.iter().chain(checks.iter()){
+        if let Ok(hwnd)=unsafe{GetDlgItem(Some(parent),id)}{
+            let face=if checks.contains(&id){-1}else if id==primary{IDOK.0}else{IDCANCEL.0};
+            let _=group.attach(hwnd,face);
+        }
+    }
+}
+pub(crate) fn dialog_surface(p:Palette)->zsui::WindowsGdiPalette{search_ui::surface(p)}
+pub(crate) fn dialog_palette(dark: bool) -> Palette { search_ui::palette(dark) }
 use search_ui::{SearchView,FIRST_FILTER,FILTERS};
 use crate::{report_list,fast_search::everything::SearchSort,quick_search::details};
 const PAGE_SIZE:u32=200;
+const FEEDBACK_GROUP:&str="1081902270";
 const HEADINGS:[&str;5]=["名称","路径","大小","修改时间","创建时间"];
 
 const RESULTS:u32=WM_APP+101;const UPDATE:u32=WM_APP+102;const DEBOUNCE:usize=1;const DEFERRED_RESULTS:usize=2;const DEFERRED_DETAILS:usize=3;const PRESENT_PAGE:usize=4;
@@ -32,8 +48,8 @@ struct Panel{hwnd:HWND,edit:HWND,list:HWND,action:HWND,close:HWND,font:HFONT,tit
 impl Drop for Panel{fn drop(&mut self){self.reply.alive.store(false,Ordering::Release);if let Some(engine)=&self.engine{engine.cancel();}
     unsafe{let _=DeleteObject(self.font.into());let _=DeleteObject(self.title_font.into());let _=DeleteObject(self.brush.into());let _=DeleteObject(self.input_brush.into());}}}
 fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
-fn rgb(c:zsdesk_ui::theme::Color)->COLORREF{COLORREF(u32::from(c.r)|(u32::from(c.g)<<8)|(u32::from(c.b)<<16))}
-fn composite(fg:zsdesk_ui::theme::Color,bg:zsdesk_ui::theme::Color)->COLORREF{
+pub(crate) fn rgb(c:zsdesk_ui::theme::Color)->COLORREF{COLORREF(u32::from(c.r)|(u32::from(c.g)<<8)|(u32::from(c.b)<<16))}
+pub(crate) fn composite(fg:zsdesk_ui::theme::Color,bg:zsdesk_ui::theme::Color)->COLORREF{
     let mix=|a:u8,b:u8|(u32::from(a)*u32::from(fg.a)+u32::from(b)*(255-u32::from(fg.a))+127)/255;
     COLORREF(mix(fg.r,bg.r)|(mix(fg.g,bg.g)<<8)|(mix(fg.b,bg.b)<<16))
 }
@@ -127,7 +143,7 @@ fn show(owner:HWND,profile:&Path,kind:Kind,body:String)->Result<HWND>{
     let mut info=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>()as u32,..Default::default()};unsafe{GetMonitorInfoW(monitor,&mut info)}.ok()?;
     let scale=|n:i32|n*ui.interface_dpi(unsafe{GetDpiForWindow(hwnd)})as i32/96;
     let width=scale(match kind{Kind::About=>560,Kind::Shortcuts=>800,Kind::Search=>960}).min(info.rcWork.right-info.rcWork.left);
-    let height=scale(match kind{Kind::About=>376,Kind::Shortcuts=>640,Kind::Search=>540}).min(info.rcWork.bottom-info.rcWork.top);
+    let height=scale(match kind{Kind::About=>406,Kind::Shortcuts=>640,Kind::Search=>540}).min(info.rcWork.bottom-info.rcWork.top);
     unsafe{SetWindowPos(hwnd,None,info.rcWork.left+(info.rcWork.right-info.rcWork.left-width)/2,info.rcWork.top+(info.rcWork.bottom-info.rcWork.top-height)/3,width,height,SWP_NOZORDER|SWP_NOACTIVATE)?;}
     if kind==Kind::Search{state.borrow_mut().warm_search(&ui);SEARCH.with(|slot|slot.set(hwnd.0 as isize));}
     let activate=true;
@@ -160,6 +176,9 @@ impl Panel{
         let hwnd=unsafe{CreateWindowExW(WINDOW_EX_STYLE::default(),class,PCWSTR(wide(label).as_ptr()),WS_CHILD|WS_VISIBLE|style,0,0,0,0,Some(self.hwnd),Some(HMENU(id as*mut _)),None,None)}?;
         unsafe{SendMessageW(hwnd,WM_SETFONT,Some(WPARAM(self.font.0 as usize)),Some(LPARAM(0)));SetWindowSubclass(hwnd,Some(control_proc),1,self.hwnd.0 as usize).ok()?;}
         if self.kind==Kind::Search && search_buttons::owns(id as i32){self.search_view.buttons.attach(hwnd,id as i32)?;}
+        else if self.kind!=Kind::Search && matches!(id,12|13|14|15){
+            self.search_view.buttons.attach(hwnd,if id==15{-1}else if id==12&&self.kind==Kind::About{IDOK.0}else{IDCANCEL.0})?;
+        }
         Ok(hwnd)
     }
     fn init(&mut self)->Result<()>{
@@ -371,7 +390,7 @@ impl Panel{
             if !background.is_invalid(){let old=std::mem::replace(&mut self.brush,background);let _=DeleteObject(old.into());}
             if !input.is_invalid(){let old=std::mem::replace(&mut self.input_brush,input);let _=DeleteObject(old.into());}
         }
-        self.style_list();
+        if self.kind==Kind::Search{self.style_list();}else{zsdesk_windows::theme::theme_control(self.edit,dark);}
         true
     }
     fn style_list(&self){self.search_view.table.theme(self.palette);zsdesk_windows::theme::theme_control(self.list,self.palette.mode==Mode::Dark);
@@ -487,7 +506,7 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
     };
     match msg{
         crate::language::CHANGED=>state.refresh_language(),
-        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_APP_SEARCH_COLORS if state.kind==Kind::Search => {
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_APP_SEARCH_COLORS => {
             if let Ok(session) = crate::storage::load(&state.profile) {
                 let dark = match session.ui.appearance.color_scheme {
                     zsdesk_core::model::explorer::ColorScheme::Dark => true,
@@ -610,16 +629,6 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
         }
         WM_DRAWITEM if lp.0!=0=>{let item=unsafe{&*(lp.0 as*const DRAWITEMSTRUCT)};
             if item.CtlID==10&&state.kind!=Kind::Search{state.paint_info(item.hDC,item.rcItem);return LRESULT(1);}
-            if matches!(item.CtlID,12|13|14){let r=item.rcItem;let color=if item.itemState.0&ODS_SELECTED.0!=0{composite(state.palette.pressed,state.palette.layer)}else{rgb(state.palette.input_focused)};
-                let primary=item.CtlID==12&&state.kind==Kind::About;let color=if primary{rgb(state.palette.accent)}else{color};
-                unsafe{FillRect(item.hDC,&r,state.brush);}
-                let brush=unsafe{CreateSolidBrush(color)};let pen=unsafe{CreatePen(PS_SOLID,1,composite(state.palette.divider,state.palette.input_focused))};let old_brush=unsafe{SelectObject(item.hDC,brush.into())};let old_pen=unsafe{SelectObject(item.hDC,pen.into())};
-                unsafe{RoundRect(item.hDC,r.left,r.top,r.right-1,r.bottom-1,state.s(8),state.s(8));SelectObject(item.hDC,old_brush);SelectObject(item.hDC,old_pen);DeleteObject(brush.into());DeleteObject(pen.into());}
-                aligned_text(item.hDC,&text(item.hwndItem),RECT{left:r.left+state.s(8),right:r.right-state.s(8),..r},state.font,
-                    if primary{rgb(state.palette.accent_text)}else{composite(if item.itemState.0&ODS_DISABLED.0!=0{state.palette.text_disabled}else{state.palette.text},state.palette.input_focused)},if state.kind==Kind::About{DT_CENTER}else{DT_LEFT});
-                if item.itemState.0&ODS_FOCUS.0!=0{let focus=RECT{left:r.left+3,top:r.top+3,right:r.right-4,bottom:r.bottom-4};let _=unsafe{DrawFocusRect(item.hDC,&focus)};}
-                return LRESULT(1);
-            }
         },
         WM_COMMAND=>{let id=wp.0&0xffff;let event=(wp.0>>16)as u32;
             if state.kind==Kind::Search&&event==BN_CLICKED&&(FIRST_FILTER as usize..FIRST_FILTER as usize+FILTERS.len()).contains(&id){

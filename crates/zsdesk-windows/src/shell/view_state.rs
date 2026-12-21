@@ -82,6 +82,45 @@ pub fn restore_view_layout(shell:&IShellView,state:&ShellViewState) {
 
 impl ExplorerBrowserHost {
     /// Visible columns of the current view and the DPI of their widths.
+    /// Measure displayed names only after navigation has settled. Bound work
+    /// for large folders and leave room for the other visible detail columns.
+    pub fn fit_name_column(&self,font:windows::Win32::Graphics::Gdi::HFONT){
+        use windows::Win32::{Foundation::{RECT,SIZE},Graphics::Gdi::*,
+            UI::{Shell::{IShellItem,SIGDN_NORMALDISPLAY,SVGIO_ALLVIEW,FVM_DETAILS},WindowsAndMessaging::GetClientRect}};
+        if !self.view_mode().is_some_and(|(mode,_)|mode==FVM_DETAILS.0){return;}
+        let Ok(shell)=(unsafe{self.current_view()})else{return;};
+        let (Ok(view),Ok(manager),Ok(hwnd))=(shell.cast::<IFolderView2>(),shell.cast::<IColumnManager>(),unsafe{shell.GetWindow()})else{return;};
+        let key=super::commands::PKEY_NAME;
+        if !visible_column_keys(&manager).is_some_and(|keys|keys.contains(&key)){return;}
+        let Some(mut info)=column_info(&manager,&key)else{return;};
+        let mut rect=RECT::default();
+        if unsafe{GetClientRect(hwnd,&mut rect)}.is_err() || rect.right<80{return;}
+        let count=unsafe{view.ItemCount(SVGIO_ALLVIEW)}.unwrap_or(0);
+        if count<=0{return;}
+        let dpi=view_dpi(&shell);
+        let dc=unsafe{GetDC(Some(hwnd))};
+        if dc.is_invalid(){return;}
+        let old=unsafe{SelectObject(dc,font.into())};
+        let mut longest=0;
+        let started=std::time::Instant::now();
+        for i in 0..count.min(256){
+            if i>0 && started.elapsed().as_millis()>25{break;}
+            let Ok(item)=(unsafe{view.GetItem::<IShellItem>(i)})else{continue;};
+            let Ok(text)=(unsafe{item.GetDisplayName(SIGDN_NORMALDISPLAY)})else{continue;};
+            let mut size=SIZE::default();
+            unsafe{
+                if GetTextExtentPoint32W(dc,text.as_wide(),&mut size).as_bool(){longest=longest.max(size.cx);}
+                CoTaskMemFree(Some(text.0.cast()));
+            }
+        }
+        unsafe{if !old.is_invalid(){SelectObject(dc,old);}ReleaseDC(Some(hwnd),dc);}
+        if longest<=0{return;}
+        let width=fitted_name_width(longest as u32,rect.right as u32,dpi);
+        if info.uWidth.abs_diff(width)>2{
+            info.uWidth=width;
+            let _=unsafe{manager.SetColumnInfo(&key,&info)};
+        }
+    }
     pub fn current_columns(&self)->Option<(Vec<ViewColumn>,u32)> {
         let shell=unsafe {self.current_view()}.ok()?;
         let captured=capture_columns(&shell);
@@ -128,6 +167,42 @@ impl ExplorerBrowserHost {
     pub fn select_child(&self, name:&std::ffi::OsStr) -> windows::core::Result<()> {
         self.select_children(&[name.to_os_string()])
     }
+    /// Selection can survive a late sort or column resize while the focused
+    /// row scrolls off screen. None means this provider cannot report rows.
+    pub fn focused_selection_visible(&self)->Option<bool>{
+        let shell=unsafe{self.current_view()}.ok()?;
+        let view:IFolderView2=shell.cast().ok()?;
+        let mut index=-1;
+        let status=unsafe{(view.vtable().base__.GetFocusedItem)(view.as_raw(),&mut index)};
+        if status.is_err(){return None;}
+        if status!=HRESULT(0)||index<0{return Some(false);}
+        let pidl=unsafe{view.Item(index)}.ok()?;
+        if pidl.is_null(){return None;}
+        let state=unsafe{view.GetSelectionState(pidl)};
+        unsafe{CoTaskMemFree(Some(pidl.cast()))};
+        if state.ok()?&SVSI_SELECT.0 as u32==0{return Some(false);}
+        // Some DefView versions return E_FAIL at either end of the visible
+        // range. Ask from the other direction before declaring it unknown.
+        let probe=|start:i32,back:bool|{
+            let mut visible=-1;
+            let status=unsafe{(view.vtable().GetVisibleItem)(view.as_raw(),start,back.into(),&mut visible)};
+            (status,visible)
+        };
+        let (forward,next)=probe(index-1,false);
+        if forward==HRESULT(0)&&next==index{return Some(true);}
+        let (back,previous)=probe(index.saturating_add(1),true);
+        if back==HRESULT(0)&&previous==index{return Some(true);}
+        if forward==HRESULT(0)||back==HRESULT(0){return Some(false);}
+        // DirectUI returns E_FAIL when the starting row is not on screen,
+        // including a boundary just outside the viewport. A one-row list
+        // has no neighbours and providers returning E_NOTIMPL remain unknown.
+        let unavailable=windows::Win32::Foundation::E_FAIL;
+        if forward==unavailable && back==unavailable &&
+            unsafe{view.ItemCount(windows::Win32::UI::Shell::SVGIO_ALLVIEW)}.is_ok_and(|n|n>1) {
+            return Some(false);
+        }
+        None
+    }
     /// Start editing the exact newly created item only after it is materialized.
     pub fn rename_child(&self, name:&std::ffi::OsStr) -> windows::core::Result<()> {
         self.select_child(name)?;
@@ -148,6 +223,11 @@ impl ExplorerBrowserHost {
         let mut mode=FOLDERVIEWMODE(0);let mut icon=0;
         unsafe { view.GetViewModeAndIconSize(&mut mode,&mut icon).ok()?; }
         Some((mode.0,icon))
+    }
+    /// Recheck once after the last folder template and saved layout have settled.
+    pub fn settle_column_header(&self) -> windows::core::Result<()> {
+        let folder: IFolderView2 = unsafe { self.current_view()?.cast()? };
+        sync_column_header(&folder)
     }
     pub fn set_view_mode(&self, mode:i32, icon:i32) -> windows::core::Result<()> {
         let view: IFolderView2 = unsafe { self.current_view()?.cast()? };
@@ -247,6 +327,18 @@ fn decode_key(key:&ViewPropertyKey)->Option<PROPERTYKEY> {
 }
 fn view_dpi(shell:&IShellView)->u32 {
     unsafe {shell.GetWindow()}.ok().map(|window|unsafe {GetDpiForWindow(window)}).filter(|dpi|*dpi>0).unwrap_or(96)
+}
+fn fitted_name_width(text:u32,client:u32,dpi:u32)->u32{
+    let dip=|value:u32|value*dpi.clamp(96,768)/96;
+    let max=(client.saturating_mul(2)/3).max(dip(96)).min(client).max(1);
+    text.saturating_add(dip(46)).clamp(dip(128).min(max),max)
+}
+#[test]
+fn automatic_width_is_dpi_aware_and_leaves_space_for_details(){
+    assert_eq!(fitted_name_width(24,900,96),128);
+    assert_eq!(fitted_name_width(24,1800,192),256);
+    assert_eq!(fitted_name_width(4500,900,96),600);
+    assert_eq!(fitted_name_width(160,900,96),206);
 }
 fn scaled_column_width(width:u32,source_dpi:u32,target_dpi:u32)->Option<u32> {
     if !(1..=MAX_COLUMN_WIDTH).contains(&width) || !(48..=960).contains(&target_dpi) {return None;}

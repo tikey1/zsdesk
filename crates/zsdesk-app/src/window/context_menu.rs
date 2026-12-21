@@ -7,6 +7,8 @@ use crate::context_menu_process::{AsyncClient as Client,Mode as WorkerMode};
 
 pub(super) const TIMER:usize=19;
 pub(super) const PREWARM_TIMER:usize=0x5a71;
+#[path="context_click.rs"]
+pub(super) mod click;
 pub(super) fn schedule_prewarm(owner:HWND){
     if crate::context_menu_process::prewarm::needed(){
         unsafe{SetTimer(Some(owner),PREWARM_TIMER,crate::context_menu_process::prewarm::SETTLE_MS,None);}
@@ -153,13 +155,14 @@ pub(super) fn install(){
     menu::set_diagnostic_delegate(Some(|phase,status|super::diagnostics::record("context-menu",phase,Some(status.0))));
 }
 #[cfg(test)]pub(super) fn active_pid(owner:HWND)->Option<u32>{ACTIVE.with(|active|active.borrow().get(&(owner.0 as isize)).and_then(|session|session.client.pid()))}
-#[cfg(test)]pub(super) fn request_active(owner:HWND)->bool{ACTIVE.with(|active|active.borrow().contains_key(&(owner.0 as isize)))}
+pub(super) fn request_active(owner:HWND)->bool{ACTIVE.with(|active|active.try_borrow().map_or(true,|pending|pending.contains_key(&(owner.0 as isize))))}
 #[cfg(test)]pub(super) fn selected_identities(view:&IShellView)->windows::core::Result<Vec<Vec<u8>>>{snapshot(view)}
 fn background_pidl(view:&IShellView)->windows::core::Result<Vec<u8>>{
     let folder:IFolderView2=view.cast()?;let persistent:IPersistFolder2=unsafe{folder.GetFolder()?};
     let value=unsafe{persistent.GetCurFolder()?};let bytes=zsdesk_windows::shell::pidl::pidl_bytes(value);unsafe{CoTaskMemFree(Some(value.cast()));}Ok(bytes)
 }
 pub(super) fn close(owner:HWND){
+    click::clear(owner);
     let value=NEXT.with(|next|{let value=next.get();next.set(value.wrapping_add(1).max(1));value});
     GENERATIONS.with(|generations|{generations.borrow_mut().insert(owner.0 as isize,value);});
     ACTIVE.with(|active|{active.borrow_mut().remove(&(owner.0 as isize));});let _=unsafe{KillTimer(Some(owner),TIMER)};
@@ -169,7 +172,16 @@ pub(super) fn show(window:HWND,view:&IShellView,_source_window:HWND,position:LPA
     let owner=root(window);
     let source=source(owner,window).ok_or_else(||failure(zsdesk_core::i18n::text("文件视图正在切换，请稍后重试")))?;
     let identity=super::pane_input::identity(owner,source).ok_or_else(||failure(zsdesk_core::i18n::text("文件视图已切换，请重新打开菜单")))?;
-    start(owner,window,view,identity,menu::context_menu_point(view,position)?,false,false,position.0==-1,target==menu::ViewMenuTarget::Background,None)
+    click::clear(owner);
+    let point = menu::context_menu_point(view, position)?;
+    let result = start(owner,window,view,identity,point,false,false,position.0==-1,target==menu::ViewMenuTarget::Background,None);
+    if target == menu::ViewMenuTarget::Selection && position.0 != -1
+        && result.as_ref().is_err_and(|error| error.code() == menu::SELECTION_PENDING)
+        && click::retry(owner, window, identity, point)
+    {
+        return Ok(());
+    }
+    result
 }
 pub(super) fn show_new(owner:HWND,view:&IShellView,identity:super::pane_input::Identity,point:POINT,preferences:SourcePreferences)->windows::core::Result<()>{
     start(owner,unsafe{view.GetWindow()?},view,identity,point,true,false,false,true,Some(preferences))
@@ -214,11 +226,29 @@ fn start(owner:HWND,window:HWND,view:&IShellView,identity:super::pane_input::Ide
     // and before any command is authorized. Frozen targets alone are not proof
     // that the visible selection still agrees with the command.
     let folder=file_transfer::folder_path(view).ok();
-    let options=if let Some((_,options))=&captured{options.clone()}else{
+    let mut options=if let Some((_,options))=&captured{options.clone()}else{
         let pointer=unsafe{GetWindowLongPtrW(owner,GWLP_USERDATA)}as*const Slot;
         let profile=if pointer.is_null(){None}else{unsafe{&*pointer}.try_borrow().ok().and_then(|slot|slot.as_ref().map(|state|state.config_path.clone()))};
         profile.as_deref().and_then(crate::context_preferences::current).map(|settings|crate::context_preferences::native(&settings)).unwrap_or_else(menu::context_menu_options)
     };
+    if !new && !catalog && pidls.len()==1 {
+        let ptr=unsafe{GetWindowLongPtrW(owner,GWLP_USERDATA)}as*const Slot;
+        if !ptr.is_null(){
+            if let Ok(slot)=unsafe{&*ptr}.try_borrow(){
+                if let Some(state)=slot.as_ref().filter(|s|s.picker.is_none()){
+                    let ui=&state.session.ui;
+                    options.mark_color=ui.folder_color_marks;
+                    if ui.folder_pin_bar {
+                        if let Ok(paths)=file_transfer::paths_from_pidls(&pidls){
+                            if let [path]=paths.as_slice(){
+                                options.pin_folder=Some(ui.pinned_folders.iter().any(|p|crate::explorer_forwarder::same_path(p,path)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut mode=if catalog{WorkerMode::CatalogSelection}else{WorkerMode::More};
     let targets=if pidls.is_empty(){mode=if new{WorkerMode::New}else if catalog{WorkerMode::CatalogBackground}else{WorkerMode::Background};background.clone().into_iter().collect()}else{pidls.clone()};
     let layout=if pidls.is_empty(){zsdesk_windows::shell::capture_background_layout(view)}else{None};
@@ -227,7 +257,7 @@ fn start(owner:HWND,window:HWND,view:&IShellView,identity:super::pane_input::Ide
         .ok_or_else(||failure(zsdesk_core::i18n::text("菜单源视图已改变")))?;
     let view_context=crate::context_menu_process::MenuViewContext{folder:Some(source_folder),results,keyboard,
         f10:keyboard&&unsafe{GetKeyState(VK_F10.0 as i32)}<0};
-    let file_actions=!new&&!catalog&&if pidls.is_empty(){file_transfer::filesystem_folder_path(view).ok().flatten().is_some()}else{true};
+    let file_actions=!catalog&&if pidls.is_empty(){file_transfer::filesystem_folder_path(view).ok().flatten().is_some()}else{true};
     let client=Client::spawn_with_context(owner,point,targets,folder.clone(),options,MenuInterceptions{rename:true,open:true,file_actions},mode,extended,layout,Some(view_context))
         .map_err(|error|failure(&zsdesk_core::tr_format!("无法启动系统菜单：{error:#}", error=error)))?;
     if !current(owner,generation){return Ok(());}
@@ -295,7 +325,7 @@ pub(super) fn poll(owner:HWND){
     let created=session.client.take_created();
     let catalog=session.client.take_catalog();
     let created_any=!created.is_empty();
-    let valid=if layout.is_some()||matches!(&result,Some(Ok(MenuOutcome::Rename|MenuOutcome::Open|MenuOutcome::Explore|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::PinInExplorer|MenuOutcome::ChooseApplication|MenuOutcome::Share|MenuOutcome::Delete{..}))){
+    let valid=if layout.is_some()||matches!(&result,Some(Ok(MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::Rename|MenuOutcome::Open|MenuOutcome::Explore|MenuOutcome::RevealResult|MenuOutcome::NewFolder|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::PinInExplorer|MenuOutcome::PinTaskbar|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::ChooseApplication|MenuOutcome::Share|MenuOutcome::Delete{..}))){
         same_selection(&session.view,&session.pidls,&session.folder,&session.background,session.input.as_ref())
             &&current(owner,generation)&&live_source(owner,window,identity)
     }else{true};
@@ -305,6 +335,7 @@ pub(super) fn poll(owner:HWND){
         // and originating pane, not the selection that existed before creation.
         if created_any && session.invocation_authorized && current(owner,generation) && live_source(owner,window,identity)
             && session.input.as_ref().is_none_or(|input| !input.changed()) {
+            file_transfer::note_edit(window);
             for item in created {
                 if item.path.parent().zip(session.folder.as_deref()).is_some_and(|(a,b)|crate::explorer_forwarder::same_path(a,b)) {
                     super::pane_input::post(owner,identity,super::pane_input::Intent::CreatedItem(item));
@@ -320,10 +351,39 @@ pub(super) fn poll(owner:HWND){
             }
             ACTIVE.with(|active|{active.borrow_mut().insert(owner.0 as isize,session);});
         },
-        Some(Ok(MenuOutcome::PinInExplorer)) if valid=>{
+        Some(Ok(MenuOutcome::QuickAccessChanged)) => {
+            super::post(owner, zsdesk_windows::shell::WM_QUICK_ACCESS_CHANGED, 0, 0);
+            super::pane_input::post(owner, identity, super::pane_input::Intent::Action(Command::Refresh.id() as usize));
+        }
+        Some(Ok(MenuOutcome::RevealResult)) if valid && session.pidls.len() == 1 => {
+            let path = file_transfer::paths_from_pidls(&session.pidls).ok().and_then(|mut paths| paths.pop());
+            if let Some(path) = path {
+                if !super::pane_input::post(owner, identity, super::pane_input::Intent::RevealResult(path)) {
+                    menu::report_failure(window, HRESULT(0x800700aau32 as i32));
+                }
+            } else {
+                menu::report_failure(window, HRESULT(0x80070490u32 as i32));
+            }
+        }
+        Some(Ok(MenuOutcome::NewFolder)) if valid && session.pidls.is_empty() && session.folder.is_some() => {
+            // The owning view receives IFileOperation's exact destination and
+            // can select it even after the isolated menu process has exited.
+            super::pane_input::post(owner, identity, super::pane_input::Intent::Action(Command::NewFolder.id() as usize));
+        }
+        Some(Ok(action @ (MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor))) if valid=>{
+            if let Some(path)=selected_paste_destination(&session.pidls){
+                super::pane_input::post(owner,identity,super::pane_input::Intent::MarkFolder(path,action==MenuOutcome::ToggleFolderPin));
+            }
+        }
+        Some(Ok(action @ (MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere))) if valid&&session.pidls.len()==1=>{
+            if let Some(path)=selected_paste_destination(&session.pidls){
+                super::pane_input::post(owner,identity,super::pane_input::Intent::OpenExplicit{path,new_window:action==MenuOutcome::NewWindowHere});
+            }
+        }
+        Some(Ok(action @ (MenuOutcome::PinInExplorer|MenuOutcome::PinTaskbar))) if valid=>{
             let owner_id=owner.0 as isize;
-            let result=crate::explorer_forwarder::show_start_pin_target(&session.pidls,move|result|{
-                let text=result.map_or_else(|e|e.to_string(),|()|zsdesk_core::i18n::text("请在系统资源管理器中右键所选文件夹，确认开始菜单固定操作。").to_owned());
+            let result=crate::explorer_forwarder::pin_target(&session.pidls,action==MenuOutcome::PinTaskbar,move|result|{
+                let text=result.unwrap_or_else(|e|format!("固定未完成：{e:#}"));
                 super::pane_input::post(HWND(owner_id as *mut _),identity,super::pane_input::Intent::TransferMessage(text));
             });
             if let Err(e)=result{super::pane_input::post(owner,identity,super::pane_input::Intent::TransferMessage(e.to_string()));}
@@ -383,6 +443,19 @@ pub(super) fn poll(owner:HWND){
             }else{menu::report_failure(owner,HRESULT(0x80070490u32 as i32));}
         },
         Some(Ok(MenuOutcome::Open|MenuOutcome::Explore)) if valid=>{
+            if let [id] = session.pidls.as_slice() {
+                let path = file_transfer::paths_from_pidls(std::slice::from_ref(id)).ok().and_then(|mut v| v.pop());
+                if let Some(path) = path {
+                    if let Some(folder) = zsdesk_windows::shell::shortcut_folder(&path) {
+                        super::pane_input::post(owner, identity, super::pane_input::Intent::NavigateFolder(folder));
+                        return;
+                    }
+                    if let Some(result) = zsdesk_windows::shell::try_open_program(&path, Some("open")) {
+                        if let Err(error) = result { menu::report_failure(window, error.code()); }
+                        return;
+                    }
+                }
+            }
             if !open_folder(owner,identity,&session.pidls){
                 let mut point=POINT::default();let _=unsafe{GetCursorPos(&mut point)};
                 if let Ok(client)=Client::spawn(owner,point,session.pidls.clone(),session.folder.clone(),menu::context_menu_options(),MenuInterceptions::default(),WorkerMode::Open){

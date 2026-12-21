@@ -11,7 +11,13 @@
 **工作仓库 = 用户自己的 fork `tikey1/zsdesk`（public，默认分支 main）。**
 
 ## 当前阶段
-**2026-12-12 同步上游 v0.4.7（`498a75f`，8 提交 / 62 文件 / +2,594-850）本地合并完成，CI 判读待定。**
+**2026-12-21 同步上游 v0.5.1（`4b63704`，tag v0.5.1，历次最大同步：145 文件 / +24,492-1,092，跨 v0.4.8–v0.5.1 四版本）本地合并完成，CI 判读待定。**
+- 用户拍板三项：① 一次合并 + 彻底清理；② 纳入空间清理子系统并修复；③ 版本升 0.5.1。
+- 合并动作：`git merge --no-ff --no-commit upstream/main`；20 处内容冲突 + 5 个 modify/delete（桌面文件全删）逐项裁决；edition.rs 取 fork 语义并补函数 API（desktop()/desktop_only() 恒 false、network() 恒 true、themed() 恒 false，无 zsdesk-modules.ini）；静默桌面引用重接 `shell/folder_services.rs`；`--cleanup` 分支保留（空间清理入口）。
+- fork 三条契约保持：桌面格子物理删除、Everything 不强制集成、动态 CRT（`/MD`，禁 `target-feature=+crt-static`，Gate S7 / REDIST 不变）；版本升 0.5.1（workspace / 5 crate lock / zsdesk.rc），coreui 仍 0.1.0；Cargo.lock 整取上游并回填 coreui 块，zsui-revision 更新为 `9631f077`。
+- 本机无 cargo/rustc：仅静态复核，**未经编译，以 CI 为准**；合并未提交前不预写「CI 全绿」。
+
+**历史阶段 — 2026-12-12 同步上游 v0.4.7（`498a75f`，8 提交 / 62 文件 / +2,594-850）本地合并完成，CI 判读待定。**
 - 用户拍板两项：① `try_open_program` 采用**纯本地移植**（`ShellExecuteW`，不依赖已删除的桌面 Shell 视图）；② 版本号同步升 **0.4.7**。
 - 合并动作：`git merge --no-ff --no-commit upstream/main`；`app.rs` 取 fork 全文（同时清掉无冲突自动并入的 `edition::DESKTOP` 守卫）；物理删除 14 个桌面文件及上游新增 `program_launch.rs` / `launch_ownership_tests.rs`；`try_open_program` 落在 `shell/folder_services.rs`，`shell/mod.rs` 改从 folder_services 重导出。
 - fork 三条契约保持：桌面格子物理删除、Everything 不强制集成、动态 CRT（`/MD`，禁 `target-feature=+crt-static`，Gate S7 / REDIST 不变）；文件夹侧改动全量保留；`crates/zsdesk-coreui` 的 workspace member 与 lock 中 `zsdesk-coreui 0.1.0` 保持不动。

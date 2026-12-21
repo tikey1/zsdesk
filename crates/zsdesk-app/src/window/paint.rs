@@ -62,21 +62,12 @@ impl WindowState {
         })
     }
 
-    fn bookmark_category_icon(&mut self) -> Option<ID2D1Bitmap> {
-        let px = self.s(ICON_DIP);
-        self.cached_icon(format!("category:{px}"), |gfx| {
-            let index = icons::icon_index_for_name("folder", true)?;
-            let icon = icons::OwnedIcon(icons::system_icon(index, px)?);
-            gfx.white_folder_icon(icon.0)
-        })
-    }
-
     fn cached_icon(&mut self, key: String, load: impl FnOnce(&Gfx) -> Option<IWICBitmapSource>) -> Option<ID2D1Bitmap> {
         let gfx = self.gfx.as_ref()?;
         let generation = gfx.generation();
         if !self.icons.contains_key(&key) {
             let wic = load(gfx);
-            if self.icons.len() > 256 { self.icons.clear(); }
+            if self.icons.len() >= 128 { self.icons.clear(); }
             self.icons.insert(key.clone(), IconEntry { wic, bitmap: None });
         }
         let entry = self.icons.get_mut(&key)?;
@@ -91,7 +82,9 @@ impl WindowState {
 
     pub(super) fn release_idle_graphics(&mut self) {
         self.surface=None;
-        for icon in self.icons.values_mut(){icon.bitmap=None;}
+        // Release decoded WIC icon sources for folders no longer shown as well.
+        if self.icons.len()>48 {self.icons=HashMap::new();}
+        else {for icon in self.icons.values_mut(){icon.bitmap=None;}}
         if let Some(gfx)=&self.gfx{gfx.release_device_resources();}
     }
 
@@ -123,7 +116,7 @@ impl WindowState {
         let bookmark_icons:Vec<_>=if damaged(self.layout.bookmarks_row){
             (0..self.layout.bookmarks.len()).map(|i|{
                 let index=self.bookmark_index(i)?;let b=&self.session.bookmarks[index];
-                if b.is_folder { return self.bookmark_category_icon(); }
+                if b.is_folder || b.category_color!=zsdesk_core::model::explorer::BookmarkColor::Yellow {return None;}
                 let location=b.target.clone();
                 self.icon_for(&location)
             }).collect()
@@ -137,7 +130,7 @@ impl WindowState {
                 let l=&self.layout;
                 let result=gfx.draw_band(surface,top,|cv|{
                     if touches(l.strip)||touches(l.tab_panel)||touches(l.tab_splitter){self.paint_strip(cv,&tab_icons);}
-                    paint_navigation_band(cv, l, top, top + band_height, c(self.palette.layer), crate::edition::THEMED && self.mica);
+                    paint_navigation_band(cv, l, top, top + band_height, c(self.palette.layer), crate::edition::themed() && self.mica);
                     if touches(l.nav_row){self.paint_nav(cv,address_icon.as_ref());}
                     if touches(l.command_row)||touches(l.command_toggle){self.paint_commands(cv);}
                     if touches(l.search_panel.card){self.paint_search_panel(cv);}
@@ -221,14 +214,15 @@ impl WindowState {
                 }
             }
             let icon_size = self.sf(ICON_DIP as f32);
-            let icon_rect = RectF::new(r.x + self.sf(if self.layout.vertical_tabs{12.0}else{8.0}), r.y + (r.h - icon_size) / 2.0, icon_size, icon_size);
+            let dense = self.layout.vertical_tabs && self.session.ui.dense_side_tabs;
+            let icon_rect = RectF::new(r.x + self.sf(if dense{3.0}else if self.layout.vertical_tabs{12.0}else{8.0}), r.y + (r.h - icon_size) / 2.0, icon_size, icon_size);
             let show_close = slot.show_close || hovered;
             if self.session.tabs[slot.index].locked&&!show_close{cv.glyph("\u{E72E}",icon_rect,self.sf(14.0),text);}
             else if let Some(Some(bitmap)) = icons.get(n) { cv.image(bitmap, pixel_aligned_icon(icon_rect), 1.0); }
             else { cv.glyph(if matches!(self.session.tabs[slot.index].current(),ShellLocation::Search{..}){glyph::SEARCH}else{glyph::FOLDER}, icon_rect, self.sf(14.0), text); }
             let title_right = if show_close { slot.close.x as f32 - self.sf(2.0) } else { r.right() - self.sf(10.0) };
             let title = self.session.tabs[slot.index].current().title();
-            let title_x = icon_rect.right() + self.sf(if self.layout.vertical_tabs{8.0}else{5.0});
+            let title_x = icon_rect.right() + self.sf(if dense{3.0}else if self.layout.vertical_tabs{8.0}else{5.0});
             cv.text(&title, RectF::new(title_x, r.y, (title_right - title_x).max(0.0), r.h), &self.ui_style().weight(appearance.weight), text);
             if show_close {
                 let close = rf(slot.close);
@@ -285,20 +279,46 @@ impl WindowState {
         }
     }
 
+    // Route native View commands to the existing Direct2D band. This keeps
+    // the Explorer host, drag regions, accessibility and command IDs intact.
+    fn zs_action(&self,cv:&Canvas,r:RectF,label:Option<&str>,icon:zsui::ZsIcon,enabled:bool,color:Color){
+        use zsui::{View,ViewLayoutCx,ViewPaintCx,NativeDrawCommand};
+        let dpi=zsui::Dpi::new(self.interface_dpi() as f32);
+        let mut control=match label{
+            Some(t)=>zsui::toolbar_button::<()>(t,icon),
+            None=>zsui::icon_button::<()>("",icon),
+        }.enabled(enabled);
+        let area=zsui::Rect{x:r.x.round() as i32,y:r.y.round() as i32,width:r.w.round() as i32,height:r.h.round() as i32};
+        control.layout(&mut ViewLayoutCx::new(area,dpi));
+        let mut paint=ViewPaintCx::new(dpi);control.paint(&mut paint);
+        let rect=|v:zsui::Rect|RectF::new(v.x as f32,v.y as f32,v.width as f32,v.height as f32);
+        cv.push_clip(r);
+        for cmd in paint.into_plan().commands{
+            match cmd{
+                NativeDrawCommand::Icon(i)=>cv.glyph(i.icon.windows_fluent_glyph(),rect(i.bounds),self.sf(15.).min(i.bounds.height as f32),color),
+                NativeDrawCommand::Text(t) if !t.text.is_empty()=>{
+                    let v=rect(t.bounds);
+                    cv.text(&t.text,RectF::new(v.x,r.y,(r.right()-v.x).max(0.),r.h),&self.ui_style(),color);
+                }
+                _=>{}
+            }
+        }
+        cv.pop_clip();
+    }
     fn paint_nav(&self, cv: &Canvas, address_icon: Option<&ID2D1Bitmap>) {
         let p = &self.palette;
         let l = &self.layout;
         let tab = self.session.active_tab();
         let busy = self.pending.is_some();
         let buttons = [
-            (l.back, Hit::Back, glyph::BACK, tab.can_go_back() && !busy),
-            (l.forward, Hit::Forward, glyph::FORWARD, tab.can_go_forward() && !busy),
-            (l.up, Hit::Up, glyph::UP, !matches!(self.current_location(), ShellLocation::ThisPc) && !busy),
-            (l.refresh, Hit::Refresh, glyph::REFRESH, true),
+            (l.back, Hit::Back, zsui::ZsIcon::Back, tab.can_go_back() && !busy),
+            (l.forward, Hit::Forward, zsui::ZsIcon::Forward, tab.can_go_forward() && !busy),
+            (l.up, Hit::Up, zsui::ZsIcon::Up, !matches!(self.current_location(), ShellLocation::ThisPc) && !busy),
+            (l.refresh, Hit::Refresh, zsui::ZsIcon::Refresh, true),
         ];
         for (rect, hit, g, enabled) in buttons {
             if enabled { self.button_fill(cv, rect, hit, self.sf(4.0)); }
-            cv.glyph(g, rf(rect), self.sf(14.0), if enabled { c(p.text) } else { c(p.text_disabled) });
+            self.zs_action(cv,rf(rect),None,g,enabled,if enabled { c(p.text) } else { c(p.text_disabled) });
         }
         if !l.command_toggle.is_empty(){
             self.button_fill(cv,l.command_toggle,Hit::ToggleCommandBar,self.sf(4.0));
@@ -308,7 +328,7 @@ impl WindowState {
             let r=l.bookmark_overflow;self.button_fill(cv,r,Hit::BookmarkOverflow,self.sf(4.0));
             let icon=self.sf(ICON_DIP as f32);let rect=rf(r);
             let area=RectF::new(rect.x+self.sf(8.0),rect.y+(rect.h-icon)/2.0,icon,icon);
-            cv.glyph(glyph::FOLDER,area,self.sf(14.0),c(p.text));
+            cv.bookmark_folder(area,zsdesk_core::model::explorer::BookmarkColor::default());
             let x=area.right()+self.sf(6.0);
             if r.width>self.s(36) { cv.text(zsdesk_core::i18n::text("收藏夹"),RectF::new(x,rect.y,(rect.right()-x-self.sf(6.0)).max(0.0),rect.h),&self.ui_style(),c(p.text)); }
         }
@@ -397,6 +417,7 @@ impl WindowState {
             if enabled { self.button_fill(cv, *rect, hit, self.sf(4.0)); }
             let color = if enabled { c(p.text) } else { c(p.text_disabled) };
             let r = rf(*rect);
+            // Use the same two-tone geometry as the file menu, including at compact widths.
             let draw_icon = |bounds:RectF| {
                 let side=self.sf(16.0).min(bounds.h).min(bounds.w);
                 let icon=RectF::new((bounds.x+(bounds.w-side)/2.).round(),(bounds.y+(bounds.h-side)/2.).round(),side,side);
@@ -435,13 +456,14 @@ impl WindowState {
             }
         }
         for sep in &l.separators { cv.fill(rf(*sep), c(p.divider)); }
+        self.paint_sort_buttons(cv);
     }
 
     fn paint_bookmarks(&self, cv: &Canvas, icons: &[Option<ID2D1Bitmap>]) {
         let p = &self.palette;
         let l = &self.layout;
         if l.bookmarks_row.is_empty() { return; }
-        paint_chrome_layer(cv, l.bookmarks_row, c(self.palette.layer), crate::edition::THEMED && self.mica);
+        paint_chrome_layer(cv, l.bookmarks_row, c(self.palette.layer), crate::edition::themed() && self.mica);
         if l.bookmarks_vertical{
             let r=l.bookmarks_row;if self.session.ui.navigation_divider.visible(self.hover==Hit::BookmarkSplitter,self.bookmark_resize.is_some()){cv.line(r.x as f32,r.y as f32,r.x as f32,r.bottom()as f32,c(p.divider),1.0);}
             cv.text(zsdesk_core::i18n::text("收藏夹"),rf(l.bookmarks_title),&self.ui_style(),c(p.text_secondary));
@@ -459,7 +481,9 @@ impl WindowState {
                 self.text_box(cv, rf(LayoutRect::new(rect.x, rect.y, width, rect.height)), true, false);
                 continue;
             }
-            self.button_fill(cv, *rect, Hit::Bookmark(i), self.sf(4.0));
+            let item=&self.session.bookmarks[index];
+            let radius=if !l.bookmarks_vertical{rect.height as f32/2.0}else{self.sf(5.)};
+            self.button_fill(cv,*rect,Hit::Bookmark(i),radius);
             if let Some(drag)=self.bookmark_drag.filter(|drag|drag.moved){if self.hover==Hit::Bookmark(i){
                 let (at,start,length)=if l.bookmarks_vertical{(drag.point.y,rect.y,rect.height)}else{(drag.point.x,rect.x,rect.width)};
                 if self.session.bookmarks[index].is_folder&&at>=start+length/4&&at<start+length-length/4{
@@ -470,12 +494,15 @@ impl WindowState {
             let r = rf(*rect);
             let icon = self.sf(ICON_DIP as f32);
             let icon_rect = RectF::new(r.x + self.sf(8.0), r.y + (r.h - icon) / 2.0, icon, icon);
-            match icons.get(i) {
-                Some(Some(icon)) => cv.image(icon, pixel_aligned_icon(icon_rect), 1.0),
-                _ => cv.glyph(glyph::FOLDER, icon_rect, self.sf(14.0), c(p.text)),
+            if item.is_folder || item.category_color!=zsdesk_core::model::explorer::BookmarkColor::Yellow {
+                cv.bookmark_folder(icon_rect,item.category_color);
+            } else if let Some(Some(icon))=icons.get(i) {
+                cv.image(icon,pixel_aligned_icon(icon_rect),1.0);
+            } else {
+                cv.glyph(glyph::FOLDER,icon_rect,self.sf(14.0),c(p.text));
             }
             let x = icon_rect.right() + self.sf(6.0);
-            cv.text(&self.session.bookmarks[index].display_name, RectF::new(x, r.y, r.right() - x - self.sf(6.0), r.h), &self.ui_style(), c(p.text));
+            cv.text(&item.display_name,RectF::new(x,r.y,(r.right()-x-self.sf(6.)).max(0.),r.h),&self.ui_style(),c(p.text));
         }
         if !l.bookmark_overflow.is_empty() {
             self.button_fill(cv, l.bookmark_overflow, Hit::BookmarkOverflow, self.sf(4.0));
@@ -492,6 +519,7 @@ impl WindowState {
         // Visible only around the native children (splitter, empty tree area while loading).
         let content = LayoutRect::new(l.nav_row.x, l.top, l.nav_row.width, (l.status.y - l.top).max(0));
         cv.fill(rf(content), c(p.content));
+        self.paint_pins(cv);
         if self.columns.active{
             for (i,x) in [self.columns.bounds.right(),l.browser.right()].into_iter().enumerate(){
                 if !self.session.ui.navigation_divider.visible(self.hover==Hit::ColumnDivider(i),false){continue;}
@@ -614,18 +642,15 @@ impl WindowState {
     }
 
     pub(super) fn measure_bookmarks(&mut self) {
-        use zsdesk_core::model::explorer::BookmarkDisplay;
-        self.bookmark_order=if !self.session.ui.show_bookmarks || self.session.ui.bookmark_display==BookmarkDisplay::Dropdown{Vec::new()}
-            else if self.session.ui.bookmark_display==BookmarkDisplay::Categories{self.session.bookmarks.iter().enumerate().filter_map(|(i,b)|b.parent_id.is_none().then_some(i)).collect()}
-            else{self.session.visible_bookmarks()};
+        self.bookmark_order=if self.session.ui.show_bookmarks{
+            self.session.bookmarks.iter().enumerate().filter_map(|(i,b)|b.parent_id.is_none().then_some(i)).collect()
+        }else{Vec::new()};
         let Some(gfx) = &self.gfx else { self.bookmark_widths.clear(); return; };
         let style = self.ui_style();
         let padding = self.s(8) + self.s(ICON_DIP) + self.s(6) + self.s(10);
         let max_width = self.s(220);
         let width = |label: &str| (gfx.measure(label, &style, 600.0).0 as i32 + padding).min(max_width);
-        self.bookmark_widths = if self.session.ui.show_bookmarks && self.session.ui.bookmark_display == BookmarkDisplay::Dropdown {
-            vec![width(zsdesk_core::i18n::text("收藏夹"))]
-        } else {
+        self.bookmark_widths = {
             let dpi=self.interface_dpi();
             let mut cached=std::mem::take(&mut self.bookmark_measurements);
             let mut current=HashMap::with_capacity(self.bookmark_order.len());
@@ -709,7 +734,7 @@ fn resolve_icon(location: &ShellLocation, px: i32) -> Option<icons::OwnedIcon> {
 #[cfg(test)]
 #[test]
 fn bookmark_presentation_sizes_each_visible_label_at_each_scale() {
-    use zsdesk_core::model::explorer::{Bookmark, BookmarkDisplay};
+    use zsdesk_core::model::explorer::Bookmark;
     unsafe { OleInitialize(None) }.unwrap();
     struct Apartment;
     impl Drop for Apartment { fn drop(&mut self) { unsafe { OleUninitialize(); } } }
@@ -720,59 +745,42 @@ fn bookmark_presentation_sizes_each_visible_label_at_each_scale() {
         Bookmark::link(1, "扫描".into(), ShellLocation::ThisPc, None),
         Bookmark::folder(2, "工程分类".into(), None),
         Bookmark::link(3, "工程文件".repeat(20), ShellLocation::ThisPc, Some(2)),
+        Bookmark::link(4,"长名称".repeat(30),ShellLocation::ThisPc,None),
     ];
     let mut state = WindowState::new(session, std::env::temp_dir().join("zsdesk-bookmark-test.json"), None, false);
     state.gfx = Some(Gfx::new("Segoe UI").unwrap());
     for dpi in [96, 120, 144, 192] {
         state.dpi = dpi;
-        state.session.ui.bookmark_display = BookmarkDisplay::Expanded;
         state.measure_bookmarks();
-        let expanded = state.bookmark_widths.clone();
-        assert_eq!(expanded.len(), 3);
-        assert!(expanded[0] < expanded[1] && expanded[1] < expanded[2]);
-        assert_eq!(expanded[2], state.s(220));
-
-        state.session.ui.bookmark_display = BookmarkDisplay::Categories;
-        state.measure_bookmarks();
-        assert_eq!(state.bookmark_widths, expanded[..2]);
-
-        state.session.ui.bookmark_display = BookmarkDisplay::Dropdown;
-        state.measure_bookmarks();
-        let label = zsdesk_core::i18n::text("收藏夹");
-        let text_width = state.gfx.as_ref().unwrap().measure(label, &state.ui_style(), 600.0).0 as i32;
-        let padding = state.s(8) + state.s(16) + state.s(6) + state.s(10);
-        assert_eq!(state.bookmark_widths, vec![(text_width + padding).min(state.s(220))]);
+        assert_eq!(state.bookmark_order,[0,1,3]);
+        assert_eq!(state.bookmark_widths.len(),3);
+        assert!(state.bookmark_widths[0]<state.bookmark_widths[1]);
+        assert_eq!(state.bookmark_widths[2],state.s(220));
     }
 }
 
 #[cfg(test)]
 #[test]
-fn bookmark_presentation_white_folder_retains_shell_shape_and_shading() {
+fn bookmark_category_icons_keep_distinct_colors_at_each_scale() {
+    use zsdesk_core::model::explorer::BookmarkColor;
     unsafe { OleInitialize(None) }.unwrap();
     struct Apartment;
     impl Drop for Apartment { fn drop(&mut self) { unsafe { OleUninitialize(); } } }
     let _apartment=Apartment;
     let gfx=Gfx::new("Segoe UI").unwrap();
-    let index=icons::icon_index_for_name("folder",true).unwrap();
-    for px in [16,24,32] {
-        let icon=icons::OwnedIcon(icons::system_icon(index,px).unwrap());
-        let source=gfx.wic_from_icon(icon.0).unwrap();
-        let white=gfx.white_folder_icon(icon.0).unwrap();
-        let (w,h)=Gfx::wic_size(&source);
-        assert_eq!(Gfx::wic_size(&white),(w,h));
-        let read=|s:&IWICBitmapSource| {
-            let mut pixels=vec![0;(w*h*4) as usize];
-            unsafe { s.CopyPixels(std::ptr::null(),w*4,&mut pixels) }.unwrap();
-            pixels
-        };
-        let original=read(&source);
-        let recolored=read(&white);
-        for (a,b) in original.chunks_exact(4).zip(recolored.chunks_exact(4)) {
-            assert_eq!(a[3],b[3]);
-            assert!(b[0]==b[1] && b[1]==b[2] && b[2]<=b[3]);
+    for px in [16i32,20,24,32] {
+        let mut colors=std::collections::HashSet::new();
+        for tint in BookmarkColor::ALL {
+            let target=Surface::new(px,px).unwrap();
+            gfx.draw(&target,|cv|cv.bookmark_folder(RectF::new(0.,0.,px as f32,px as f32),tint)).unwrap();
+            let pixels=unsafe{std::slice::from_raw_parts(target.bits,target.pixel_bytes() as usize)};
+            let offset=((px*3/4)*px+px/2) as usize*4;
+            let [b,g,r,a]=pixels[offset..offset+4] else{panic!()};
+            assert_eq!(a,255);
+            assert!(colors.insert([r,g,b]),"duplicate category color {tint:?} at {px}px");
+            if tint==BookmarkColor::Yellow{assert!(r>220 && g>145 && b<110);}
+            assert_eq!(pixels[3],0,"folder corner must be transparent");
         }
-        assert!(recolored.chunks_exact(4).any(|b| b[3] > 240 && b[0] > 240));
-        assert!(recolored.chunks_exact(4).any(|b| b[3] > 128 && b[0] < b[3]-25));
     }
 }
 

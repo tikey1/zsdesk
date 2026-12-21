@@ -10,6 +10,9 @@ use windows::{core::{implement,w,Error,HRESULT,Interface,PCWSTR,Result},Win32::{
     UI::{Shell::{*,Common::ITEMIDLIST},WindowsAndMessaging::{GetAncestor,GetParent,GetPropW,SetPropW,RemovePropW,GetWindowThreadProcessId,IsWindow,PostMessageW,RegisterWindowMessageW,
         PeekMessageW,TranslateMessage,DispatchMessageW,PostQuitMessage,MsgWaitForMultipleObjectsEx,MSG,PM_REMOVE,WM_QUIT,QS_ALLINPUT,MWMO_INPUTAVAILABLE,GA_ROOT}}}};
 
+#[path="direct_ops.rs"]mod direct_ops;
+pub use direct_ops::configure_fast_operations;
+
 const MAX_ITEMS:usize=10000;
 const MAX_PATH_BYTES:usize=16*1024*1024;
 static WORKERS:Mutex<Vec<JoinHandle<()>>>=Mutex::new(Vec::new());
@@ -31,7 +34,19 @@ const ORIGIN_EPOCH_LO:PCWSTR=w!("ZSDesk.TransferOrigin.EpochLow");
 const ORIGIN_EPOCH_HI:PCWSTR=w!("ZSDesk.TransferOrigin.EpochHigh");
 const ORIGIN_ACTIVITY_LO:PCWSTR=w!("ZSDesk.TransferOrigin.ActivityLow");
 const ORIGIN_ACTIVITY_HI:PCWSTR=w!("ZSDesk.TransferOrigin.ActivityHigh");
-pub fn clear_origin(view:HWND){let _=unsafe{RemovePropW(view,ORIGIN_VALID)};}
+const EDIT_TICK:PCWSTR=w!("ZSDesk.TransferOrigin.EditTick");
+pub fn note_edit(view:HWND) {
+    if capture_origin(view).is_some(){
+        let stamp=(unsafe{windows::Win32::System::SystemInformation::GetTickCount()}as usize).max(1);
+        let _=unsafe{SetPropW(view,EDIT_TICK,Some(HANDLE(stamp as *mut _)))};
+    }
+}
+pub fn recent_edit(view:HWND)->bool{
+    if capture_origin(view).is_none(){return false;}
+    let tick=unsafe{GetPropW(view,EDIT_TICK)}.0 as u32;
+    tick!=0 && unsafe{windows::Win32::System::SystemInformation::GetTickCount()}.wrapping_sub(tick)<5000
+}
+pub fn clear_origin(view:HWND){let _=unsafe{RemovePropW(view,ORIGIN_VALID)};let _=unsafe{RemovePropW(view,EDIT_TICK)};}
 fn owns_view_thread(view:HWND)->bool{
     let mut process=0;let thread=unsafe{GetWindowThreadProcessId(view,Some(&mut process))};
     thread==unsafe{GetCurrentThreadId()}&&process==unsafe{GetCurrentProcessId()}
@@ -169,6 +184,30 @@ pub fn drag_paths(owner:HWND,paths:&[PathBuf])->Result<()> {
     let data=file_data_object(owner,paths,None)?;
     unsafe { windows::Win32::UI::Shell::SHDoDragDrop(Some(owner),&data,None,DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK) }.map(|_| ())
 }
+/// An address is a reference to the open folder. Offer shortcuts and copies,
+/// never a move of the directory being browsed. Keep CIDA/HDROP for Shell
+/// targets and add Unicode text for applications that accept a path string.
+pub fn drag_address(owner: HWND, location: &zsdesk_core::model::explorer::ShellLocation) -> Result<()> {
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK};
+    let data = address_data_object(owner, location)?;
+    unsafe { SHDoDragDrop(Some(owner), &data, None, DROPEFFECT_LINK | DROPEFFECT_COPY) }.map(|_| ())
+}
+
+fn address_data_object(owner: HWND, location: &zsdesk_core::model::explorer::ShellLocation)
+    -> Result<windows::Win32::System::Com::IDataObject>
+{
+    let pidl = super::pidl::location_pidl(location)
+        .ok_or_else(|| invalid(zsdesk_core::i18n::text("无法读取文件标识")))?;
+    let data = crate::shell::folder_services::data_object(owner, &[pidl])?;
+    if let Some(path) = location.as_path() {
+        let bytes = wide(path).into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let _ = add_data(&data, 13, &bytes); // CF_UNICODETEXT
+    }
+    let format = unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) };
+    if format != 0 { let _ = add_data(&data, format as u16, &4u32.to_le_bytes()); }
+    Ok(data)
+}
+
 fn file_data_object(owner:HWND,paths:&[PathBuf],cut:Option<bool>)->Result<windows::Win32::System::Com::IDataObject>{
     // Shell's IDataObject carries CIDA and delayed descriptor/content formats
     // used by remote clipboard bridges and copy handlers, as well as HDROP.
@@ -182,8 +221,12 @@ fn file_data_object(owner:HWND,paths:&[PathBuf],cut:Option<bool>)->Result<window
 
 fn set_drop_effect(data: &windows::Win32::System::Com::IDataObject, cut: bool) -> Result<()> {
     let format=unsafe{RegisterClipboardFormatW(w!("Preferred DropEffect"))};if format==0{return Err(Error::from_thread());}
-    let mut memory=Memory::new(&(if cut{2u32}else{1u32}).to_le_bytes())?;
-    let descriptor=windows::Win32::System::Com::FORMATETC{cfFormat:format as u16,ptd:std::ptr::null_mut(),
+    add_data(data, format as u16, &(if cut { 2u32 } else { 1u32 }).to_le_bytes())
+}
+
+fn add_data(data: &windows::Win32::System::Com::IDataObject, format: u16, bytes: &[u8]) -> Result<()> {
+    let mut memory=Memory::new(bytes)?;
+    let descriptor=windows::Win32::System::Com::FORMATETC{cfFormat:format,ptd:std::ptr::null_mut(),
         dwAspect:windows::Win32::System::Com::DVASPECT_CONTENT.0,lindex:-1,tymed:windows::Win32::System::Com::TYMED_HGLOBAL.0 as u32};
     let medium=windows::Win32::System::Com::STGMEDIUM{tymed:windows::Win32::System::Com::TYMED_HGLOBAL.0 as u32,
         u:windows::Win32::System::Com::STGMEDIUM_0{hGlobal:memory.0},pUnkForRelease:std::mem::ManuallyDrop::new(None)};
@@ -259,6 +302,63 @@ fn same_cut_selection(a:&[PathBuf],b:&[PathBuf])->bool{
     let keys=|paths:&[PathBuf]|{let mut keys:Vec<_>=paths.iter().map(|p|completion_key(p)).collect();keys.sort_unstable();keys};
     keys(a)==keys(b)
 }
+// Some classic DefViews report S_OK from SetClipboard without updating
+// LVIS_CUT. Only supplement the missing visual state on their own list.
+// DirectUI continues to use IShellFolderView's native cut handling.
+mod cut_feedback {
+    use super::*;
+    use windows::Win32::{Foundation::LRESULT, UI::{
+        Controls::{LVIS_CUT, LVITEMW, LVM_GETNEXTITEM, LVM_GETITEMSTATE,
+            LVM_SETITEMSTATE, LVM_GETSELECTEDCOUNT, LVNI_SELECTED},
+        WindowsAndMessaging::{FindWindowExW, KillTimer, SendMessageW, SetTimer, WM_NCDESTROY, WM_TIMER},
+    }};
+    const ID: usize = 0x5a53_4354;
+
+    fn state(list: HWND, index: usize, cut: bool) {
+        let item = LVITEMW { stateMask: LVIS_CUT, state: if cut { LVIS_CUT } else { Default::default() },
+            ..Default::default() };
+        unsafe { SendMessageW(list, LVM_SETITEMSTATE, Some(WPARAM(index)), Some(LPARAM(&item as *const _ as isize))); }
+    }
+
+    unsafe extern "system" fn watch(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, sequence: usize) -> LRESULT {
+        if msg == WM_NCDESTROY || (msg == WM_TIMER && wp.0 == id && unsafe { GetClipboardSequenceNumber() } as usize != sequence) {
+            let _ = unsafe { KillTimer(Some(hwnd), id) };
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(watch), id) };
+            if msg == WM_TIMER { state(hwnd, usize::MAX, false); return LRESULT(0); }
+        }
+        if msg == WM_TIMER && wp.0 == id { return LRESULT(0); }
+        unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+    }
+
+    pub(super) fn mark(view: HWND, count: usize) {
+        let Ok(list) = (unsafe { FindWindowExW(Some(view), None, w!("SysListView32"), PCWSTR::null()) }) else { return; };
+        if count == 0 || count > MAX_ITEMS || !owns_view_thread(list)
+            || unsafe { SendMessageW(list, LVM_GETSELECTEDCOUNT, None, None) }.0 as usize != count { return; }
+        let seq = unsafe { GetClipboardSequenceNumber() } as usize;
+        let mut row = usize::MAX;
+        let mut rows = Vec::with_capacity(count);
+        for _ in 0..count {
+            let next = unsafe { SendMessageW(list, LVM_GETNEXTITEM, Some(WPARAM(row)), Some(LPARAM(LVNI_SELECTED as isize))) }.0;
+            if next < 0 || (row != usize::MAX && next as usize <= row) { return; }
+            row = next as usize;
+            rows.push(row);
+        }
+        let mut old = 0;
+        let previous = unsafe { GetWindowSubclass(list, Some(watch), ID, Some(&mut old)) }.as_bool();
+        if !previous && rows.iter().all(|&index| unsafe {
+            SendMessageW(list, LVM_GETITEMSTATE, Some(WPARAM(index)), Some(LPARAM(LVIS_CUT.0 as isize)))
+        }.0 != 0) { return; }
+        if seq == 0 || unsafe { GetClipboardSequenceNumber() } as usize != seq { return; }
+        if !unsafe { SetWindowSubclass(list, Some(watch), ID, seq) }.as_bool() { return; }
+        if unsafe { SetTimer(Some(list), ID, 250, None) } == 0 {
+            let _ = unsafe { RemoveWindowSubclass(list, Some(watch), ID) };
+            return;
+        }
+        if previous { state(list, usize::MAX, false); }
+        for item in rows { state(list, item, true); }
+    }
+}
+
 pub fn copy_view(view:&IShellView,owner:HWND,cut:bool)->Result<()>{
     let sequence = unsafe { GetClipboardSequenceNumber() };
     let paths = selected_paths(view)?;
@@ -283,6 +383,9 @@ pub fn copy_view(view:&IShellView,owner:HWND,cut:bool)->Result<()>{
                 // ShellFolderView_SetClipboard specifies DWORD(-2) for a cut.
                 const CUT_TO_CLIPBOARD: u32 = -2i32 as u32;
                 unsafe { SHShellFolderView_Message(hwnd, SFVM_SETCLIPBOARD, LPARAM(CUT_TO_CLIPBOARD as isize)); }
+            }
+            if unsafe { clipboard_object_status(data.as_raw()) } == windows::Win32::Foundation::S_OK {
+                cut_feedback::mark(hwnd, paths.len());
             }
             use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE};
             let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN) };
@@ -416,7 +519,7 @@ impl Access{
 impl Drop for ReplySignal{fn drop(&mut self){let _=unsafe{CloseHandle(HANDLE(self.0 as*mut _))};}}
 #[derive(Debug)]enum DropReply{Complete(Completion),SetupError{code:HRESULT,message:String}}
 #[derive(Clone,Debug)]struct Reply{sender:mpsc::SyncSender<DropReply>,ready:Arc<ReplySignal>}
-#[derive(Clone,Debug)]struct Request{token:usize,owner:isize,thread:u32,origin:Option<TransferOrigin>,paths:Vec<PathBuf>,destination:Option<PathBuf>,operation:Operation,clipboard:Option<u32>,reply:Option<Reply>,access:Access,
+#[derive(Clone,Debug)]struct Request{direct:bool,token:usize,owner:isize,thread:u32,origin:Option<TransferOrigin>,paths:Vec<PathBuf>,destination:Option<PathBuf>,operation:Operation,clipboard:Option<u32>,reply:Option<Reply>,access:Access,
     #[cfg(test)]test_gate:Option<Arc<ReplySignal>>,
 }
 pub fn paste(owner:HWND,destination:&Path)->Result<()>{
@@ -512,10 +615,11 @@ fn completion_for(request:&Request,result:Result<Outcome>)->Completion{
 fn prepare_request(owner:HWND,paths:Vec<PathBuf>,destination:Option<PathBuf>,operation:Operation,clipboard:Option<u32>)->Result<Request>{
     if !matches!(operation,Operation::NewFolder){check_paths(&paths)?;}
     if let Some(destination)=&destination{check_paths(&[destination.clone()])?;}
+    if matches!(operation,Operation::Delete{..}|Operation::NewFolder){note_edit(owner);}
     let origin=capture_origin(owner);
     let root=unsafe{GetAncestor(owner,GA_ROOT)};let owner=if root.0.is_null(){owner}else{root};
     let access=Access::new(&paths,destination.as_deref(),operation);
-    Ok(Request{token:NEXT_OPERATION.fetch_add(1,Ordering::Relaxed),owner:owner.0 as isize,thread:unsafe{GetWindowThreadProcessId(owner,None)},origin,paths,destination,operation,clipboard,reply:None,access,
+    Ok(Request{direct:direct_ops::enabled(operation),token:NEXT_OPERATION.fetch_add(1,Ordering::Relaxed),owner:owner.0 as isize,thread:unsafe{GetWindowThreadProcessId(owner,None)},origin,paths,destination,operation,clipboard,reply:None,access,
         #[cfg(test)]test_gate:None})
 }
 fn submit(owner:HWND,paths:Vec<PathBuf>,destination:Option<PathBuf>,operation:Operation,clipboard:Option<u32>)->Result<()>{
@@ -728,7 +832,14 @@ fn operation_flags(operation:Operation,quiet:bool)->FILEOPERATION_FLAGS{
 }
 struct NativeProgress(IOperationsProgressDialog);
 impl Drop for NativeProgress{fn drop(&mut self){let _=unsafe{self.0.StopProgressDialog()};}}
-fn perform(request:&Request,quiet:bool)->Result<Outcome>{perform_inner(request,quiet,false)}
+fn perform(request:&Request,quiet:bool)->Result<Outcome>{
+    let outcome=match direct_ops::perform(request){
+        Some(result)=>result,
+        None=>perform_inner(request,quiet,false)?,
+    };
+    clear_completed_move(request,&outcome);
+    Ok(outcome)
+}
 fn perform_inner(request:&Request,quiet:bool,cancel_before:bool)->Result<Outcome>{
     if !matches!(request.operation,Operation::NewFolder){check_paths(&request.paths)?;}
     unsafe{OleInitialize(None)?;}struct Apartment;impl Drop for Apartment{fn drop(&mut self){unsafe{OleUninitialize();}}}let _apartment=Apartment;
@@ -790,10 +901,12 @@ fn perform_inner(request:&Request,quiet:bool,cancel_before:bool)->Result<Outcome
     let mut state=progress.lock().unwrap_or_else(|error|error.into_inner());
     let outcome=finish_outcome(&mut state,performed,native_aborted);
     drop(state);
+    Ok(outcome)
+}
+fn clear_completed_move(request:&Request,outcome:&Outcome){
     if !outcome.aborted&&request.operation==Operation::Move{if let Some(sequence)=request.clipboard{
         if let Ok(_clipboard)=Clipboard::open(None){if unsafe{GetClipboardSequenceNumber()}==sequence{let _=unsafe{EmptyClipboard()};}}
     }}
-    Ok(outcome)
 }
 
 #[cfg(test)]#[path="file_transfer_tests.rs"]mod tests;

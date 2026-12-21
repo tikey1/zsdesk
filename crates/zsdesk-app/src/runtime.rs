@@ -23,7 +23,7 @@ pub fn refresh_tray(){if let Some((_,window))=LOCAL.get(){let _=unsafe{PostMessa
 const MAX_PACKET:usize=128*1024;
 const MAX_WINDOW_THREADS:usize=16;
 const MAX_IDLE_WINDOW_THREADS:usize=1;
-const WINDOW_IDLE_TIMEOUT:Duration=Duration::from_secs(30);
+const WINDOW_IDLE_TIMEOUT:Duration=Duration::from_secs(10);
 fn idle_retirees(mut idle:Vec<(usize,Duration)>)->Vec<usize>{
     idle.sort_by_key(|(_,age)|*age);
     idle.into_iter().enumerate().filter_map(|(rank,(index,age))|(rank>=MAX_IDLE_WINDOW_THREADS||age>=WINDOW_IDLE_TIMEOUT).then_some(index)).collect()
@@ -85,7 +85,7 @@ unsafe extern "system" fn procedure(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->
         if message==WM_QUERYENDSESSION{return LRESULT(1);}
         let recreated=message==unsafe{RegisterWindowMessageW(w!("TaskbarCreated"))};
         if message==REFRESH_TRAY||recreated{
-            let enabled=!state.quit.get()&&crate::storage::load(&state.profile).is_ok_and(|session|session.ui.explorer_tray);
+            let enabled=!crate::edition::desktop_only()&&!state.quit.get()&&crate::storage::load(&state.profile).is_ok_and(|session|session.ui.explorer_tray);
             let mut tray=state.tray.borrow_mut();if recreated{tray.recreated();}tray.update(hwnd,enabled);return LRESULT(0);
         }
         if message==crate::explorer_tray::MESSAGE{
@@ -205,6 +205,9 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
         if Instant::now()>=deadline{bail!("ZSDesk 正在完成窗口切换，请稍后重试");}
         thread::sleep(Duration::from_millis(25));
     };
+    // A secondary launcher (including Listary) forwards before reading a
+    // potentially large session. The actual profile owner initializes it once.
+    crate::language::initialize_profile(&profile);
     // COM's first STA must outlive the other STAs. The host pumps messages
     // until every component has released its Shell/Office interfaces.
     unsafe{windows::Win32::System::Ole::OleInitialize(None)}?;let _apartment=Apartment;
@@ -220,7 +223,7 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
         Ok(server)=>server,
         Err(error)=>{crate::window::diagnostics::record("folder-dde","startup-failed",None);trace(&format!("folder DDE startup: {error:#}"));None},
     };
-    ingress.tray.borrow_mut().update(hwnd,crate::storage::load(&profile).is_ok_and(|session|session.ui.explorer_tray));
+    ingress.tray.borrow_mut().update(hwnd,!crate::edition::desktop_only()&&crate::storage::load(&profile).is_ok_and(|session|session.ui.explorer_tray));
     ingress.tx.try_send(Request{args}).context("初始启动请求失败")?;
     let (finished_tx,finished_rx)=mpsc::channel::<Notice>();let mut workers:Vec<Worker>=Vec::new();let mut pool:Vec<WindowWorker>=Vec::new();
     let mut queued:VecDeque<WindowJob>=VecDeque::new();let mut last_error=None;let mut serial=0u64;let mut shutting_down=false;let mut previous_status=None;let mut accepted_request=None;let mut quit_started=false;
@@ -267,7 +270,25 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
             }
         }}
         let mut index=0;while index<workers.len(){if workers[index].thread.is_finished(){let worker=workers.swap_remove(index);let _=worker.thread.join();}else{index+=1;}}
-        let mut index=0;while index<pool.len(){if pool[index].thread.is_finished(){let worker=pool.swap_remove(index);let _=worker.thread.join();}else{index+=1;}}
+        let mut retired_window = false;
+        let mut index = 0;
+        while index < pool.len() {
+            if pool[index].thread.is_finished() {
+                let worker = pool.swap_remove(index);
+                let _ = worker.thread.join();
+                retired_window = true;
+            } else {
+                index += 1;
+            }
+        }
+        // After join, COM and TLS have released the worker's allocations.
+        // Skip heap work while dispatching windows or completing an update.
+        if retired_window && !shutting_down && !quit_started && queued.is_empty()
+            && (pool.iter().any(|w| w.job.is_some()) || !workers.is_empty())
+            && zsdesk_windows::shell::file_transfer::pending_operations() == 0
+        {
+            zsdesk_windows::gfx::reclaim_after_window_exit();
+        }
         while !shutting_down&&!queued.is_empty(){
             if let Some(index)=pool.iter().position(|worker|worker.job.is_none()&&!worker.ending){
                 let job=queued.pop_front().unwrap();let id=job.id;let worker=&mut pool[index];
@@ -344,8 +365,8 @@ pub fn run(profile:PathBuf,args:Vec<OsString>)->Result<()>{
     use super::*;
     #[test]fn retain_one_recent_idle_sta_and_retire_only_the_idle_candidates(){
         assert_eq!(idle_retirees(vec![(7,Duration::from_secs(4)),(2,Duration::from_secs(1)),(9,Duration::from_secs(8))]),vec![7,9]);
-        assert!(idle_retirees(vec![(3,Duration::from_secs(29))]).is_empty());
-        assert_eq!(idle_retirees(vec![(3,Duration::from_secs(30))]),vec![3]);
+        assert!(idle_retirees(vec![(3,Duration::from_secs(9))]).is_empty());
+        assert_eq!(idle_retirees(vec![(3,Duration::from_secs(10))]),vec![3]);
         assert!(idle_retirees(Vec::new()).is_empty());
     }
 }

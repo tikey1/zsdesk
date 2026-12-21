@@ -1,5 +1,26 @@
 use super::*;
 
+fn folder_tab(tabs:&[ExplorerTab],active:usize,location:&ShellLocation)->Option<usize>{
+    let same=|tab:&ExplorerTab|shell_registration::same_location(tab.current(),location);
+    if tabs.get(active).is_some_and(same){Some(active)}else{tabs.iter().position(same)}
+}
+fn least_recent_tab(tabs:&[ExplorerTab],active:usize,recent:&[u64],protected:[Option<u64>;3])->Option<usize>{
+    if tabs.iter().filter(|t|!t.locked).count()<10{return None;}
+    tabs.iter().enumerate().filter(|(i,t)|*i!=active&&!t.locked&&!protected.contains(&Some(t.id)))
+        .min_by_key(|(_,t)|recent.iter().position(|id|*id==t.id)).map(|(index,_)|index)
+}
+
+#[cfg(test)]
+#[test]
+fn reuse_matches_full_location_and_limit_preserves_live_and_locked_tabs(){
+    let mut tabs:Vec<_>=(0..11).map(|id|ExplorerTab::new(id,ShellLocation::Path(format!(r"C:\{id}\same").into()))).collect();
+    assert_eq!(folder_tab(&tabs,0,&ShellLocation::Path(r"c:\2\SAME".into())),Some(2));
+    assert_eq!(folder_tab(&tabs,0,&ShellLocation::Path(r"D:\2\same".into())),None);
+    tabs[0].locked=true;
+    assert_eq!(least_recent_tab(&tabs[..10],1,&[],[None;3]),None);
+    assert_eq!(least_recent_tab(&tabs,1,&[2,3],[Some(4),Some(5),Some(6)]),Some(7));
+}
+
 #[derive(Clone)]
 pub(super) struct NavigationRequest {
     pub tab:ExplorerTab,
@@ -20,12 +41,48 @@ impl NavigationRequest {
     }
 }
 
+/// Keep the parent and exact leaf together until the target view has settled.
+pub(super) fn reveal_result_request(path: &std::path::Path) -> Option<crate::instance::OpenRequest> {
+    if !path.is_absolute() { return None; }
+    Some(crate::instance::OpenRequest {
+        location: ShellLocation::Path(path.parent()?.to_path_buf()),
+        selection: Some(path.file_name()?.to_os_string()),
+        selections: Vec::new(),
+    })
+}
+
+#[test]
+fn search_reveal_keeps_the_precise_parent_for_files_directories_and_links() {
+    for text in [r"C:\甲\同名.txt", r"C:\乙\同名.txt", r"\\server\share\项目 1", r"C:\链接\文档.lnk"] {
+        let path = std::path::Path::new(text);
+        let request = reveal_result_request(path).unwrap();
+        assert_eq!(request.location.as_path().unwrap().join(request.selection.unwrap()), path);
+    }
+    for value in [r"C:\", r"\\server\share", "relative"] {
+        assert!(reveal_result_request(std::path::Path::new(value)).is_none());
+    }
+}
+
 const OPEN_LIMIT: usize = 32;
+
+impl crate::instance::OpenRequest {
+    fn names(&self) -> &[std::ffi::OsString] {
+        if self.selections.is_empty() { self.selection.as_slice() } else { &self.selections }
+    }
+
+    // A command-line --select and a Shell packet can describe the same open.
+    // Compare adjacent requests only. A -> B -> A must still finish at A.
+    fn repeats(&self, other: &Self) -> bool {
+        shell_registration::same_location(&self.location, &other.location) && self.names() == other.names()
+    }
+}
 
 pub(super) fn accept_open(hwnd: HWND, request: crate::instance::OpenRequest) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Slot;
     if ptr.is_null() { return LRESULT(0); }
-    let Ok(mut slot) = (unsafe { &*ptr }).try_borrow_mut() else { return LRESULT(0); };
+    let Ok(mut slot) = (unsafe { &*ptr }).try_borrow_mut() else {
+        return LRESULT(crate::instance::OPEN_BUSY as isize);
+    };
     let Some(state) = slot.as_mut() else { return LRESULT(0); };
     LRESULT(state.enqueue_open(request, || unsafe {
         PostMessageW(Some(hwnd), WM_OPEN_REQUEST, WPARAM(0), LPARAM(0)).is_ok()
@@ -39,22 +96,50 @@ fn leaves_results(role:BrowserRole,pending_search:bool,target:&ShellLocation)->b
 impl WindowState {
     pub(super) fn navigation_tree_options(&self)->zsdesk_windows::shell::NamespaceTreeOptions {
         zsdesk_windows::shell::NamespaceTreeOptions{show_libraries:self.session.ui.navigation_show_libraries,show_recycle_bin:self.session.ui.navigation_show_recycle_bin,
-            show_network:self.session.ui.navigation_show_network,expand_this_pc:self.session.ui.navigation_expand_this_pc}
+            show_network:self.session.ui.navigation_show_network,expand_this_pc:self.session.ui.navigation_expand_this_pc,
+            spacing:self.session.ui.navigation_spacing,style:self.session.ui.navigation_style}
     }
     pub(super) fn rebuild_navigation_tree(&mut self) {
         self.tree=None;
         if !self.session.ui.show_tree{self.relayout();self.position_children();return;}
         match unsafe{NamespaceTreeHost::create_with_options(self.hwnd,win_rect(self.layout.tree),self.current_location(),self.navigation_tree_options())} {
-            Ok(tree)=>{self.tree=Some(tree);self.theme_children();self.relayout();self.position_children();},
+            Ok(tree)=>{super::navigation_menu::attach(self.hwnd,&tree,&self.config_path);self.tree=Some(tree);self.theme_children();self.relayout();self.position_children();},
             Err(error)=>self.show_message(zsdesk_core::tr_format!("无法更新导航窗格：{error}", error=error)),
         }
     }
     pub(super) fn navigation_auto_expand(&self)->bool {
         self.session.ui.navigation_auto_expand.unwrap_or_else(NamespaceTreeHost::system_auto_expand)
     }
+    pub(super) fn can_confirm_forwarded_open(&self) -> bool {
+        !self.destroyed && !self.session_ending && self.picker.is_none() && self.browser.is_some()
+            && self.pending.is_none() && self.queued.is_none() && self.open_inbox.is_empty()
+            && self.open_requests.is_empty() && self.shown_tab == Some(self.session.active_tab().id)
+    }
+    // Use the same exact destination check for normal verification and for
+    // an accepted close that arrives before the next forwarding poll.
+    pub(super) fn confirms_forwarded_open(&self, tag:usize, bytes:&[u8])->bool {
+        if !self.can_confirm_forwarded_open(){return false;}
+        match (tag,self.current_location()) {
+            (crate::reveal::VERIFY_THIS_PC,ShellLocation::ThisPc)=>bytes.is_empty(),
+            (crate::reveal::VERIFY_RECYCLE_BIN,ShellLocation::Shell{parsing_name,..})=>
+                bytes.is_empty()&&zsdesk_windows::shell::is_recycle_bin_name(parsing_name),
+            (crate::reveal::VERIFY_TAG,location)=>{
+                let Some((folder,names))=crate::reveal::decode(bytes)else{return false;};
+                if !location.as_path().is_some_and(|path|crate::explorer_forwarder::same_path(path,&folder)){return false;}
+                if names.is_empty(){return true;}
+                let selected=self.browser.as_ref().map(|browser|browser.selection_paths_limit(names.len() as u32+1)).unwrap_or_default();
+                selected.len()==names.len()&&names.iter().all(|name|selected.iter().any(|path|
+                    crate::explorer_forwarder::same_path(std::path::Path::new(path),&folder.join(name))))
+                    && (names.len()!=1 || self.browser.as_ref().is_some_and(|b|b.focused_selection_visible()!=Some(false)))
+            }
+            _=>false,
+        }
+    }
     fn enqueue_open(&mut self, request: crate::instance::OpenRequest, notify: impl FnOnce() -> bool) -> bool {
         let waiting = self.open_inbox.len() + self.open_requests.len() + self.other_pane.open_requests.len();
-        if self.destroyed || self.session_ending || self.picker.is_some() || waiting >= OPEN_LIMIT { return false; }
+        if self.destroyed || self.session_ending || self.picker.is_some() { return false; }
+        if self.open_inbox.back().is_some_and(|last| last.repeats(&request)) { return true; }
+        if waiting >= OPEN_LIMIT { return false; }
         self.open_inbox.push_back(request);
         if notify() { return true; }
         self.open_inbox.pop_back();
@@ -62,7 +147,18 @@ impl WindowState {
     }
     pub(super) unsafe fn open_requested(&mut self,request:crate::instance::OpenRequest){
         self.activate_existing_folder_pane(&request.location);
-        if self.pending.is_some(){
+        if let Some(pending) = &mut self.pending {
+            if self.open_requests.back().is_some_and(|last| last.repeats(&request)) { return; }
+            // A late /select can refine the initial folder while it is still
+            // navigating. Never attach it to a superseded tab or another pane.
+            if self.queued.is_none() && self.open_requests.is_empty()
+                && pending.tab.id == self.session.active_tab().id
+                && shell_registration::same_location(pending.tab.current(), &request.location)
+                && (pending.selection.is_empty() || pending.selection == request.names())
+            {
+                if pending.selection.is_empty() { pending.selection.extend_from_slice(request.names()); }
+                return;
+            }
             if self.open_requests.len() < OPEN_LIMIT { self.open_requests.push_back(request); }
             else { self.show_message(zsdesk_core::i18n::text("打开请求过多，请稍后重试").into()); }
             return;
@@ -70,7 +166,9 @@ impl WindowState {
         let index=self.session.tabs.iter().position(|t|shell_registration::same_location(t.current(),&request.location));
         if index==Some(self.session.active_tab){
             let names=if request.selections.is_empty(){request.selection.into_iter().collect()}else{request.selections};
-            self.defer_selection(names,false);
+            if !names.is_empty() && self.pending_reveal_names().as_ref() != Some(&names) {
+                self.defer_selection(names,false);
+            }
             return;
         }
         self.end_address_edit();
@@ -79,6 +177,7 @@ impl WindowState {
             Some(index) => index,
             None => {
                 let id = self.session.take_id();
+                self.make_tab_room();
                 self.session.tabs.push(ExplorerTab::new(id, request.location));
                 self.session.tabs.len() - 1
             }
@@ -99,13 +198,17 @@ impl WindowState {
     pub(super) unsafe fn capture_active(&mut self) {
         if self.pending.is_some() {return;}
         let Some(id)=self.shown_tab else {return;};
+        // A transient save/open picker does not persist the caller's views.
+        if self.picker.is_some(){return;}
         let mut snapshot=self.browser.as_ref().and_then(|b|unsafe {b.capture_view()});
         if !self.background_pane{if let Some(view)=snapshot.as_mut(){self.columns.preserve_tab_view(view);}}
         if let Some(view)=snapshot.as_ref(){self.remember_columns(id,view);}
         if let Some(tab)=self.session.tabs.iter_mut().find(|t|t.id==id) {tab.view=snapshot;}
     }
     pub(super) unsafe fn request_navigation(&mut self,request:NavigationRequest) {
+        if !self.background_pane{let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAV_TREE)};}
         self.selected_color=None;
+        self.media.cancel();
         if self.folder_filter.as_ref().is_some_and(|f|f.source==self.browser_source){self.folder_filter=None;}
         self.deferred_selection=None;
         self.navigation_epoch=self.navigation_epoch.wrapping_add(1);
@@ -123,6 +226,7 @@ impl WindowState {
             if let Err(error)=self.reset_browser_host(){self.show_message(zsdesk_core::tr_format!("无法打开文件夹：{error}", error=error));return;}
         }
         if !self.session.tabs.iter().any(|t|t.id==request.tab.id) {return;}
+        self.bin_contents = BinContents::default();
         let target=request.tab.current().clone();
         if !self.background_pane{self.columns.release_middle();self.columns.preview_file=None;}
         self.pending=Some(request);
@@ -131,10 +235,13 @@ impl WindowState {
         self.cancel_fast_search();
         let global=matches!(&target,ShellLocation::Search{..});
         let recycle=matches!(&target,ShellLocation::Shell{parsing_name,..} if zsdesk_windows::shell::is_recycle_bin_name(parsing_name));
-        if (global && self.browser_role==BrowserRole::Ordinary) || (self.browser_role==BrowserRole::RecycleBin && !recycle){
+        // Reuse the themed container for ordinary navigation out of the bin.
+        // DefView replaces its contents. A new visible ExplorerBrowser would
+        // paint its default white surface before the dark palette is installed.
+        if global && matches!(self.browser_role,BrowserRole::Ordinary|BrowserRole::RecycleBin){
             if let Err(error)=self.reset_browser_host(){self.show_message(zsdesk_core::tr_format!("无法创建搜索结果视图：{error}", error=error));unsafe{self.navigation_failed();}return;}
         }
-        if let Some(browser) = &self.browser { browser.use_list_renderer(self.session.ui.interface_text_percent != 100); }
+        if let Some(browser) = &self.browser { browser.use_list_renderer(size_units::needs_list(&self.session.ui)); }
         self.browser_role=if global{BrowserRole::Results}else if recycle{BrowserRole::RecycleBin}else{BrowserRole::Ordinary};
         if global { if let Some(browser)=&self.browser {
             let saved=&self.session.ui.columns;
@@ -151,26 +258,60 @@ impl WindowState {
     pub(super) unsafe fn navigate_to(&mut self,location:ShellLocation) {
         unsafe {self.navigate_active(location,false);}
     }
-    /// Opens a folder clicked in the navigation tree in the active tab.
-    pub(super) unsafe fn navigate_from_tree(&mut self,location:ShellLocation) {
-        unsafe {self.navigate_active(location,true);}
+    /// Only an explicit folder invocation consults this preference. Up, history,
+    /// typed addresses, parent breadcrumbs and restoring a session are navigation.
+    pub(super) unsafe fn open_folder(&mut self, location: ShellLocation, source: FolderSource) {
+        #[cfg(test)]
+        crate::runtime::trace(&format!("open-folder tree={} this-pc={}",source==FolderSource::Tree,location==ShellLocation::ThisPc));
+        if self.session.ui.tab_sources().enabled(source) && self.picker.is_none()
+            && !shell_registration::same_location(self.current_location(), &location)
+        {
+            unsafe { self.new_tab(location); }
+        } else {
+            unsafe { self.navigate_active(location, source == FolderSource::Tree); }
+        }
     }
     unsafe fn navigate_active(&mut self,location:ShellLocation,from_tree:bool) {
-        unsafe {self.capture_active();}
+        // Navigation within this tab drops the old view state. Capturing
+        // hundreds of selected PIDLs just to discard them stalls Enter/Up.
         let mut tab=self.session.active_tab().clone();
         let replacing_pending_search=self.pending.as_ref().is_some_and(|p|matches!(p.tab.current(),ShellLocation::Search{..}));
         if tab.navigate(location)||replacing_pending_search {unsafe {self.request_navigation(NavigationRequest{from_tree,..NavigationRequest::new(tab)});}}
     }
     pub(super) unsafe fn navigation_completed(&mut self,location:ShellLocation) {
+        // A posted Shell completion can arrive after the live view has moved on.
+        // File change notifications are not user requests to navigate to a parent.
+        if self.pending.is_none() && self.queued.is_none() && self.shown_tab==Some(self.session.active_tab().id) {
+            if let (Some(current),Some(reported))=(self.current_location().as_path(),location.as_path()){
+                if current.parent().is_some_and(|parent|crate::explorer_forwarder::same_path(parent,reported)){
+                    let live=self.browser.as_ref().and_then(|b|unsafe{b.current_view()}.ok())
+                        .and_then(|v|zsdesk_windows::shell::file_transfer::folder_path(&v).ok());
+                    if live.as_deref().is_some_and(|p|crate::explorer_forwarder::same_path(p,current)){return;}
+                    if zsdesk_windows::shell::file_transfer::recent_edit(self.view_hwnd) && current.is_dir(){
+                        diagnostics::record("navigation","retain-directory-after-edit",None);
+                        unsafe{self.navigate_current();}return;
+                    }
+                }
+            }
+        }
         self.apply_content_font();
         self.navigation_epoch=self.navigation_epoch.wrapping_add(1);
         self.view_hwnd=self.browser.as_ref().and_then(|b|b.view_window()).unwrap_or_default();
         if let Some(identity)=self.identity_for_source(self.browser_source){wheel_input::install(self.view_hwnd,self.hwnd,identity);
             let _=zsdesk_windows::shell::file_transfer::bind_origin(self.view_hwnd,identity.source,identity.tab,identity.epoch);}
+        let previous_tab=self.shown_tab;
         let completed_request=self.pending.is_some();
         let completed_tab = self.pending.as_ref().map(|request| request.tab.id).or(self.shown_tab);
         let active_completion = completed_tab == Some(self.session.active_tab().id);
         let location=self.pending.as_ref().map(|p|p.tab.current()).filter(|l|matches!(l,ShellLocation::Search{..})).cloned().unwrap_or(location);
+        // The Shell can complete a navigation using a canonical GUID instead
+        // of the alias originally requested, or navigate without a pending tab.
+        if matches!(&location, ShellLocation::Shell { parsing_name, .. } if zsdesk_windows::shell::is_recycle_bin_name(parsing_name)) {
+            self.browser_role = BrowserRole::RecycleBin;
+        } else if self.browser_role == BrowserRole::RecycleBin {
+            self.browser_role = BrowserRole::Ordinary;
+            self.bin_contents = BinContents::default();
+        }
         let to_search=matches!(&location,ShellLocation::Search{..}) || self.pending.as_ref().is_some_and(|p|Some(p.tab.current())==self.search_result.as_ref());
         if to_search {
             if active_completion { self.search_result=Some(location.clone()); }
@@ -224,7 +365,13 @@ impl WindowState {
                         self.apply_default_columns(index);
                     }
                     if let (Some(browser),Some(view))=(&self.browser,&self.session.tabs[index].view) {
-                        unsafe {browser.restore_view(view);}
+                        if names.is_empty() {
+                            unsafe {browser.restore_view(view);}
+                        } else if let Ok(shell)=unsafe{browser.current_view()} {
+                            // A reveal owns the selection and scroll position. Replaying
+                            // an old tab's PIDLs can scroll away after enumeration.
+                            zsdesk_windows::shell::restore_view_layout(&shell,view);
+                        }
                     }
                     self.defer_selection(names,false);
                 }
@@ -236,8 +383,24 @@ impl WindowState {
             self.queued=Some(NavigationRequest::new(self.session.active_tab().clone()));
         }
         self.publish_listary_folder();
-        self.save();
+        // A preferences transaction needs a real primary session, not the
+        // default This PC tab. Only coalesce navigation within a saved tab.
+        let changed_tab = previous_tab.is_none() || previous_tab != self.shown_tab;
+        if self.picker.is_none() && self.queued.is_none() {
+            if changed_tab || self.session.bookmarks != self.bookmarks_saved
+                || unsafe { SetTimer(Some(self.hwnd), TIMER_NAV_SAVE, 420, None) } == 0
+            {
+                self.save();
+            }
+        }
         if !self.background_pane && self.queued.is_none() { self.restore_folder_layout(); }
+        if self.queued.is_none(){
+            // Picture templates can switch to icon view after OnNavigationComplete.
+            // Coalesce rapid navigation and only revisit the final layout.
+            unsafe{SetTimer(Some(self.hwnd),TIMER_SHELL_HEADER,160,None);}
+            self.schedule_name_fit();
+            self.sync_organizer();
+        }
         unsafe {self.rebuild_tabs();}
         if self.queued.is_none() {
             let current=self.current_location().clone();
@@ -245,7 +408,14 @@ impl WindowState {
             // click keeps the clicked row; any other navigation never opens
             // tree branches unless "展开到打开的文件夹" is on.
             if !self.background_pane && !matches!(&current,ShellLocation::Search{..}){if let Some(tree)=self.tree.as_ref().filter(|_|self.session.ui.show_tree) {
-                if from_tree {unsafe {tree.adopt_location(&current);}} else {unsafe {tree.select_location_with_policy(&current,self.navigation_auto_expand());}}
+                let _=unsafe{KillTimer(Some(self.hwnd),TIMER_NAV_TREE)};
+                if from_tree || self.picker.is_some() {
+                    // In Office pickers the left row is the starting location. Browsing
+                    // below it must not synchronously expand or steal focus from DefView.
+                    unsafe {tree.adopt_location(&current);}
+                } else if unsafe{SetTimer(Some(self.hwnd),TIMER_NAV_TREE,if changed_tab{50}else{125},None)}==0 {
+                    unsafe {tree.select_location_with_policy(&current,self.navigation_auto_expand());}
+                }
             }}
             self.theme_children();
             self.refresh_status();
@@ -270,9 +440,34 @@ impl WindowState {
         if let Some(request)=self.queued.take() {unsafe {self.request_navigation(request);}}
         else {unsafe{self.drain_open_requests();}}
     }
+    // Evict at most one tab per open. Enabling the preference must never
+    // close a whole restored session, and Ctrl+Shift+T bypasses the limit.
+    pub(super) fn make_tab_room(&mut self) {
+        if !self.session.ui.limit_folder_tabs || self.picker.is_some() {return;}
+        if let Some(index)=least_recent_tab(&self.session.tabs,self.session.active_tab,&self.recent_tabs,
+            [self.shown_tab,self.pending.as_ref().map(|r|r.tab.id),self.queued.as_ref().map(|r|r.tab.id)]) {
+            let removed=self.session.tabs.remove(index);
+            if index<self.session.active_tab{self.session.active_tab-=1;}
+            self.closed_tabs.push(removed);
+            if self.closed_tabs.len()>20{self.closed_tabs.remove(0);}
+        }
+    }
     pub(super) unsafe fn new_tab(&mut self,location:ShellLocation) {
+        if self.session.ui.reuse_folder_tabs && self.picker.is_none() {
+            if let Some(index)=folder_tab(&self.session.tabs,self.session.active_tab,&location){
+                unsafe{self.select_tab(index);}
+                return;
+            }
+        }
+        unsafe{self.fresh_tab(location);}
+    }
+    #[cfg_attr(test, track_caller)]
+    pub(super) unsafe fn fresh_tab(&mut self,location:ShellLocation) {
+        #[cfg(test)]
+        crate::runtime::trace(&format!("new-tab from {} this-pc={}", std::panic::Location::caller(), location==ShellLocation::ThisPc));
         unsafe {self.capture_active();}
         let id=self.session.take_id();
+        self.make_tab_room();
         self.session.tabs.push(ExplorerTab::new(id,location));
         self.session.active_tab=self.session.tabs.len()-1;
         unsafe {self.rebuild_tabs();self.navigate_current();}
@@ -324,7 +519,6 @@ impl WindowState {
     }
     pub(super) unsafe fn travel(&mut self,back:bool) {
         if self.pending.is_some(){return;}
-        unsafe {self.capture_active();}
         let mut tab=self.session.active_tab().clone();
         if (if back {tab.go_back()} else {tab.go_forward()}).is_some() {
             tab.view=None;unsafe {self.request_navigation(NavigationRequest::new(tab));}
@@ -420,7 +614,7 @@ impl WindowState {
             return;
         }
         let lower=text.trim().to_ascii_lowercase();
-        if !crate::edition::NETWORK && ["ftp://","sftp://","ssh://","smb://"].iter().any(|s|lower.starts_with(s)) {
+        if !crate::edition::network() && ["ftp://","sftp://","ssh://","smb://"].iter().any(|s|lower.starts_with(s)) {
             self.show_message(zsdesk_core::tr_format!("ZSDesk {} 不支持 FTP/SSH 地址，请使用网络版或全量版", crate::edition::name()));
             return;
         }
@@ -621,14 +815,58 @@ pub(super) fn window_text(hwnd:HWND)->String {
     #[test]
     fn admission_counts_posted_requests_and_rolls_back_post_failure() {
         let mut state = WindowState::new(ExplorerSession::default(), PathBuf::new(), None, false);
-        let request = || crate::instance::OpenRequest {location:ShellLocation::ThisPc,selection:None,selections:Vec::new()};
-        assert!(!state.enqueue_open(request(), || false));
+        let request = |i: usize| crate::instance::OpenRequest {
+            location: ShellLocation::Path(PathBuf::from(format!(r"E:\test\{i}"))),
+            selection: None, selections: Vec::new(),
+        };
+        assert!(!state.enqueue_open(request(0), || false));
         assert!(state.open_inbox.is_empty());
-        state.other_pane.open_requests.push_back(request());
-        for _ in 1..OPEN_LIMIT { assert!(state.enqueue_open(request(), || true)); }
-        assert!(!state.enqueue_open(request(), || panic!("full queue must reject before posting")));
+        state.other_pane.open_requests.push_back(request(0));
+        for i in 1..OPEN_LIMIT { assert!(state.enqueue_open(request(i), || true)); }
+        assert!(state.enqueue_open(request(OPEN_LIMIT-1), || panic!("duplicate was posted")));
+        assert!(!state.enqueue_open(request(OPEN_LIMIT), || panic!("full queue must reject before posting")));
         state.open_inbox.pop_front();
-        assert!(state.enqueue_open(request(), || true));
+        assert!(state.enqueue_open(request(OPEN_LIMIT), || true));
+    }
+    #[test]
+    fn burst_coalesces_same_reveal_but_keeps_distinct_items_and_order() {
+        let mut state = WindowState::new(ExplorerSession::default(), PathBuf::new(), None, false);
+        let request = |folder: &str, item: &str| crate::instance::OpenRequest {
+            location: ShellLocation::Path(folder.into()), selection: Some(item.into()), selections: Vec::new(),
+        };
+        assert!(state.enqueue_open(request(r"C:\a", "1.txt"), || true));
+        for _ in 0..50 {
+            let mut packet=request("c:/a/", "1.txt");
+            packet.selections.push(packet.selection.take().unwrap());
+            assert!(state.enqueue_open(packet, || panic!("duplicate request posted")));
+        }
+        for (folder, file) in [(r"C:\a", "2.txt"), (r"C:\b", "2.txt"), (r"C:\a", "1.txt")] {
+            assert!(state.enqueue_open(request(folder, file), || true));
+        }
+        assert_eq!(state.open_inbox.len(), 4);
+        state.session_ending=true;
+        assert!(!state.enqueue_open(request(r"C:\a","1.txt"), || panic!("closing window")));
+    }
+    #[test]
+    fn late_reveal_joins_only_the_matching_inflight_navigation() {
+        let mut state = WindowState::new(ExplorerSession::default(), PathBuf::new(), None, false);
+        let folder = ShellLocation::Path(r"C:\fixture".into());
+        let tab = ExplorerTab::new(state.session.active_tab().id, folder.clone());
+        state.pending = Some(NavigationRequest::new(tab));
+        let reveal = |name: &str| crate::instance::OpenRequest {
+            location: folder.clone(), selection: Some(name.into()), selections: Vec::new(),
+        };
+        for _ in 0..40 { unsafe { state.open_requested(reveal("a.txt")); } }
+        assert_eq!(state.pending.as_ref().unwrap().selection, [std::ffi::OsString::from("a.txt")]);
+        assert!(state.open_requests.is_empty());
+        for _ in 0..40 { unsafe { state.open_requested(reveal("b.txt")); } }
+        assert_eq!(state.open_requests.len(), 1);
+        unsafe { state.open_requested(reveal("a.txt")); }
+        assert_eq!(state.open_requests.len(), 2);
+        state.open_requests.clear();
+        state.pending.as_mut().unwrap().tab.id += 1;
+        unsafe { state.open_requested(reveal("a.txt")); }
+        assert_eq!(state.open_requests.len(), 1);
     }
     #[test]fn repeated_opens_of_active_folder_cannot_strand_the_reveal_queue(){
         let mut state=WindowState::new(ExplorerSession::default(),std::path::PathBuf::from("queue-test.json"),None,false);

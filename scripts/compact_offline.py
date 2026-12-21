@@ -70,10 +70,14 @@ def build(payload, work, compiler):
             records=[r for r in records if r[0]!="RemoveExistingProducts"]
         msilib.add_data(db,table,records)
     rows("Property",("UpgradeCode",guid("full/upgrade")),("ARPNOMODIFY","1"),("ARPNOREPAIR","1"),
-         ("SecureCustomProperties","OLDPRODUCTS;NEWERPRODUCT;INSTALLDIR;DESKTOPICON;MENUSHORTCUTS"))
+         ("ZSCORE","1"),("ZSDESKTOP","1"),("ZSNETWORK","1"),("ZSTHEME","0"),
+         ("SecureCustomProperties","OLDPRODUCTS;NEWERPRODUCT;INSTALLDIR;DESKTOPICON;MENUSHORTCUTS;ZSCORE;ZSDESKTOP;ZSNETWORK;ZSTHEME"))
     rows("Upgrade",(guid("full/upgrade"),None,version,None,512,None,"OLDPRODUCTS"),
          (guid("full/upgrade"),version,None,None,2,None,"NEWERPRODUCT"))
     rows("LaunchCondition",("NOT NEWERPRODUCT","A newer version of ZSDesk is installed."))
+    valid = ' AND '.join('(%s = "0" OR %s = "1")' % (key,key) for key in ("ZSCORE","ZSDESKTOP","ZSNETWORK","ZSTHEME"))
+    valid += ' AND (ZSCORE = "1" OR (ZSDESKTOP = "1" AND ZSNETWORK = "0" AND ZSTHEME = "0"))'
+    rows("LaunchCondition",("Installed OR ("+valid+")","Invalid ZSDesk module selection."))
     rows("InstallExecuteSequence",("RemoveExistingProducts","OLDPRODUCTS",1501))
     rows("Directory",("TARGETDIR",None,"SourceDir"),("LocalAppDataFolder","TARGETDIR","."),
          ("ProgramsDir","LocalAppDataFolder","Programs:."),("INSTALLDIR","ProgramsDir","ZSDesk:."),
@@ -104,17 +108,25 @@ def build(payload, work, compiler):
     rows("Media",(1,len(members),None,None,None,None))
     rows("Component",("Settings",guid("registration"),"INSTALLDIR",260,None,"InstallPath"))
     rows("FeatureComponents",("Main","Settings"))
+    # WriteIniValues participates in the same installation transaction as
+    # the program files. The bootstrapper carries saved choices across upgrades.
+    for key, value in [("Version","1"), ("Core","[ZSCORE]"), ("Desktop","[ZSDESKTOP]"),
+                       ("Network","[ZSNETWORK]"), ("Theme","[ZSTHEME]")]:
+        rows("IniFile",("Modules"+key,"ZSMOD.INI|zsdesk-modules.ini","INSTALLDIR","Modules",key,value,0,"Settings"))
     rows("Registry",("InstallPath",1,REGKEY,"Path","[INSTALLDIR]","Settings"),
          ("InstallProduct",1,REGKEY,"ProductCode","[ProductCode]","Settings"))
     app=identifier("F","ZSDesk.exe")
     for component,folder,condition,items in [
-        ("MenuLinks","MenuDir",'MENUSHORTCUTS <> "0"',[("MainLink","ZSDesk",None),("FencesLink","FENCES|ZSDesk Desktop Fences","--desktop")]),
+        ("MenuLinks","MenuDir",'MENUSHORTCUTS <> "0"',[("MainLink","ZSDesk",None)]),
+        ("CleanupLink","MenuDir",'MENUSHORTCUTS <> "0" AND ZSCORE = "1"',[("CleanLink","CLEAN|空间清理",None)]),
+        ("FenceLink","MenuDir",'MENUSHORTCUTS <> "0" AND ZSDESKTOP = "1" AND ZSCORE = "1"',[("FencesLink","FENCES|ZSDesk Desktop Fences","--desktop")]),
         ("DesktopLink","DesktopFolder",'DESKTOPICON = "1"',[("DeskLink","ZSDesk",None)])]:
         rows("Component",(component,guid(component),folder,260,condition,component))
         rows("FeatureComponents",("Main",component))
         rows("Registry",(component,1,REGKEY,component,"1",component))
         for key,label,args in items:
-            rows("Shortcut",(key,folder,label,component,"[#"+app+"]",args,None,None,None,None,1,"INSTALLDIR"))
+            target = identifier("F","空间清理.exe") if key=="CleanLink" else app
+            rows("Shortcut",(key,folder,label,component,"[#"+target+"]",args,None,None,None,None,1,"INSTALLDIR"))
     rows("RemoveFile",("CleanMenu","MenuLinks",None,"MenuDir",2))
     rows("CustomAction",("RestoreIntegration",18,app,"--uninstall-integration"))
     rows("InstallExecuteSequence",("RestoreIntegration",'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE',3150))

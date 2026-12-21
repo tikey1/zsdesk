@@ -12,6 +12,19 @@ use super::*;
     let drag=file_data_object(HWND::default(),&paths,None).unwrap();
     let files=FORMATETC{cfFormat:15,dwAspect:DVASPECT_CONTENT.0, lindex:-1,tymed:TYMED_HGLOBAL.0 as u32,..Default::default()};
     assert!(unsafe{drag.QueryGetData(&files)}.is_ok());
+    let folder = root.join("另一目录");
+    let address = address_data_object(HWND::default(), &zsdesk_core::model::explorer::ShellLocation::Path(folder.clone())).unwrap();
+    let dropped = crate::ole::hdrop_paths(&address);
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].canonicalize().unwrap(), folder.canonicalize().unwrap());
+    let text = FORMATETC { cfFormat: 13, ..files };
+    let mut medium = unsafe { address.GetData(&text) }.unwrap();
+    let memory = unsafe { medium.u.hGlobal };
+    let data = unsafe { GlobalLock(memory) };
+    assert!(!data.is_null());
+    assert_eq!(unsafe { PCWSTR(data.cast()).to_string() }.unwrap(), folder.to_string_lossy());
+    let _ = unsafe { GlobalUnlock(memory) };
+    unsafe { ReleaseStgMedium(&mut medium); }
     for cut in [false,true]{
         let data=file_data_object(HWND::default(),&paths,Some(cut)).unwrap();
         for name in [CFSTR_SHELLIDLIST,CFSTR_PREFERREDDROPEFFECT]{
@@ -249,7 +262,7 @@ fn window()->anyhow::Result<Window>{
 fn request(owner:HWND,paths:Vec<PathBuf>,destination:Option<PathBuf>,operation:Operation,clipboard:Option<u32>)->Request{
     let origin=capture_origin(owner);let root=unsafe{GetAncestor(owner,GA_ROOT)};let owner=if root.0.is_null(){owner}else{root};
     let access=Access::new(&paths,destination.as_deref(),operation);
-    Request{token:NEXT_OPERATION.fetch_add(1,Ordering::Relaxed),owner:owner.0 as isize,thread:unsafe{GetCurrentThreadId()},origin,paths,destination,operation,clipboard,reply:None,test_gate:None,access}
+    Request{direct:false,token:NEXT_OPERATION.fetch_add(1,Ordering::Relaxed),owner:owner.0 as isize,thread:unsafe{GetCurrentThreadId()},origin,paths,destination,operation,clipboard,reply:None,test_gate:None,access}
 }
 fn digest(path:&Path)->anyhow::Result<String>{
     let mut hash=Sha256::new();let mut file=fs::File::open(path)?;let mut buffer=[0u8;65536];
@@ -523,6 +536,44 @@ fn filesystem_cut_publishes_move_before_marking_the_source() -> anyhow::Result<(
         ensure!(publish_view_cut(&cut, before, || Ok(false), || panic!("stale cut marked")).is_err());
         ensure!(sequence() == before, "stale cut replaced the clipboard");
         unsafe { windows::Win32::System::Ole::OleSetClipboard(None::<&windows::Win32::System::Com::IDataObject>)?; }
+        Ok(())
+    })
+}
+
+
+#[test]
+#[ignore = "Run alone on a private window station with its own clipboard and ListView"]
+fn native_classic_cut_marks_only_selected_rows_until_clipboard_changes() -> anyhow::Result<()> {
+    with_private_transfer_station(&mut [false; 3], || {
+        use windows::Win32::UI::Controls::*;
+        unsafe { OleInitialize(None) }?;
+        let _apartment = Apartment;
+        unsafe { InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES
+        }) }.ok()?;
+        let owner = window()?;
+        let list = Window(unsafe { CreateWindowExW(WINDOW_EX_STYLE::default(), w!("SysListView32"), None,
+            WS_CHILD | WINDOW_STYLE(LVS_REPORT), 0, 0, 500, 300, Some(owner.0), None, None, None) }?);
+        for i in 0..3 {
+            let item = LVITEMW { iItem: i, mask: LVIF_STATE, stateMask: LVIS_SELECTED,
+                state: if i == 1 { Default::default() } else { LVIS_SELECTED }, ..Default::default() };
+            ensure!(unsafe { SendMessageW(list.0, LVM_INSERTITEMW, None, Some(LPARAM(&item as *const _ as isize))) }.0 == i as isize);
+        }
+        let flags = |index| unsafe { SendMessageW(list.0, LVM_GETITEMSTATE, Some(WPARAM(index)),
+            Some(LPARAM((LVIS_CUT.0 | LVIS_SELECTED.0) as isize))) }.0 as u32;
+        let selected = LVIS_SELECTED.0;
+        let cut = LVIS_CUT.0;
+        set_text(owner.0,"isolated clipboard epoch A")?;
+        cut_feedback::mark(owner.0, 2);
+        ensure!([flags(0),flags(1),flags(2)] == [selected|cut,0,selected|cut], "cut feedback was not scoped to the selection");
+        set_text(owner.0,"isolated clipboard epoch B")?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while flags(0) & cut != 0 {
+            ensure!(std::time::Instant::now() < deadline, "cut state survived a new clipboard");
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ensure!([flags(0),flags(1),flags(2)] == [selected,0,selected], "clearing cut flags also changed selection");
         Ok(())
     })
 }

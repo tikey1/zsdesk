@@ -1,6 +1,6 @@
 //! Menu definitions shared by the native Explorer chrome.
 pub use zsui::{core::Command as UiCommand, menu::{MenuItemSpec, MenuSpec}};
-use zsdesk_core::model::explorer::{BookmarkDisplay, NavigationDivider, AppearancePreferences, BackdropStyle, ColorScheme, CommandBarItem, CommandBarPreferences, ContextMenuMode, ContextMenuPreferences, ExplorerUi, PreviewProviderPreference, SearchBackendPreference};
+use zsdesk_core::model::explorer::{NavigationDivider, AppearancePreferences, BackdropStyle, ColorScheme, CommandBarItem, CommandBarPreferences, ContextMenuMode, ContextMenuPreferences, ExplorerUi, PreviewProviderPreference, SearchBackendPreference};
 
 pub fn entry(label: &str, id: &str, enabled: bool, checked: bool) -> MenuItemSpec {
     let item = MenuItemSpec::command(label, UiCommand::custom(id)).checked(checked);
@@ -136,6 +136,11 @@ pub fn more_menu(has_selection: bool, network: bool) -> MenuSpec {
 /// like their Windows 11 counterparts.
 pub fn command_glyph(id: &str) -> Option<(&'static str, bool)> {
     Some(match id {
+        _ if id.starts_with("link-") => (crate::theme::glyph::FOLDER,true),
+        "bookmark-category" | "new-folder" => (crate::theme::glyph::FOLDER, true),
+        "developer-storage" => ("\u{E74D}", true),
+        "reveal-result" => (crate::theme::glyph::FOLDER, false),
+        key if key.starts_with("level-") => (crate::theme::glyph::FOLDER, true),
         "undo" => ("\u{E7A7}", true),
         "select-all" => ("\u{E8B3}", true),
         "select-none" => ("\u{E8E6}", true),
@@ -216,6 +221,14 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
     buttons.push(MenuItemSpec::Separator);
     buttons.push(submenu(zsdesk_core::i18n::text("自定义命令"), custom_commands_menu(&ui.command_bar)));
     group(zsdesk_core::i18n::text("布局"), "settings-layout", vec![
+        entry(zsdesk_core::i18n::text("按文件名自动调整名称列宽"), "auto-name-width", true, ui.auto_name_width),
+        submenu(zsdesk_core::i18n::text("排序与文件夹标记"),vec![
+            entry(zsdesk_core::i18n::text("命令栏显示快捷排序"),"quick-sort-bar",true,ui.quick_sort_bar),
+            entry(zsdesk_core::i18n::text("图片与视频分辨率排序"),"media-resolution",true,ui.media_resolution),
+            MenuItemSpec::Separator,
+            entry(zsdesk_core::i18n::text("置顶常用文件夹"),"folder-pin-bar",true,ui.folder_pin_bar),
+            entry(zsdesk_core::i18n::text("在列表中显示颜色标记"),"folder-color-marks",true,ui.folder_color_marks),
+        ]),
         entry(zsdesk_core::i18n::text("命令栏"), "command-bar-visible", true, ui.command_bar.visible),
         submenu(zsdesk_core::i18n::text("命令栏按钮"), buttons),
         submenu(zsdesk_core::i18n::text("界面字号"),vec![
@@ -227,11 +240,6 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
         ]),
         entry(zsdesk_core::i18n::text("收藏栏"), "interface-bookmarks", true, ui.show_bookmarks),
         entry(zsdesk_core::i18n::text("资源管理器托盘图标"), "explorer-tray", true, ui.explorer_tray),
-        submenu(zsdesk_core::i18n::text("收藏栏样式"),vec![
-            entry(zsdesk_core::i18n::text("栏内展开分类"),"bookmarks-display-expanded",true,ui.bookmark_display==BookmarkDisplay::Expanded),
-            entry(zsdesk_core::i18n::text("分类下拉菜单"),"bookmarks-display-categories",true,ui.bookmark_display==BookmarkDisplay::Categories),
-            entry(zsdesk_core::i18n::text("单个收藏下拉按钮"),"bookmarks-display-dropdown",true,ui.bookmark_display==BookmarkDisplay::Dropdown),
-        ]),
         submenu(zsdesk_core::i18n::text("收藏栏位置"),vec![
             entry(zsdesk_core::i18n::text("上方"),"bookmarks-placement-top",true,!ui.bookmarks_on_right),
             entry(zsdesk_core::i18n::text("右侧"),"bookmarks-placement-right",true,ui.bookmarks_on_right),
@@ -247,6 +255,18 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
                 entry(zsdesk_core::i18n::text("隐藏分割线"),"navigation-divider-hidden",true,ui.navigation_divider==NavigationDivider::Hidden),
             ]),
         submenu(zsdesk_core::i18n::text("导航窗格选项"), vec![
+            submenu(zsdesk_core::i18n::text("项目间距"), vec![
+                entry(zsdesk_core::i18n::text("跟随系统"), "navigation-spacing-system", true, ui.navigation_spacing == NavigationSpacing::System),
+                entry(zsdesk_core::i18n::text("紧凑"), "navigation-spacing-compact", true, ui.navigation_spacing == NavigationSpacing::Compact),
+                entry(zsdesk_core::i18n::text("标准"), "navigation-spacing-normal", true, ui.navigation_spacing == NavigationSpacing::Normal),
+                entry(zsdesk_core::i18n::text("宽松"), "navigation-spacing-relaxed", true, ui.navigation_spacing == NavigationSpacing::Relaxed),
+            ]),
+            submenu(zsdesk_core::i18n::text("导航树样式"), vec![
+                entry(zsdesk_core::i18n::text("跟随系统"), "navigation-style-system", true, ui.navigation_style == NavigationStyle::System),
+                entry(zsdesk_core::i18n::text("经典（常显箭头）"), "navigation-style-classic", true, ui.navigation_style == NavigationStyle::Classic),
+                entry(zsdesk_core::i18n::text("现代（悬停箭头）"), "navigation-style-modern", true, ui.navigation_style == NavigationStyle::Modern),
+            ]),
+            MenuItemSpec::Separator,
             item(zsdesk_core::i18n::text("从快速访问移除…"), "quick-access-remove"),
             entry(zsdesk_core::i18n::text("展开到当前文件夹"), "navigation-auto-expand", true, ui.navigation_auto_expand.unwrap_or(false)),
             submenu(zsdesk_core::i18n::text("库"),vec![
@@ -264,7 +284,10 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
     ])
 }
 
+use zsdesk_core::model::explorer::{NavigationSpacing, NavigationStyle, NewTabSources};
+
 fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
+    let sources = ui.tab_sources();
     use zsdesk_core::model::explorer::TabPlacement;
     group(zsdesk_core::i18n::text("标签页"), "settings-tabs", vec![
         entry(zsdesk_core::i18n::text("标签栏在上方"), "tab-placement-top", true, ui.tab_placement == TabPlacement::Top),
@@ -282,11 +305,25 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
             item(zsdesk_core::i18n::text("其他标签颜色…"),"tab-color-inactive"),
             item(zsdesk_core::i18n::text("恢复主题配色"),"tab-color-default"),
         ]),
-        entry(zsdesk_core::i18n::text("紧凑侧边标签"), "side-tabs-compact", true, ui.side_tabs_compact),
+        submenu(zsdesk_core::i18n::text("侧边标签密度"), vec![
+            entry(zsdesk_core::i18n::text("标准"), "side-tabs-normal", true, !ui.side_tabs_compact && !ui.dense_side_tabs),
+            entry(zsdesk_core::i18n::text("紧凑侧边标签"), "side-tabs-medium", true, ui.side_tabs_compact && !ui.dense_side_tabs),
+            entry(zsdesk_core::i18n::text("超紧凑"), "side-tabs-dense", true, ui.dense_side_tabs),
+        ]),
+        entry(zsdesk_core::i18n::text("复用已打开的文件夹标签"), "reuse-folder-tabs", true, ui.reuse_folder_tabs),
+        entry(zsdesk_core::i18n::text("自动收起较少使用的标签（保留 10 个未锁定标签）"), "limit-folder-tabs", true, ui.limit_folder_tabs),
         entry(zsdesk_core::i18n::text("恢复侧边标签宽度"), "side-tabs-width-reset", ui.tab_placement != TabPlacement::Top, false),
         MenuItemSpec::Separator,
         entry(zsdesk_core::i18n::text("双击关闭标签页"), "double-click-close-tab", true, ui.double_click_close_tab),
         entry(zsdesk_core::i18n::text("右键直接关闭标签页"), "right-click-close-tab", true, ui.right_click_close_tab),
+        submenu(zsdesk_core::i18n::text("默认在新标签页中打开"), vec![
+            entry(zsdesk_core::i18n::text("全部来源"), "open-folders-new-tab", true, sources == NewTabSources::uniform(true)),
+            MenuItemSpec::Separator,
+            entry(zsdesk_core::i18n::text("收藏栏"), "open-in-tab-bookmarks", true, sources.bookmarks),
+            entry(zsdesk_core::i18n::text("导航窗格"), "open-in-tab-tree", true, sources.tree),
+            entry(zsdesk_core::i18n::text("文件列表与预览"), "open-in-tab-files", true, sources.files),
+            entry(zsdesk_core::i18n::text("地址栏子目录菜单"), "open-in-tab-address", true, sources.address_menu),
+        ]),
         entry(zsdesk_core::i18n::text("关闭标签页提示"), "confirm-close-tab", true, ui.confirm_close_tab),
         entry(zsdesk_core::i18n::text("关闭窗口提示"), "confirm-close-window", true, ui.confirm_close_window),
         submenu(zsdesk_core::i18n::text("新标签页打开位置"),vec![
@@ -307,6 +344,10 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
 
 fn preview_settings(ui: &ExplorerUi) -> MenuItemSpec {
     group(zsdesk_core::i18n::text("预览与操作"), "settings-preview", vec![
+        submenu(zsdesk_core::i18n::text("文件操作"), vec![
+            entry(zsdesk_core::i18n::text("快速移动（同盘，不覆盖）"), "fast-move", true, ui.fast_move),
+            entry(zsdesk_core::i18n::text("快速删除（确认后永久删除）"), "fast-delete", true, ui.fast_delete),
+        ]),
         item(zsdesk_core::i18n::text("文件颜色标签…"), "file-colors"),
         entry(zsdesk_core::i18n::text("双击空白处返回上一级"),"double-click-blank-up",true,ui.double_click_blank_up),
         entry(zsdesk_core::i18n::text("单击文件夹空白处返回上一级"),"single-click-blank-up",true,ui.single_click_blank_up),
@@ -392,9 +433,6 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "interface-text-115"=>ui.interface_text_percent=115,
         "interface-text-130"=>ui.interface_text_percent=130,
         "interface-text-150"=>ui.interface_text_percent=150,
-        "bookmarks-display-expanded"=>ui.bookmark_display=BookmarkDisplay::Expanded,
-        "bookmarks-display-categories"=>ui.bookmark_display=BookmarkDisplay::Categories,
-        "bookmarks-display-dropdown"=>ui.bookmark_display=BookmarkDisplay::Dropdown,
         "navigation-divider-hover"=>ui.navigation_divider=NavigationDivider::Hover,
         "navigation-divider-always"=>ui.navigation_divider=NavigationDivider::Always,
         "navigation-divider-hidden"=>ui.navigation_divider=NavigationDivider::Hidden,
@@ -403,6 +441,25 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "dual-pane" => ui.dual_pane = !ui.dual_pane,
         "double-click-close-tab" => ui.double_click_close_tab = !ui.double_click_close_tab,
         "right-click-close-tab" => ui.right_click_close_tab = !ui.right_click_close_tab,
+        "open-folders-new-tab" => ui.set_tab_sources(NewTabSources::uniform(ui.tab_sources() != NewTabSources::uniform(true))),
+        "open-in-tab-bookmarks" | "open-in-tab-tree" | "open-in-tab-files" | "open-in-tab-address" => {
+            let mut sources = ui.tab_sources();
+            let field = match choice {
+                "open-in-tab-bookmarks" => &mut sources.bookmarks,
+                "open-in-tab-tree" => &mut sources.tree,
+                "open-in-tab-files" => &mut sources.files,
+                _ => &mut sources.address_menu,
+            };
+            *field = !*field;
+            ui.set_tab_sources(sources);
+        }
+        "navigation-spacing-system" => ui.navigation_spacing = NavigationSpacing::System,
+        "navigation-spacing-compact" => ui.navigation_spacing = NavigationSpacing::Compact,
+        "navigation-spacing-normal" => ui.navigation_spacing = NavigationSpacing::Normal,
+        "navigation-spacing-relaxed" => ui.navigation_spacing = NavigationSpacing::Relaxed,
+        "navigation-style-system" => ui.navigation_style = NavigationStyle::System,
+        "navigation-style-classic" => ui.navigation_style = NavigationStyle::Classic,
+        "navigation-style-modern" => ui.navigation_style = NavigationStyle::Modern,
         "confirm-close-tab" => ui.confirm_close_tab = !ui.confirm_close_tab,
         "confirm-close-window" => ui.confirm_close_window = !ui.confirm_close_window,
         "double-click-blank-up"=>{
@@ -427,7 +484,20 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "tab-placement-top"=>ui.tab_placement=zsdesk_core::model::explorer::TabPlacement::Top,
         "tab-placement-left"=>ui.tab_placement=zsdesk_core::model::explorer::TabPlacement::Left,
         "tab-placement-right"=>ui.tab_placement=zsdesk_core::model::explorer::TabPlacement::Right,
-        "side-tabs-compact"=>ui.side_tabs_compact=!ui.side_tabs_compact,
+        "side-tabs-compact"=>{ui.side_tabs_compact=!ui.side_tabs_compact;ui.dense_side_tabs=false;},
+        "side-tabs-normal"|"side-tabs-medium"|"side-tabs-dense"=>{
+            ui.side_tabs_compact=choice!="side-tabs-normal";
+            ui.dense_side_tabs=choice=="side-tabs-dense";
+        },
+        "reuse-folder-tabs"=>ui.reuse_folder_tabs=!ui.reuse_folder_tabs,
+        "limit-folder-tabs"=>ui.limit_folder_tabs=!ui.limit_folder_tabs,
+        "auto-name-width"=>ui.auto_name_width=!ui.auto_name_width,
+        "quick-sort-bar"=>ui.quick_sort_bar=!ui.quick_sort_bar,
+        "media-resolution"=>ui.media_resolution=!ui.media_resolution,
+        "folder-pin-bar"=>ui.folder_pin_bar=!ui.folder_pin_bar,
+        "folder-color-marks"=>ui.folder_color_marks=!ui.folder_color_marks,
+        "fast-move"=>ui.fast_move=!ui.fast_move,
+        "fast-delete"=>ui.fast_delete=!ui.fast_delete,
         "side-tabs-width-reset"=>ui.side_tabs_width=210,
         "space-preview" => ui.space_preview = !ui.space_preview,
         "space-preview-builtin" => ui.space_preview = true,
@@ -619,11 +689,10 @@ pub fn tab_list_menu(titles: &[String], active: usize, can_restore: bool) -> Men
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]fn all_bookmark_and_divider_modes_and_font_presets_apply_and_roundtrip(){
+    #[test]fn bookmark_style_is_implicit_and_divider_and_font_presets_roundtrip(){
         let mut ui=ExplorerUi::default();
-        for (id,mode) in [("expanded",BookmarkDisplay::Expanded),("categories",BookmarkDisplay::Categories),("dropdown",BookmarkDisplay::Dropdown)]{
-            assert!(apply_interface_setting(&mut ui,&format!("bookmarks-display-{id}")));assert_eq!(ui.bookmark_display,mode);
-        }
+        let all=nested_ids(&interface_settings_menu(&ui));
+        assert!(!all.iter().any(|id|id.starts_with("bookmarks-display-")||id=="bookmark-hover-switch"));
         for (id,idle,hover) in [("always",true,true),("hover",false,true),("hidden",false,false)]{
             assert!(apply_interface_setting(&mut ui,&format!("navigation-divider-{id}")));
             assert_eq!(ui.navigation_divider.visible(false,false),idle);assert_eq!(ui.navigation_divider.visible(true,false),hover);
@@ -813,6 +882,60 @@ mod tests {
             assert!(apply_interface_setting(&mut ui, id));
             assert_eq!((ui.confirm_close_tab, ui.confirm_close_window), (tab, window));
         }
+        assert_eq!(ui, original);
+    }
+
+    #[test]
+    fn independent_tab_sources_and_tree_presentation() {
+        let mut ui = ExplorerUi::default();
+        let ids = nested_ids(&menu(vec![tab_settings(&ui)]));
+        for action in ["open-in-tab-files","open-in-tab-tree","open-in-tab-address","open-in-tab-bookmarks"] {
+            assert!(ids.contains(&action.to_owned()));
+        }
+        for action in ["open-in-tab-bookmarks","open-in-tab-tree","navigation-style-modern","navigation-spacing-relaxed"] {
+            assert!(apply_interface_setting(&mut ui, action));
+        }
+        assert_eq!(ui.tab_sources(), NewTabSources { bookmarks:true, tree:true, ..Default::default() });
+        assert_eq!((ui.navigation_style,ui.navigation_spacing), (NavigationStyle::Modern,NavigationSpacing::Relaxed));
+        assert!(apply_interface_setting(&mut ui, "open-folders-new-tab"));
+        assert_eq!(ui.tab_sources(), NewTabSources::uniform(true));
+        assert!(apply_interface_setting(&mut ui, "open-folders-new-tab"));
+        assert_eq!(ui.tab_sources(), NewTabSources::uniform(false));
+    }
+
+    #[test]
+    fn organizer_features_are_opt_in_and_independent(){
+        let mut ui=ExplorerUi::default();
+        assert!(!ui.quick_sort_bar&&!ui.media_resolution&&!ui.folder_pin_bar&&!ui.folder_color_marks);
+        let baseline=ui.clone();
+        let all=nested_ids(&interface_settings_menu(&ui));
+        for id in ["quick-sort-bar","media-resolution","folder-pin-bar","folder-color-marks"]{
+            assert!(all.contains(&id.to_owned()));
+            assert!(apply_interface_setting(&mut ui,id));
+            assert!(apply_interface_setting(&mut ui,id));
+            assert_eq!(ui,baseline);
+        }
+    }
+
+    #[test]
+    fn folder_and_transfer_options_roundtrip_without_enabling_permanent_delete() {
+        let mut ui=ExplorerUi::default();
+        assert!(ui.auto_name_width && ui.reuse_folder_tabs && !ui.limit_folder_tabs && !ui.fast_move && !ui.fast_delete);
+        for command in ["auto-name-width","reuse-folder-tabs","limit-folder-tabs","fast-move","fast-delete"]{
+            assert!(apply_interface_setting(&mut ui,command));
+        }
+        assert!(!ui.auto_name_width && !ui.reuse_folder_tabs && ui.limit_folder_tabs && ui.fast_move && ui.fast_delete);
+        assert!(command_glyph("developer-storage").is_some());
+    }
+    #[test]
+    fn opening_folders_in_a_new_tab_is_opt_in_and_reversible() {
+        let mut ui = ExplorerUi::default();
+        let original = ui.clone();
+        assert!(!ui.open_folders_in_new_tab);
+        assert!(nested_ids(&menu(vec![tab_settings(&ui)])).contains(&"open-folders-new-tab".to_owned()));
+        assert!(apply_interface_setting(&mut ui, "open-folders-new-tab"));
+        assert!(ui.open_folders_in_new_tab);
+        assert!(apply_interface_setting(&mut ui, "open-folders-new-tab"));
         assert_eq!(ui, original);
     }
 

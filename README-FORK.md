@@ -2,12 +2,15 @@
 
 这是 [`qiu7824/zsdesk`](https://github.com/qiu7824/zsdesk) 的 fork（建 fork 时基于 v0.3.11，
 2026-11-15 同步上游 v0.3.12 `cb465e8`，2026-11-30 同步上游 v0.4.5 `9fbb767`，
-2026-12-07 同步上游 **v0.4.6** `df610ab`，2026-12-12 同步上游 **v0.4.7** `498a75f`），
+2026-12-07 同步上游 **v0.4.6** `df610ab`，2026-12-12 同步上游 **v0.4.7** `498a75f`，
+2026-12-21 同步上游 **v0.5.1** `4b63704`），
 用于把 UI 从 ZSUI 迁移到 Core UI、把图片预览与 GuoheView 强关联，并采用
 Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能，桌面格子（desktop fences）
 相关代码已按用户要求移除**（2026-11-30）。
 
-> **最新状态（2026-12-12，v0.4.7 同步，CI 待判读）**：同步上游 `498a75f`（v0.4.7，8 提交 / 62 文件 / +2,594-850）。
+> **最新状态（2026-12-21，v0.5.1 同步，CI 待判读）**：同步上游 `4b63704`（v0.5.1，历次最大同步：145 文件 / +24,492-1,092，跨 v0.4.8–v0.5.1 四版本）。用户拍板三项：① 一次合并 + 彻底清理；② 纳入空间清理子系统并修复；③ 版本升 0.5.1。合并后 20 处内容冲突 + 5 个 modify/delete 已裁决，桌面引用重接 `folder_services`。**fork 三条契约保持**：桌面格子物理删除、Everything 不强制集成、动态 CRT（`/MD`，禁 `target-feature=+crt-static`，Gate S7 / REDIST 不变）；唯一 edition `full` features 仍为 `network`，版本升 0.5.1。`crates/zsdesk-coreui` 的 workspace member 与 lock 中 `zsdesk-coreui 0.1.0` 保持不动；Cargo.lock 整取上游并回填 coreui 块，`packaging/zsui-revision.txt` 更新为上游 `9631f077`。本机无 cargo/rustc，仅做静态复核，**未经编译，以 CI 判读为准**（未出结果前不得称通过）。
+>
+> **历史状态（2026-12-12，v0.4.7 同步，CI 待判读）**：同步上游 `498a75f`（v0.4.7，8 提交 / 62 文件 / +2,594-850）。
 > **用户拍板两项**：① `try_open_program` 采用**纯本地移植**（`ShellExecuteW`，不依赖已删除的桌面 Shell 视图）；② 版本号同步升 **0.4.7**。
 > **fork 三条契约保持**：桌面格子代码物理删除、Everything 不强制集成、动态 CRT（`/MD`，禁 `target-feature=+crt-static`，Gate S7 / REDIST 不变）。
 > 文件夹侧改动全量保留（explorer 转发、快捷方式解析、270 对话框与书签导入等）；`crates/zsdesk-coreui` 的 workspace member 与 lock 中 `zsdesk-coreui 0.1.0` 保持不动。

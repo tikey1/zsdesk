@@ -80,6 +80,9 @@ pub use drawn_menu::{paint_command_icon,paint_custom_command_icon};
 #[path="menu_target.rs"]
 mod menu_target;
 pub use menu_target::ViewMenuTarget;
+pub fn selected_view_item_at(view: HWND, position: LPARAM) -> bool {
+    menu_target::selected_at(view, position)
+}
 pub fn classify_view_menu_point(view:HWND,source:HWND,position:LPARAM)->ViewMenuTarget{menu_target::classify(view,source,position)}
 pub fn drawn_menu_open()->bool{drawn_menu::is_open()}
 pub fn drawn_menu_window()->Option<HWND>{drawn_menu::popup_window()}
@@ -162,7 +165,7 @@ extern "C" { fn zs_menu_shared_host(enabled:i32); fn zs_menu_set_working_directo
 const CMIC_MASK_UNICODE: u32 = 0x4000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum MenuOutcome { Dismissed, Application(u32), Rename, Open, Explore, ShellInvoked, NativeHandled, CompressZip, Copy, Cut, Paste, PinInExplorer, ChooseApplication, Share, Delete{permanent:bool} }
+pub enum MenuOutcome { NewTabHere,NewWindowHere,PinTaskbar,ToggleFolderPin,MarkColor,Dismissed, Application(u32), Rename, Open, Explore, RevealResult, NewFolder, QuickAccessChanged, ShellInvoked, NativeHandled, CompressZip, Copy, Cut, Paste, PinInExplorer, ChooseApplication, Share, Delete{permanent:bool} }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuInterceptions { pub rename: bool, pub open: bool, pub file_actions:bool }
@@ -282,8 +285,13 @@ pub(crate) fn public_menu_timings()->(u64,u64){(PUBLIC_BIND_MICROS.with(Cell::ge
 /// retain Shell command identities while hiding the selected functions.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContextMenuOptions {
+    /// The requesting window controls the palette, including on a reused worker.
+    #[serde(default)]
+    pub color_scheme: zsdesk_core::model::explorer::ColorScheme,
     #[serde(default)]
     pub quick_first:bool,
+    #[serde(default)]pub pin_folder:Option<bool>,
+    #[serde(default)]pub mark_color:bool,
     #[serde(default)]
     pub native_first_page_apps:Option<Vec<String>>,
     pub modern: bool,
@@ -296,7 +304,7 @@ pub struct ContextMenuOptions {
     pub show_wps: bool,
 }
 impl Default for ContextMenuOptions {
-    fn default() -> Self { Self { quick_first:false,native_first_page_apps:None,modern:true,drawn:true,hidden_verbs:Vec::new(),shown_verbs:Vec::new(),show_seven_zip:true,show_wps:true } }
+    fn default() -> Self { Self { color_scheme: Default::default(),quick_first:false,pin_folder:None,mark_color:false,native_first_page_apps:None,modern:true,drawn:true,hidden_verbs:Vec::new(),shown_verbs:Vec::new(),show_seven_zip:true,show_wps:true } }
 }
 /// SHA-256 of the only `Windows.UI.FileExplorer.dll` build whose private
 /// presenter ABI `native/shell_menu.cpp` supports (`kExpectedMenuSha256`).
@@ -525,7 +533,10 @@ pub fn forward_menu_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT>
     handled
 }
 
+#[path="host_commands.rs"]mod host_commands;
 pub struct ShellMenu {
+    file_host_mask:Cell<u8>,
+    file_host:Cell<bool>,
     menu: IContextMenu,
     hmenu: HMENU,
     owns_menu:Cell<bool>,
@@ -541,12 +552,13 @@ pub struct ShellMenu {
     /// A top-level "新建文件夹" shortcut whose ShellNew submenu is initialized
     /// only when the user actually chooses it.
     exposed_new_folder:Cell<bool>,
+    host_new_folder: Cell<bool>,
 }
 
 impl ShellMenu {
     pub fn new(menu: IContextMenu) -> Result<Self> {
         let hmenu = unsafe { CreatePopupMenu()? };
-        Ok(Self { menu, hmenu,owns_menu:Cell::new(true), recycle_bin:false,recycle_contents:false,background:false,input_flags:Cell::new(0), extended: Cell::new(false),optimized:Cell::new(None),directory:RefCell::new(None),exposed_new_folder:Cell::new(false) })
+        Ok(Self { menu, hmenu,file_host_mask:Cell::new(0),file_host:Cell::new(false),owns_menu:Cell::new(true), recycle_bin:false,recycle_contents:false,background:false,input_flags:Cell::new(0), extended: Cell::new(false),optimized:Cell::new(None),directory:RefCell::new(None),exposed_new_folder:Cell::new(false),host_new_folder:Cell::new(false) })
     }
     pub fn new_background(menu:IContextMenu)->Result<Self>{let mut value=Self::new(menu)?;value.background=true;Ok(value)}
 
@@ -630,6 +642,10 @@ impl ShellMenu {
     }
 
     pub fn hmenu(&self) -> HMENU { self.hmenu }
+    pub fn file_manager_commands(&self,folder:bool,exe:bool,options:&ContextMenuOptions)->Result<()>{
+        self.file_host.set(folder||exe);
+        host_commands::normalize(self,folder,exe,options)
+    }
     pub fn set_input_context(&self,keyboard:bool,f10:bool){self.input_flags.set(u32::from(keyboard)|(u32::from(keyboard&&f10)<<1));}
     pub fn set_directory(&self,path:Option<&std::path::Path>){
         use std::os::windows::ffi::OsStrExt;
@@ -646,6 +662,9 @@ impl ShellMenu {
             })
         }).ok_or_else(||windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32),"当前文件夹没有可用的新建命令"))?;
         let Some(command)=self.track_unfiltered_initialized(owner,sub,point,true)?else{return Ok(MenuOutcome::Dismissed);};
+        if self.host_new_folder.get() && self.verb(command).is_some_and(|v| v.eq_ignore_ascii_case("newfolder")) {
+            return Ok(MenuOutcome::NewFolder);
+        }
         before()?;self.invoke(owner,command,Some(point),false,false)?;Ok(MenuOutcome::ShellInvoked)
     }
 
@@ -746,7 +765,9 @@ impl ShellMenu {
         let result = self.track_populated(owner,point,pidls,folder,background,browser,
             application_count + extra.count(),intercept,before)?;
         if let MenuOutcome::Application(id) = result {
+            if self.file_host.get(){if let Some(action)=host_commands::action(id){return Ok(action);}}
             if id == EXPOSED_NEW_FOLDER && self.exposed_new_folder.get() {
+                if self.host_new_folder.get() { return Ok(MenuOutcome::NewFolder); }
                 return self.invoke_exposed_new_folder(owner, before);
             }
             if extra.handles(id) {
@@ -762,6 +783,7 @@ impl ShellMenu {
         let intercept=if self.recycle_contents{MenuInterceptions::default()}else{intercept};
         let mut applications = application_ids(application_count)?;
         if self.exposed_new_folder.get() { applications.push(EXPOSED_NEW_FOLDER); }
+        for i in 0..6{if self.file_host_mask.get()&(1<<i)!=0{applications.push(host_commands::TAB+i);}}
         let options=context_menu_options();
         #[cfg(all(target_arch="x86_64",target_env="msvc"))]
         if !options.drawn&&uses_modern_presenter(options.modern,self.extended.get()&&self.input_flags.get()&2==0,application_count,background,folder.is_some()){
@@ -818,6 +840,11 @@ impl ShellMenu {
             shift:bool,control:bool,before:&mut dyn FnMut()->Result<()>)->Result<MenuOutcome>{
         if !Self::is_shell_id(command) { return Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80070057u32 as i32))); }
         let verb=self.verb(command);
+        if self.host_new_folder.get()
+            && verb.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("newfolder")) {
+            return Ok(MenuOutcome::NewFolder);
+        }
+        if self.file_host.get(){if let Some(action)=verb.as_deref().and_then(host_commands::verb_action){return Ok(action);}}
         if let Some(action) = intercepted_verb(verb.as_deref(), intercept,shift) { return Ok(action); }
         before()?;
         if let Err(error)=self.invoke(owner,command,point,shift,control){
@@ -825,6 +852,10 @@ impl ShellMenu {
                 return Ok(MenuOutcome::PinInExplorer);
             }
             return Err(error);
+        }
+        if verb.as_deref().is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(),
+            "pintohome" | "unpinfromhome" | "removefromhome" | "removefromfrequent" | "removefromrecent")) {
+            return Ok(MenuOutcome::QuickAccessChanged);
         }
         Ok(MenuOutcome::ShellInvoked)
     }
@@ -879,9 +910,25 @@ impl ShellMenu {
         canonical_verb(&self.menu, id)
     }
 
-    /// Promote the provider's existing folder template without replacing its
-    /// command ID, working directory, collision handling or create callback.
-    ///
+    /// The host selects the result itself, including a .lnk file. The Shell's
+    /// shortcut-target location command remains a separate action.
+    pub fn insert_result_location(&self) -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{InsertMenuW, MF_STRING};
+        let text = zsdesk_core::i18n::wide("打开所在文件夹");
+        let count = unsafe { GetMenuItemCount(Some(self.hmenu)) }.max(0);
+        let open = (0..count).find(|&index| {
+            let id = unsafe { GetMenuItemID(self.hmenu, index) };
+            Self::is_shell_id(id) && self.verb(id).is_some_and(|v| v.eq_ignore_ascii_case("open"))
+        });
+        let index = open.map_or(0, |i| i + 1) as u32;
+        unsafe { InsertMenuW(self.hmenu, index, MF_BYPOSITION | MF_STRING, APP_FIRST as usize, PCWSTR(text.as_ptr())) }
+    }
+
+    /// Route filesystem creation to the original file view and its selection queue.
+    pub fn route_new_folders_to_host(&self) {
+        self.host_new_folder.set(self.background && !self.recycle_bin);
+    }
+
     /// Initializing the ShellNew ("新建") submenu enumerates every registered
     /// document template, which costs tens to hundreds of milliseconds on each
     /// background right-click. Explorer defers that work until the submenu is
@@ -1019,6 +1066,7 @@ pub(super) fn canonical_verb(context: &IContextMenu, id: u32) -> Option<String> 
     // The deferred top-level shortcut presents as the provider's NewFolder
     // command (icon, catalog identity); it is dispatched by ShellMenu itself.
     if id == EXPOSED_NEW_FOLDER { return Some("NewFolder".into()); }
+    if let Some(v)=host_commands::canonical(id){return Some(v.into());}
     if !ShellMenu::is_shell_id(id) { return None; }
     canonical_verb_at_offset(context, id - SHELL_FIRST)
 }
@@ -1122,6 +1170,7 @@ unsafe extern "system" fn view_menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     }
     if let Some(result) = forward_menu_message(msg, wp, lp) { return result; }
     let state = unsafe { &*(data as *const ViewMenuState) };
+    let modern = state.modern.get();
     if msg==windows::Win32::UI::WindowsAndMessaging::WM_NOTIFY && lp.0!=0 {
         use windows::Win32::UI::{Controls::{NMHDR,LVN_BEGINDRAG},Shell::IResultsFolder};
         let header=unsafe{&*(lp.0 as *const NMHDR)};
@@ -1135,6 +1184,9 @@ unsafe extern "system" fn view_menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     if msg==WM_CONTEXTMENU{
         let source=HWND(wp.0 as*mut _);
         if control_owns_context_menu(hwnd,source){return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
+        // Accessibility can dispatch WM_NCDESTROY. Hold the COM view, not a
+        // reference to subclass storage, across those calls.
+        let view = state.view.clone();
         let target=match menu_target::prepare(hwnd,source,lp){
             Ok(target)=>target,
             Err(error)=>{diagnostic("native-hit-fallback",error.code());return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
@@ -1142,7 +1194,7 @@ unsafe extern "system" fn view_menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         if target==ViewMenuTarget::NativeControl{return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
         if target==ViewMenuTarget::Unresolved{return unsafe{DefSubclassProc(hwnd,msg,wp,lp)};}
         if let Some(delegate)=VIEW_MENU_DELEGATE.with(Cell::get){
-            let view=state.view.clone();
+            if unsafe { view.GetWindow() }.ok() != Some(hwnd) { return LRESULT(0); }
             diagnostic("main-context-delegate",windows::core::HRESULT(0));
             let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||delegate(hwnd,&view,source,lp,target)))
                 .unwrap_or_else(|_|Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8000ffffu32 as i32))));
@@ -1155,8 +1207,9 @@ unsafe extern "system" fn view_menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             return LRESULT(0);
         }
     }
-    if msg == WM_CONTEXTMENU && !state.modern.get() {
-        let view = state.view.clone();
+    if msg == WM_CONTEXTMENU {
+        let Ok(view) = attached_menu_view(hwnd) else { return LRESULT(0); };
+        if modern { return unsafe { DefSubclassProc(hwnd, msg, wp, lp) }; }
         // Both mouse and keyboard requests are owned by this filtered menu.
         // Retrying through the Shell after a handler fails would build another
         // menu synchronously and could reveal commands disabled by the user.

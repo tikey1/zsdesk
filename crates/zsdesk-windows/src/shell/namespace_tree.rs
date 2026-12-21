@@ -48,13 +48,14 @@ use windows::{
         },
     },
 };
-use zsdesk_core::model::explorer::ShellLocation;
+use zsdesk_core::model::explorer::{ShellLocation, NavigationSpacing, NavigationStyle};
 
 use super::{
     events::WM_TREE_NAVIGATE,
     shell_item::{location_from_shell_item, shell_item},
 };
 
+#[path="quick_pins.rs"]mod quick_pins;
 const S_FALSE: HRESULT = HRESULT(1);
 const SYNC_TIMER:usize=0x5a53_5359;
 const QUICK_ACCESS:&str="shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}";
@@ -110,9 +111,11 @@ pub struct NamespaceTreeOptions {
     pub show_recycle_bin:bool,
     pub show_network:bool,
     pub expand_this_pc:Option<bool>,
+    pub spacing: NavigationSpacing,
+    pub style: NavigationStyle,
 }
 impl Default for NamespaceTreeOptions {
-    fn default()->Self {Self{show_libraries:None,show_recycle_bin:true,show_network:true,expand_this_pc:None}}
+    fn default()->Self {Self{show_libraries:None,show_recycle_bin:true,show_network:true,expand_this_pc:None,spacing:NavigationSpacing::System,style:NavigationStyle::System}}
 }
 
 thread_local! {
@@ -133,6 +136,8 @@ pub struct NamespaceTreeHost {
     tree: INameSpaceTreeControl,
     events: INameSpaceTreeControlEvents,
     _filter: IShellItemFilter,
+    quick_access: Option<IShellItem>,
+    _quick_access_changes: Option<super::notify::ChangeNotify>,
     advise_cookie: u32,
     hwnd: HWND,
     last_location: Rc<RefCell<Option<IShellItem>>>,
@@ -141,6 +146,8 @@ pub struct NamespaceTreeHost {
     pending_sync:Rc<PendingTreeSync>,
     bounds:Cell<RECT>,
     libraries_visible: bool,
+    spacing: NavigationSpacing,
+    style: NavigationStyle,
 }
 
 impl NamespaceTreeHost {
@@ -166,9 +173,10 @@ impl NamespaceTreeHost {
     pub unsafe fn create_with_options(parent:HWND,rect:RECT,location:&ShellLocation,options:NamespaceTreeOptions)->Result<Self> {
         let initial=initial_root(location);
         let tree: INameSpaceTreeControl = unsafe { CoCreateInstance(&NamespaceTreeControl, None, CLSCTX_INPROC_SERVER)? };
-        let style = (NSTCS_HASEXPANDOS.0 | NSTCS_ROOTHASEXPANDO.0 | NSTCS_FULLROWSELECT.0
+        let mut style = (NSTCS_HASEXPANDOS.0 | NSTCS_ROOTHASEXPANDO.0 | NSTCS_FULLROWSELECT.0
             | NSTCS_SHOWSELECTIONALWAYS.0 | NSTCS_AUTOHSCROLL.0 | NSTCS_ALLOWJUNCTIONS.0
             | NSTCS_NOEDITLABELS.0 | NSTCS_FADEINOUTEXPANDOS.0 | NSTCS_TABSTOP.0) as u32;
+        if options.style == NavigationStyle::Classic { style &= !(NSTCS_FADEINOUTEXPANDOS.0 as u32); }
         let bounds = navigation_rect(rect, unsafe { GetDpiForWindow(parent) });
         unsafe { tree.Initialize(parent, &bounds, style)? };
         let hwnd = unsafe { tree.cast::<IOleWindow>().and_then(|w| w.GetWindow()).unwrap_or_default() };
@@ -176,7 +184,12 @@ impl NamespaceTreeHost {
         if let Ok(extended) = tree.cast::<INameSpaceTreeControl2>() {
             let base = NSTCS2_INTERRUPTNOTIFICATIONS | NTSCS2_NOSINGLETONAUTOEXPAND;
             let mask = base | NSTCS2_DISPLAYPADDING;
-            let styles = if crate::theme::windows10_shell(crate::theme::os_build()) { base } else { mask };
+            let padded = match options.style {
+                NavigationStyle::System => !crate::theme::windows10_shell(crate::theme::os_build()),
+                NavigationStyle::Classic => false,
+                NavigationStyle::Modern => true,
+            };
+            let styles = if padded { mask } else { base };
             let _ = unsafe { extended.SetControlStyle2(mask, styles) };
         }
 
@@ -187,13 +200,13 @@ impl NamespaceTreeHost {
             pidl:None, parsing_name: QUICK_ACCESS.into(),
             title: "快速访问".into(),
         };
-        let quick_access_added = unsafe { shell_item(&quick_access) }.is_ok_and(|item| {
+        let quick_access = unsafe { shell_item(&quick_access) }.ok().filter(|item| {
             // Quick access is where the user's folders live now that This PC
             // shows drives only; keep its pinned folders visible at startup.
-            unsafe { tree.AppendRoot(&item, enum_flags, (NSTCRS_VISIBLE.0 | NSTCRS_EXPANDED.0) as u32, &filter) }.is_ok()
+            unsafe { tree.AppendRoot(item, enum_flags, (NSTCRS_VISIBLE.0 | NSTCRS_EXPANDED.0) as u32, &filter) }.is_ok()
         });
         let windows10 = crate::theme::windows10_shell(crate::theme::os_build());
-        if !quick_access_added && !windows10 {
+        if quick_access.is_none() && !windows10 {
             for folder in [&FOLDERID_Desktop, &FOLDERID_Downloads, &FOLDERID_Documents,
                 &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos] {
                 if let Ok(item) = unsafe { SHGetKnownFolderItem::<IShellItem>(folder, KF_FLAG_DEFAULT, None) } {
@@ -230,13 +243,15 @@ impl NamespaceTreeHost {
 
         let syncing=Rc::new(Cell::new(0));
         let last_location=Rc::new(RefCell::new(None));
-        let pending_sync=Rc::new(PendingTreeSync{tree:tree.clone(),hwnd,native_tree:Cell::new(HWND::default()),syncing:syncing.clone(),
+        let pending_sync=Rc::new(PendingTreeSync{pins:Default::default(),tree:tree.clone(),hwnd,native_tree:Cell::new(HWND::default()),syncing:syncing.clone(),
             generation:Rc::new(Cell::new(0)),request:RefCell::new(None),last_location:last_location.clone()});
         let events: INameSpaceTreeControlEvents = TreeEvents { hwnd: parent.0 as isize, syncing: syncing.clone(),pending_sync:Rc::downgrade(&pending_sync) }.into();
         let advise_cookie = unsafe { tree.TreeAdvise(&events)? };
         PENDING_SYNCS.with(|pending|{pending.borrow_mut().insert(hwnd.0 as isize,Rc::downgrade(&pending_sync));});
-        let host = Self { tree, events, _filter: filter, advise_cookie, hwnd, last_location,
-            last_auto_expand: Cell::new(false), syncing,pending_sync,bounds:Cell::new(bounds),libraries_visible };
+        let changes = quick_access.as_ref().and_then(super::pidl::item_pidl).and_then(|pidl|
+            super::notify::ChangeNotify::register(parent, super::WM_QUICK_ACCESS_CHANGED, &[pidl], false));
+        let host = Self { tree, events, _filter: filter, quick_access, _quick_access_changes: changes, advise_cookie, hwnd, last_location,
+            last_auto_expand: Cell::new(false), syncing,pending_sync,bounds:Cell::new(bounds),libraries_visible,spacing:options.spacing,style:options.style };
         if let Some(view) = host.tree_view() {
             unsafe {SetWindowSubclass(view,Some(tree_sync_subclass),SYNC_TIMER,hwnd.0 as usize)}.ok()?;
             host.pending_sync.native_tree.set(view);
@@ -270,6 +285,16 @@ impl NamespaceTreeHost {
         else{unsafe{let _=RemovePropW(view,key);}}
     }
     pub fn hwnd(&self) -> HWND { self.hwnd }
+    /// Borrow the live Shell tree on its owning STA for navigation context menus.
+    /// The menu handler must use the clicked Shell item, never the file view's selection.
+    pub fn menu_control(&self) -> Option<(HWND, INameSpaceTreeControl)> {
+        Some((self.tree_view()?, self.tree.clone()))
+    }
+    pub fn enable_quick_order(&self,profile:&std::path::Path){
+        if self.quick_access.is_some(){
+            self.pending_sync.pins.attach(self.pending_sync.native_tree.get(),profile.with_file_name("quick-access-order.json"));
+        }
+    }
 
     pub fn libraries_preference_changed(&self, preference: Option<bool>) -> bool { self.libraries_visible != preference.unwrap_or_else(system_libraries_visible) }
 
@@ -277,7 +302,15 @@ impl NamespaceTreeHost {
     pub fn refresh_metrics(&self) {
         let Some(view) = self.tree_view() else { return };
         let build = crate::theme::os_build();
-        if build < 22000 { return; }
+        let dpi = unsafe { GetDpiForWindow(view) }.max(96);
+        if self.style != NavigationStyle::System {
+            use windows::Win32::UI::Controls::{TVM_GETINDENT, TVM_SETINDENT};
+            let indent = scale(if self.style == NavigationStyle::Classic { 16 } else { 22 }, dpi);
+            if unsafe { SendMessageW(view, TVM_GETINDENT, None, None) }.0 != indent as isize {
+                unsafe { SendMessageW(view, TVM_SETINDENT, Some(WPARAM(indent as usize)), None); }
+            }
+        }
+        if build < 22000 && self.spacing == NavigationSpacing::System { return; }
         let mut compact = 0u32;
         let mut bytes = std::mem::size_of_val(&compact) as u32;
         let _ = unsafe { RegGetValueW(HKEY_CURRENT_USER,
@@ -290,14 +323,11 @@ impl NamespaceTreeHost {
             unsafe { GetObjectW(HGDIOBJ(handle.0 as *mut _), std::mem::size_of::<LOGFONTW>() as i32,
                 Some((&mut font as *mut LOGFONTW).cast())); }
         }
-        if let Some(height) = navigation_row_height(build, unsafe { GetDpiForWindow(view) },
-            compact != 0, font.lfHeight.saturating_abs()) {
+        if let Some(height) = requested_row_height(self.spacing, build, dpi, compact != 0, font.lfHeight.saturating_abs()) {
             if unsafe { SendMessageW(view, TVM_GETITEMHEIGHT, None, None) }.0 != height as isize {
                 unsafe { SendMessageW(view, TVM_SETITEMHEIGHT, Some(WPARAM(height as usize)), None); }
             }
         }
-        // Indentation is left to the current Shell/theme rather than applying
-        // one fixed indentation to every OS and accessibility configuration.
     }
 
     /// Applies light/dark colors to the tree.
@@ -387,12 +417,37 @@ impl NamespaceTreeHost {
     unsafe fn shown_row(&self,item:&IShellItem)->Option<IShellItem> {
         let hint=(SICHINT_CANONICAL.0|SICHINT_TEST_FILESYSPATH_IF_NOT_EQUAL.0)as u32;
         let mut row=unsafe {self.tree.GetRootItems().and_then(|items|items.GetItemAt(0))}.ok();
-        for _ in 0..4096 {
+        // Avoid walking a large expanded namespace synchronously for each
+        // navigation. An exposed target can be selected directly.
+        if unsafe { self.item_is_exposed(item) } {return Some(item.clone());}
+        let deadline=Instant::now()+Duration::from_millis(12);
+        for _ in 0..192 {
+            if Instant::now()>=deadline {break;}
             let current=row?;
             if unsafe {current.Compare(item,hint)}.is_ok_and(|order|order==0){return Some(current);}
             row=unsafe {self.tree.GetNextItem(&current,NSTCGNI_NEXTVISIBLE)}.ok();
         }
         None
+    }
+
+    /// Re-enumerate the virtual root in place. Keep expanded drives, libraries,
+    /// network trees and the keyboard focus in the file view intact.
+    pub fn refresh_quick_access(&self) -> Result<()> {
+        let Some(item) = self.quick_access.as_ref() else { return Ok(()); };
+        let _scope = TreeSyncScope::new(self.hwnd, self.syncing.clone(), self.pending_sync.generation.clone());
+        let expanded = unsafe { self.tree.GetItemState(item, NSTCIS_EXPANDED.0 as u32) }
+            .map_or(true, |flags| flags & NSTCIS_EXPANDED.0 as u32 != 0);
+        let style = NSTCRS_VISIBLE.0 | if expanded { NSTCRS_EXPANDED.0 } else { 0 };
+        unsafe {
+            self.tree.RemoveRoot(item)?;
+            self.tree.InsertRoot(0, item, navigation_enum_flags(), style as u32, &self._filter)?;
+        }
+        self.pending_sync.pins.refresh(self.pending_sync.native_tree.get());
+        let previous = self.last_location.borrow().clone();
+        if let Some(row) = previous.as_ref().and_then(|current| unsafe { self.shown_row(current) }) {
+            unsafe { self.select_exposed(&row); }
+        }
+        Ok(())
     }
 
     fn clear_selection(&self) {
@@ -456,6 +511,7 @@ struct TreeSyncRequest {
 }
 
 struct PendingTreeSync {
+    pins:quick_pins::Pins,
     tree:INameSpaceTreeControl,
     hwnd:HWND,
     native_tree:Cell<HWND>,
@@ -537,6 +593,7 @@ unsafe extern "system" fn tree_sync_timer(hwnd:HWND,_message:u32,id:usize,_time:
 unsafe extern "system" fn tree_sync_subclass(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM,id:usize,reference:usize)->LRESULT {
     let pending=PENDING_SYNCS.with(|pending|pending.borrow().get(&(reference as isize)).and_then(Weak::upgrade));
     if let Some(pending)=pending.filter(|pending|pending.native_tree.get()==hwnd) {
+        if let Some(value)=pending.pins.message(hwnd,message,wp,lp){return value;}
         // Native SetItemState collapse does not consistently raise the namespace
         // state-changing event. Observe the underlying TreeView command instead.
         // TVE_TOGGLE also contains COLLAPSE's bit and represents a user decision.
@@ -577,6 +634,30 @@ unsafe fn select_exposed(tree:&INameSpaceTreeControl,hwnd:HWND,item:&IShellItem)
 
 fn scale(value: i32, dpi: u32) -> i32 {
     ((i64::from(value) * i64::from(dpi.max(96)) + 48) / 96) as i32
+}
+
+fn requested_row_height(spacing: NavigationSpacing, build: u32, dpi: u32, compact: bool, font: i32) -> Option<i32> {
+    let (row, padding) = match spacing {
+        NavigationSpacing::System => return navigation_row_height(build, dpi, compact, font),
+        NavigationSpacing::Compact => (22, 4),
+        NavigationSpacing::Normal => (28, 8),
+        NavigationSpacing::Relaxed => (34, 12),
+    };
+    let height = scale(row, dpi).max(font.saturating_add(scale(padding, dpi)));
+    Some(height.saturating_add(1) & !1)
+}
+
+#[test]
+fn explicit_tree_density_works_on_both_shells_and_keeps_large_fonts_visible() {
+    for build in [19045, 26100] {
+        for dpi in [96, 144, 192] {
+            let height = |s| requested_row_height(s, build, dpi, true, scale(16, dpi)).unwrap();
+            let [small, normal, large] = [NavigationSpacing::Compact, NavigationSpacing::Normal, NavigationSpacing::Relaxed].map(height);
+            assert!(small < normal && normal < large);
+            assert!(requested_row_height(NavigationSpacing::Compact,build,dpi,false,60).unwrap() > 60);
+            assert_eq!(requested_row_height(NavigationSpacing::System,build,dpi,true,16), navigation_row_height(build,dpi,true,16));
+        }
+    }
 }
 
 fn navigation_row_height(build: u32, dpi: u32, compact: bool, font_height: i32) -> Option<i32> {
@@ -712,8 +793,13 @@ unsafe fn system_icon_indices(item: &IShellItem) -> Option<(i32, i32)> {
 #[allow(non_snake_case)]
 impl INameSpaceTreeControlEvents_Impl for TreeEvents_Impl {
     fn OnItemClick(&self, shell_item: Ref<IShellItem>, hit_test: u32, click_type: u32) -> Result<()> {
-        // Click events represent actual input; unlike selection notifications,
-        // they must override any pending programmatic synchronization.
+        // Removing the selected Quick access root can report a synthetic
+        // click on its neighbour (usually This PC). Rebuilding the tree must
+        // never enqueue an open request. Actual clicks outside the synchronous
+        // refresh still supersede pending background expansion.
+        if self.syncing.get() != 0 {
+            return Err(Error::from_hresult(S_FALSE));
+        }
         self.cancel_sync();
         #[cfg(test)]
         CLICK_TRACE.with(|trace| trace.borrow_mut().push((hit_test, click_type,
@@ -750,6 +836,8 @@ impl INameSpaceTreeControlEvents_Impl for TreeEvents_Impl {
         Err(Error::from_hresult(windows::core::HRESULT(0x80004001u32 as i32)))
     }
     fn OnAfterContextMenu(&self, _item: Ref<IShellItem>, _menu: Ref<IContextMenu>, _riid: *const windows::core::GUID, result: *mut *mut core::ffi::c_void) -> Result<()> {
+        // Providers do not all send SHCNE_UPDATEDIR after an unpin.
+        let _ = unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), super::WM_QUICK_ACCESS_CHANGED, WPARAM(0), LPARAM(0)) };
         if !result.is_null() { unsafe { *result = std::ptr::null_mut(); } }
         Err(Error::from_hresult(windows::core::HRESULT(0x80004001u32 as i32)))
     }
@@ -974,6 +1062,26 @@ mod tests {
             assert_eq!(metrics(actual),actual_metrics,"theme/resize lost navigation density or indentation");
         }
         eprintln!("native tree dpi={} height/indent={:?}",unsafe{GetDpiForWindow(actual)},metrics(actual));
+        for (spacing, style) in [
+            (NavigationSpacing::Compact, NavigationStyle::Classic),
+            (NavigationSpacing::Relaxed, NavigationStyle::Modern),
+        ] {
+            let options = NamespaceTreeOptions { spacing, style, ..Default::default() };
+            let custom = unsafe { NamespaceTreeHost::create_with_options(owner.0, rect, &ShellLocation::ThisPc, options)? };
+            let list = custom.tree_view().ok_or("custom tree missing")?;
+            let dpi = unsafe { GetDpiForWindow(list) };
+            let expected = scale(if style==NavigationStyle::Classic {16}else{22}, dpi);
+            let padding = unsafe { custom.tree.cast::<INameSpaceTreeControl2>()?.GetControlStyle2(NSTCS2_DISPLAYPADDING)? };
+            assert_eq!(padding.0 != 0, style == NavigationStyle::Modern);
+            for dark in [true, false] {
+                custom.apply_theme(dark, 0x202020, 0xffffff);
+                unsafe { custom.resize(rect); }
+                let [row, indent] = metrics(list);
+                assert_eq!(indent, expected as isize);
+                assert!(row >= scale(if spacing==NavigationSpacing::Compact {22}else{34},dpi) as isize);
+                println!("tree {spacing:?}/{style:?} row={row}, indent={indent}");
+            }
+        }
         drop(host);drop(native);Ok(())
     }
 
