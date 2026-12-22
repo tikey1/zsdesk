@@ -8,13 +8,13 @@
 Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能，桌面格子（desktop fences）
 相关代码已按用户要求移除**（2026-11-30）。
 
-> **最新状态（2026-12-21，v0.5.1 同步，CI 待判读）**：同步上游 `4b63704`（v0.5.1，历次最大同步：145 文件 / +24,492-1,092，跨 v0.4.8–v0.5.1 四版本）。用户拍板三项：① 一次合并 + 彻底清理；② 纳入空间清理子系统并修复；③ 版本升 0.5.1。合并后 20 处内容冲突 + 5 个 modify/delete 已裁决，桌面引用重接 `folder_services`。**fork 三条契约保持**：桌面格子物理删除、Everything 不强制集成、动态 CRT（`/MD`，禁 `target-feature=+crt-static`，Gate S7 / REDIST 不变）；唯一 edition `full` features 仍为 `network`，版本升 0.5.1。`crates/zsdesk-coreui` 的 workspace member 与 lock 中 `zsdesk-coreui 0.1.0` 保持不动；Cargo.lock 整取上游并回填 coreui 块，`packaging/zsui-revision.txt` 更新为上游 `9631f077`。本机无 cargo/rustc，仅做静态复核，**未经编译，以 CI 判读为准**（未出结果前不得称通过）。
+> **最新状态（2026-12-22，v0.5.1 同步，CI #34 全绿）**：同步上游 `4b63704`（v0.5.1，历次最大同步：145 文件 / +24,492-1,092，跨 v0.4.8–v0.5.1 四版本）。用户拍板三项：① 一次合并 + 彻底清理；② 纳入空间清理子系统并修复；③ 版本升 0.5.1。合并后 20 处内容冲突 + 5 个 modify/delete 已裁决，桌面引用重接 `folder_services`。**fork 三条契约保持**：桌面格子物理删除、Everything 不强制集成、动态 CRT（`/MD`，禁 `target-feature=+crt-static`，Gate S7 / REDIST 不变）；唯一 edition `full` features 仍为 `network`，版本升 0.5.1。`crates/zsdesk-coreui` 的 workspace member 与 lock 中 `zsdesk-coreui 0.1.0` 保持不动；Cargo.lock 整取上游并回填 coreui 块，`packaging/zsui-revision.txt` 更新为上游 `9631f077`。**CI #34**（run `50941630887`，commit `cbe2533`）三 job 逐 step 全 `success`、4 artifact 齐全，`ZSDesk-full-x64` 6,096,748 B ≈ 5.81 MiB；CI #33 的 `space_audit` 双测试失败由 `cbe2533` 的 TEMP/TMP fixture 隔离修复确认关闭。合并防复发清单见 `PROJECT_STATE.md`「上游合并防复发清单（M0–M5）」。
 >
-> **历史状态（2026-12-12，v0.4.7 同步，CI 待判读）**：同步上游 `498a75f`（v0.4.7，8 提交 / 62 文件 / +2,594-850）。
+> **历史状态（2026-12-12，v0.4.7 同步，CI #32 全绿）**：同步上游 `498a75f`（v0.4.7，8 提交 / 62 文件 / +2,594-850）。
 > **用户拍板两项**：① `try_open_program` 采用**纯本地移植**（`ShellExecuteW`，不依赖已删除的桌面 Shell 视图）；② 版本号同步升 **0.4.7**。
 > **fork 三条契约保持**：桌面格子代码物理删除、Everything 不强制集成、动态 CRT（`/MD`，禁 `target-feature=+crt-static`，Gate S7 / REDIST 不变）。
 > 文件夹侧改动全量保留（explorer 转发、快捷方式解析、270 对话框与书签导入等）；`crates/zsdesk-coreui` 的 workspace member 与 lock 中 `zsdesk-coreui 0.1.0` 保持不动。
-> 本机无 cargo/rustc，仅做静态复核，**未经编译，以 CI 判读为准**（未出结果前不得称通过）。
+> CI #31 的 E0308 由 `35f45c4` 修复，CI #32 全绿。
 >
 > **历史状态（2026-12-07，v0.4.6 同步，CI #30 全绿）**：同步上游 v0.4.6（18 提交 / 85 文件），
 > **按用户拍板保留动态 CRT**（拒上游 `+crt-static`，保 Gate S7 与便携包 REDIST）、
@@ -72,7 +72,7 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 ## 上游基线
 
 - 建 fork 时的上游基线：`6aec0c2 Release ZSDesk 0.3.11 fixes`
-- **最新同步的上游 HEAD**：`498a75f`（v0.4.7，8 提交 / 62 文件，2026-12-12 以 `--no-ff` merge 合入，本地提交，未 push；CI 判读待定）
+- **最新同步的上游 HEAD**：`4b63704`（v0.5.1，6 提交 / 145 文件，2026-12-21 以 `--no-ff` merge 合入为 `bf4c358`；CI #34 全绿）
 - 历史同步节点：`cb465e862b`（v0.3.12，2 提交 / 108 文件，2026-11-15 合入）；**merge commit `aa44acc`** 的第一父 `9a3628b` 提供远端回滚锚点
 - 合并前全绿锚点：本地 tag / 备份分支 `pre-upstream-0.3.12` = `9a3628b`（第 15 / 16 次 CI 全绿）；合并用 merge 而非 rebase，以保留 `docs/12` 的 `6ea629f` 等历史引用可解析
 - 语言：Rust 为主，少量 C++ / C / PowerShell / C#

@@ -11,13 +11,14 @@
 **工作仓库 = 用户自己的 fork `tikey1/zsdesk`（public，默认分支 main）。**
 
 ## 当前阶段
-**2026-12-21 同步上游 v0.5.1（`4b63704`，tag v0.5.1，历次最大同步：145 文件 / +24,492-1,092，跨 v0.4.8–v0.5.1 四版本）本地合并完成，CI 判读待定。**
+**2026-12-21 同步上游 v0.5.1（`4b63704`，tag v0.5.1，历次最大同步：145 文件 / +24,492-1,092，跨 v0.4.8–v0.5.1 四版本）已完成，CI #34 全绿、v0.5.1 同步闭环。**
 - 用户拍板三项：① 一次合并 + 彻底清理；② 纳入空间清理子系统并修复；③ 版本升 0.5.1。
 - 合并动作：`git merge --no-ff --no-commit upstream/main`；20 处内容冲突 + 5 个 modify/delete（桌面文件全删）逐项裁决；edition.rs 取 fork 语义并补函数 API（desktop()/desktop_only() 恒 false、network() 恒 true、themed() 恒 false，无 zsdesk-modules.ini）；静默桌面引用重接 `shell/folder_services.rs`；`--cleanup` 分支保留（空间清理入口）。
 - fork 三条契约保持：桌面格子物理删除、Everything 不强制集成、动态 CRT（`/MD`，禁 `target-feature=+crt-static`，Gate S7 / REDIST 不变）；版本升 0.5.1（workspace / 5 crate lock / zsdesk.rc），coreui 仍 0.1.0；Cargo.lock 整取上游并回填 coreui 块，zsui-revision 更新为 `9631f077`。
-- 本机无 cargo/rustc：仅静态复核，**未经编译，以 CI 为准**；合并未提交前不预写「CI 全绿」。
+- 本机无 cargo/rustc：仅静态复核，**未经编译，以 CI 为准**。
+- **CI #34 判读（run `50941630887`，commit `cbe2533`，`completed success`）**：3 job 逐 step 全 `success`（唯一 `skipped` 为条件步骤 `Package job failure locator`，job 成功时预期跳过），4 artifact 齐全：`ZSDesk-full-x64` **6,096,748 B ≈ 5.81 MiB**（未触 10 MB 红线）、`zsdesk-app-full-x64` 3,477,679 B、`core-ui-x64` 1,977,278 B、`core-ui-build-log` 46,011 B。CI #33 的 `space_audit` 双测试失败由 `cbe2533` 的 TEMP/TMP 隔离修复确认关闭；三条 fork 契约（去桌面 / Everything 不强制集成 / 动态 CRT）与 Gate S7 / S7' / S12 / S13 / S14 / REDIST 全部通过。
 
-**历史阶段 — 2026-12-12 同步上游 v0.4.7（`498a75f`，8 提交 / 62 文件 / +2,594-850）本地合并完成，CI 判读待定。**
+**历史基线 — 2026-12-12 同步上游 v0.4.7（`498a75f`，8 提交 / 62 文件 / +2,594-850）已完成，CI #32 全绿**（`35f45c4`，run `49076132330`；CI #31 的 E0308 由 `35f45c4` 关闭）。
 - 用户拍板两项：① `try_open_program` 采用**纯本地移植**（`ShellExecuteW`，不依赖已删除的桌面 Shell 视图）；② 版本号同步升 **0.4.7**。
 - 合并动作：`git merge --no-ff --no-commit upstream/main`；`app.rs` 取 fork 全文（同时清掉无冲突自动并入的 `edition::DESKTOP` 守卫）；物理删除 14 个桌面文件及上游新增 `program_launch.rs` / `launch_ownership_tests.rs`；`try_open_program` 落在 `shell/folder_services.rs`，`shell/mod.rs` 改从 folder_services 重导出。
 - fork 三条契约保持：桌面格子物理删除、Everything 不强制集成、动态 CRT（`/MD`，禁 `target-feature=+crt-static`，Gate S7 / REDIST 不变）；文件夹侧改动全量保留；`crates/zsdesk-coreui` 的 workspace member 与 lock 中 `zsdesk-coreui 0.1.0` 保持不动。
@@ -150,6 +151,19 @@
    - ⑧ `145` 与 `174` 并存时须注明「145 = 门禁递归可达文件数，非全仓 `.rs` 数」，不得据以推断「门禁已覆盖新代码」。
    - ⑨ CI 复验：修复提交后第 18 次（或后续）CI 的 Gate S14 须 `success` 且不报 E0583。
 3. **M1 开工硬前置**：重算 `spec/migration-matrix.md`。**注意 `spec/tools/matrix_calc.py` 当前不支持对任意 ref 重跑**：`:3` 的 `BASE` 硬编码 `C:/Users/tx/AppData/Local/Temp/upstream/zsdesk-main`、无 `--ref` 参数、`CLS` 是 v0.3.11 的硬编码逐文件分类表。⇒ 重算前须先给脚本加 `--ref` / 可配置源码根，或改用 `git ls-tree -r <ref>` + 行数统计，再**重建四档分类**；目标总计为上游 `cb465e8` **166 个 `.rs` / 55,420 行**，并区分「上游 166」与「含 fork `zsdesk-coreui` 共 174」。顶部警示改为「已重算 / 生效」、修 `:6/:13` 的旧工具口径。**重算完成前 M1 不得开工**；`crate-layout.md:41/:115` 的 `forbid(unsafe_code)` 与 S9/S10 执行器缺口一并入账。
+
+## 上游合并防复发清单（M0–M5，2026-12-22 用户提问「以后 fork 合并时怎么避免这种重复提交」后立）
+
+> 针对本轮两次「先合入 → CI 红 → 再补一刀」：v0.4.7 `2450d57` → CI #31 `E0308` → `35f45c4`（外部 API 签名凭记忆）；v0.5.1 `bf4c358` → CI #33 双测试失败 → `cbe2533`（`build.yml` 整文件取 fork 侧，漏并上游 `f70c949` 的 TEMP/TMP fixture 隔离）。**每次同步上游逐条执行，缺一不 commit / 不 push。**
+
+| 闸门 | 动作 | 判据 |
+|---|---|---|
+| **M0 上游提交逐条影响表** | `git log --oneline <base>..<tip>` 后逐条 `git show --stat`，打标 `[CI/TOOL]` / `[LOCK]` / `[CONTRACT]` / `[TEST-FIXTURE]`；**单列「纯 CI 卫生修复」必并入清单** | 上游纯 CI / 测试隔离 / 工具链修复（如 `f70c949`）不得随桌面功能一起丢弃 |
+| **M1 逐 hunk 裁决** | 对 `build.yml` / `package.ps1` / `zsdesk.iss` / `Cargo.toml` 跑 `git diff <base>..<tip> -- <file>`，逐 hunk 标「吸收 / 拒绝（注明契约依据）」；**禁止 `git checkout HEAD -- <file>` 整文件选边** | 仅三条 fork 契约（桌面物理删除、Everything 不强制集成、动态 CRT `/MD`）可成为拒绝理由；其余一律吸收 |
+| **M2 静默引用 + 外部签名核验** | 自动合并文件固定扫 `crate::desktop\|zsdesk_windows::desktop\|desktop::\|edition::desktop_only\|edition::desktop\|crt-static\|EverythingDir`；新增调用的 windows-rs / 外部 crate 函数按 `Cargo.lock` 精确版本下载 crate 源码核对签名并留「已核验」清单；S14 门禁合并前后各跑一次 | 零代码命中或全部重接 `shell::folder_services.rs`；外部签名不凭记忆；S14 覆盖数变化可逐项解释 |
+| **M3 新测试环境假设预审** | 新增测试涉及 `env::temp_dir()`、递归扫描目录、`AppData`、文件时间/排序时，纸面推演 CI runner 的 `TEMP`/`TMP`、工作目录、保护目录白名单、`RUST_TEST_THREADS` | 与保护目录冲突时，**在合并提交内一并带上 CI 隔离步骤**，不留到 CI 红后补 |
+| **M4 新眼睛 QA 必查 CI/packaging diff** | 复核报告除 Rust 代码外，显式核对「逐 hunk 裁决表」「上游纯 CI / 测试卫生修复已并入」「`Cargo.lock --locked` 一致性」「i18n 键全集」「CRT 四组行号 + Everything 守卫」 | 上述五项缺一即 No-Go |
+| **M5 提交边界检查** | commit 前固定跑 `git status --short && git log --oneline -3 && git rev-parse HEAD origin/main`；会话恢复后第一步先核对 `git log` | 防重复 commit / `nothing to commit`；CI 失败时一次修复只对应一个根因 |
 
 ## 协作纪律（已立）
 - **【现行，2026-11-14 用户裁定】每天代码编写前必须先通过「成员互查」**：成员交叉复核他人产出/交付物并给出明确 Go / No-Go；未过闸门不写码、不 commit、不 push。本轮上游同步已严格过闸（架构 Go / QA Go / 运维补齐前置即 Go）；第 17 次 CI 判读与台账回写另经两路交叉复核，**最终口径：两路均曾 No-Go（有条件），在 6 条条件补齐 + 复核最终 diff 后同转 Go（有条件）**，方才 commit / push（见 `DECISIONS.md` 第二十一轮）。
