@@ -61,6 +61,19 @@ jobs:
         with:
           python-version: '3.11'
 
+      # 空间清理（space_audit）的测试 fixture 建在 env::temp_dir() 下，而
+      # 清理逻辑故意把 AppData 视为受保护源（不扫临时目录里的 AppData 子树）。
+      # Windows runner 默认 TEMP 指向 AppData\Local\Temp，会让 fixture 被误判
+      # 为受保护源、两个扫描测试失败。把 TEMP/TMP 指到 RUNNER_TEMP 下的独立
+      # 目录，让 fixture 落在 AppData 之外（对齐上游 f70c949 的修复）。
+      - name: Set up isolated filesystem fixtures
+        shell: pwsh
+        run: |
+          $fixtures = Join-Path $env:RUNNER_TEMP 'zsdesk-fixtures'
+          New-Item -Path $fixtures -ItemType Directory -Force | Out-Null
+          "TEMP=$fixtures" >> $env:GITHUB_ENV
+          "TMP=$fixtures" >> $env:GITHUB_ENV
+
       # ★ 必须在 cargo test **之前**：本机无 cargo/rustc 时，`mod X;` 与磁盘
       # 布局不一致不会有任何静态提示，只会在 CI 里以 E0583 爆出来。
       # 第 11 次 CI 就是 zsdesk-coreui 的 5 个模块全部 file not found，
