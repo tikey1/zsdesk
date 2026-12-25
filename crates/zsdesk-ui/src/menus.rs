@@ -222,12 +222,14 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
     buttons.push(submenu(zsdesk_core::i18n::text("自定义命令"), custom_commands_menu(&ui.command_bar)));
     group(zsdesk_core::i18n::text("布局"), "settings-layout", vec![
         entry(zsdesk_core::i18n::text("按文件名自动调整名称列宽"), "auto-name-width", true, ui.auto_name_width),
+        item(zsdesk_core::i18n::text("恢复当前文件夹的自动列宽"), "reset-name-width"),
         submenu(zsdesk_core::i18n::text("排序与文件夹标记"),vec![
             entry(zsdesk_core::i18n::text("命令栏显示快捷排序"),"quick-sort-bar",true,ui.quick_sort_bar),
             entry(zsdesk_core::i18n::text("图片与视频分辨率排序"),"media-resolution",true,ui.media_resolution),
             MenuItemSpec::Separator,
             entry(zsdesk_core::i18n::text("置顶常用文件夹"),"folder-pin-bar",true,ui.folder_pin_bar),
             entry(zsdesk_core::i18n::text("在列表中显示颜色标记"),"folder-color-marks",true,ui.folder_color_marks),
+            entry(zsdesk_core::i18n::text("在缩略图下显示文件夹大小"),"thumbnail-folder-sizes",true,ui.thumbnail_folder_sizes),
         ]),
         entry(zsdesk_core::i18n::text("命令栏"), "command-bar-visible", true, ui.command_bar.visible),
         submenu(zsdesk_core::i18n::text("命令栏按钮"), buttons),
@@ -267,6 +269,7 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
                 entry(zsdesk_core::i18n::text("现代（悬停箭头）"), "navigation-style-modern", true, ui.navigation_style == NavigationStyle::Modern),
             ]),
             MenuItemSpec::Separator,
+            item(zsdesk_core::i18n::text("将当前文件夹固定到快速访问"), "quick-access-add"),
             item(zsdesk_core::i18n::text("从快速访问移除…"), "quick-access-remove"),
             entry(zsdesk_core::i18n::text("展开到当前文件夹"), "navigation-auto-expand", true, ui.navigation_auto_expand.unwrap_or(false)),
             submenu(zsdesk_core::i18n::text("库"),vec![
@@ -311,11 +314,13 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
             entry(zsdesk_core::i18n::text("超紧凑"), "side-tabs-dense", true, ui.dense_side_tabs),
         ]),
         entry(zsdesk_core::i18n::text("复用已打开的文件夹标签"), "reuse-folder-tabs", true, ui.reuse_folder_tabs),
+        entry(zsdesk_core::i18n::text("Ctrl + 左键单击文件夹新建标签页"),"ctrl-click-folder-tab",true,ui.ctrl_click_folder_tab),
         entry(zsdesk_core::i18n::text("自动收起较少使用的标签（保留 10 个未锁定标签）"), "limit-folder-tabs", true, ui.limit_folder_tabs),
         entry(zsdesk_core::i18n::text("恢复侧边标签宽度"), "side-tabs-width-reset", ui.tab_placement != TabPlacement::Top, false),
         MenuItemSpec::Separator,
         entry(zsdesk_core::i18n::text("双击关闭标签页"), "double-click-close-tab", true, ui.double_click_close_tab),
         entry(zsdesk_core::i18n::text("右键直接关闭标签页"), "right-click-close-tab", true, ui.right_click_close_tab),
+        entry(zsdesk_core::i18n::text("右键标签栏空白处关闭当前标签"), "right-click-empty-strip-close-tab", true, ui.right_click_empty_strip_close_tab),
         submenu(zsdesk_core::i18n::text("默认在新标签页中打开"), vec![
             entry(zsdesk_core::i18n::text("全部来源"), "open-folders-new-tab", true, sources == NewTabSources::uniform(true)),
             MenuItemSpec::Separator,
@@ -403,7 +408,7 @@ pub fn interface_requires_dialog(choice:&str)->bool{matches!(choice,"folder-filt
 
 /// Settings entries that run an action instead of toggling a preference.
 pub fn interface_action(choice:&str)->bool{
-    matches!(choice,"system-text-size"|"search-rebuild-index"|"search-index-settings"|"search-engine-status"|"dual-pane"|"startup-restore"|"startup-this-pc"|"new-tab-this-pc"|"new-tab-current")||interface_requires_dialog(choice)
+    matches!(choice,"quick-access-add"|"reset-name-width"|"system-text-size"|"search-rebuild-index"|"search-index-settings"|"search-engine-status"|"dual-pane"|"startup-restore"|"startup-this-pc"|"new-tab-this-pc"|"new-tab-current")||interface_requires_dialog(choice)
         // Custom command management opens dialogs in the window host.
         ||choice.starts_with("custom-command-")
 }
@@ -441,6 +446,7 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "dual-pane" => ui.dual_pane = !ui.dual_pane,
         "double-click-close-tab" => ui.double_click_close_tab = !ui.double_click_close_tab,
         "right-click-close-tab" => ui.right_click_close_tab = !ui.right_click_close_tab,
+        "right-click-empty-strip-close-tab" => ui.right_click_empty_strip_close_tab = !ui.right_click_empty_strip_close_tab,
         "open-folders-new-tab" => ui.set_tab_sources(NewTabSources::uniform(ui.tab_sources() != NewTabSources::uniform(true))),
         "open-in-tab-bookmarks" | "open-in-tab-tree" | "open-in-tab-files" | "open-in-tab-address" => {
             let mut sources = ui.tab_sources();
@@ -496,6 +502,8 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "media-resolution"=>ui.media_resolution=!ui.media_resolution,
         "folder-pin-bar"=>ui.folder_pin_bar=!ui.folder_pin_bar,
         "folder-color-marks"=>ui.folder_color_marks=!ui.folder_color_marks,
+        "thumbnail-folder-sizes"=>ui.thumbnail_folder_sizes=!ui.thumbnail_folder_sizes,
+        "ctrl-click-folder-tab"=>ui.ctrl_click_folder_tab=!ui.ctrl_click_folder_tab,
         "fast-move"=>ui.fast_move=!ui.fast_move,
         "fast-delete"=>ui.fast_delete=!ui.fast_delete,
         "side-tabs-width-reset"=>ui.side_tabs_width=210,
@@ -607,6 +615,7 @@ pub fn app_menu_with_capabilities(state: AppMenuState, ui: &ExplorerUi, themed: 
         item(zsdesk_core::i18n::text("打开当前配置目录"),"profile-open"),
         item(zsdesk_core::i18n::text("选择默认配置目录…"),"profile-folder"),
         item(zsdesk_core::i18n::text("恢复默认配置目录"),"profile-default"),
+        item(zsdesk_core::i18n::text("WebDAV 同步…"),"webdav-sync"),
     ]));
     items.push(group(zsdesk_core::i18n::text("右键菜单"), "settings-context-menu",
         context_menu_settings_menu_for(&ui.context_menu, !state.modern_menu_unavailable).items));
@@ -909,7 +918,7 @@ mod tests {
         assert!(!ui.quick_sort_bar&&!ui.media_resolution&&!ui.folder_pin_bar&&!ui.folder_color_marks);
         let baseline=ui.clone();
         let all=nested_ids(&interface_settings_menu(&ui));
-        for id in ["quick-sort-bar","media-resolution","folder-pin-bar","folder-color-marks"]{
+        for id in ["quick-sort-bar","media-resolution","folder-pin-bar","folder-color-marks","thumbnail-folder-sizes","ctrl-click-folder-tab"]{
             assert!(all.contains(&id.to_owned()));
             assert!(apply_interface_setting(&mut ui,id));
             assert!(apply_interface_setting(&mut ui,id));
@@ -937,6 +946,20 @@ mod tests {
         assert!(ui.open_folders_in_new_tab);
         assert!(apply_interface_setting(&mut ui, "open-folders-new-tab"));
         assert_eq!(ui, original);
+    }
+
+    #[test]
+    fn empty_strip_close_does_not_change_tab_or_window_close_preferences() {
+        let mut ui = ExplorerUi::default();
+        let original = ui.clone();
+        let id = "right-click-empty-strip-close-tab";
+        assert!(!ui.right_click_empty_strip_close_tab);
+        assert!(nested_ids(&menu(vec![tab_settings(&ui)])).iter().any(|x| x == id));
+        assert!(apply_interface_setting(&mut ui, id));
+        assert!(ui.right_click_empty_strip_close_tab);
+        assert!(!ui.right_click_close_tab && ui.close_window_on_last_tab);
+        assert!(apply_interface_setting(&mut ui, id));
+        assert_eq!(ui,original);
     }
 
     #[test]

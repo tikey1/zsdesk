@@ -14,7 +14,7 @@ impl InactivePane {
 pub(super) struct InactivePane {
     pub(super) browser: Option<ExplorerBrowserHost>,
     browser_source: usize,
-    folder_sizes: folder_sizes::FolderSizes,
+    pub(super) folder_sizes: folder_sizes::FolderSizes,
     pub(super) media:media_sort::MediaSort,
     view_hwnd: HWND,
     navigation_epoch: u64,
@@ -121,7 +121,7 @@ impl WindowState {
         self.folder_sizes.cancel();
         self.browser_source=NEXT_BROWSER_SOURCE.fetch_add(1,Ordering::Relaxed).max(1);
         self.view_hwnd=HWND::default();
-        let panes=Panes{preview:false,details:self.session.ui.show_details && !self.columns.active};
+        let panes=Panes{preview:false,details:self.native_details()};
         let browser=unsafe {
             if cfg!(test) { ExplorerBrowserHost::create_transient_with_source(self.hwnd,win_rect(self.layout.browser),self.modern,panes,self.browser_source) }
             else { ExplorerBrowserHost::create_with_source(self.hwnd,win_rect(self.layout.browser),self.modern,panes,self.browser_source) }
@@ -488,7 +488,13 @@ impl WindowState {
     }
 
     pub(super) fn poll_folder_sizes(&mut self) {
-        self.rebuild_color_scheme_views();
+        // A delayed palette refresh recreates DefView and re-navigates the
+        // current tab. Never let that timer tear down an editor or header drag.
+        let focus=unsafe{GetFocus()};
+        if !self.address_editing && self.name_drag.is_none() && focus!=self.search_edit &&
+            (focus.is_invalid() || !text_input_window(focus)){
+            self.rebuild_color_scheme_views();
+        }
         self.sync_search_preferences();
         self.poll_folder_sizes_inner();
     }
@@ -496,17 +502,18 @@ impl WindowState {
         let previous=self.folder_sizes.status().clone();
         let location=self.current_location().clone();
         let enabled=self.session.ui.everything_folder_sizes;
-        let message=self.folder_sizes.poll(self.browser.as_ref(),&location,enabled,self.pending.is_some(),&self.config_path);
+        let thumbnails=self.session.ui.thumbnail_folder_sizes && self.picker.is_none();
+        let message=self.folder_sizes.poll_display(self.browser.as_ref(),&location,enabled,thumbnails,self.pending.is_some(),&self.config_path);
         let other_location=self.session.secondary_pane.tabs.get(self.session.secondary_pane.active_tab).map(|tab|tab.current().clone());
-        let other_message=other_location.and_then(|location|self.other_pane.folder_sizes.poll(self.other_pane.browser.as_ref(),&location,
-            enabled && self.session.ui.dual_pane,self.other_pane.pending.is_some(),&self.config_path));
+        let other_message=other_location.and_then(|location|self.other_pane.folder_sizes.poll_display(self.other_pane.browser.as_ref(),&location,
+            enabled && self.session.ui.dual_pane,thumbnails && self.session.ui.dual_pane,self.other_pane.pending.is_some(),&self.config_path));
         if let Some(message)=message.or(other_message) {self.show_message(message);}
         if previous!=*self.folder_sizes.status(){self.invalidate_rect(self.layout.status);self.invalidate_rect(self.layout.command_row);}
         unsafe{if self.folder_sizes.busy()||self.other_pane.folder_sizes.busy(){SetTimer(Some(self.hwnd),TIMER_FOLDER_SIZES,100,None);}else{let _=KillTimer(Some(self.hwnd),TIMER_FOLDER_SIZES);}}
     }
     pub(super) fn folder_sizes_changed(&mut self){
         self.folder_sizes.invalidate();self.other_pane.folder_sizes.invalidate();
-        if self.session.ui.everything_folder_sizes{unsafe{SetTimer(Some(self.hwnd),TIMER_FOLDER_SIZES,100,None);}}
+        if self.session.ui.everything_folder_sizes || self.session.ui.thumbnail_folder_sizes{unsafe{SetTimer(Some(self.hwnd),TIMER_FOLDER_SIZES,100,None);}}
     }
 
     pub(super) fn cancel_all_search_backends(&mut self){
@@ -758,6 +765,12 @@ pub(super) fn native_exercise(slot:&Slot,output:&std::path::Path,pump:fn(u64))->
         unsafe{state.navigate_to(ShellLocation::Path(nested.clone()));}state.activate_pane(false);
     }
     ready()?;
+    // The batch deliberately includes an already-open path. Exercise two
+    // new tabs with reuse off, then restore the user's reuse policy.
+    let previous_reuse={
+        let mut guard=slot.borrow_mut();let state=guard.as_mut().unwrap();
+        std::mem::replace(&mut state.session.ui.reuse_folder_tabs,false)
+    };
     let before=slot.borrow().as_ref().unwrap().session.tabs.len();
     let right_tabs=slot.borrow().as_ref().unwrap().session.secondary_pane.tabs.len();
     {let slot=slot.borrow();let state=slot.as_ref().unwrap();
@@ -766,6 +779,9 @@ pub(super) fn native_exercise(slot:&Slot,output:&std::path::Path,pump:fn(u64))->
     ready()?;
     {let mut slot=slot.borrow_mut();let state=slot.as_mut().unwrap();
         ensure!(!state.active_pane_right&&state.session.secondary_pane.tabs.len()==right_tabs+2,"batched drop lost a path after the first tab changed its epoch");
+        let right_history=&state.session.secondary_pane.tabs;
+        ensure!(right_history[right_tabs].current().as_path()==Some(right.as_path()) &&
+            right_history[right_tabs+1].current().as_path()==Some(nested.as_path()),"batch opened the wrong folders");
         state.activate_pane(true);let active=state.session.active_tab;unsafe{state.close_group(active,false);}
         state.activate_pane(false);}
     ready()?;
@@ -776,6 +792,7 @@ pub(super) fn native_exercise(slot:&Slot,output:&std::path::Path,pump:fn(u64))->
         let tab=state.layout.tabs.iter().find(|tab|tab.index==state.session.active_tab).context("new tab bounds")?.rect;
         state.double_click(POINT{x:tab.x+8,y:tab.y+tab.height/2});
         ensure!(state.session.tabs.len()==before,"double-click did not close one tab");
+        state.session.ui.reuse_folder_tabs=previous_reuse;
     }
     ready()?;
     {let mut slot=slot.borrow_mut();slot.as_mut().unwrap().toggle_dual_pane();}

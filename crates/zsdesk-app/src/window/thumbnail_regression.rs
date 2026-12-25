@@ -18,7 +18,7 @@ fn pump(ms:u64){
         thread::sleep(Duration::from_millis(3));
     }
 }
-fn png(factory:&IWICImagingFactory,path:&Path,width:u32,height:u32,pixels:&[u8])->Result<()>{
+pub(super) fn png(factory:&IWICImagingFactory,path:&Path,width:u32,height:u32,pixels:&[u8])->Result<()>{
     let stream=unsafe{factory.CreateStream()}?;let name=wide(&path.to_string_lossy());
     unsafe{stream.InitializeFromFilename(PCWSTR(name.as_ptr()),GENERIC_WRITE.0)}?;
     let encoder=unsafe{factory.CreateEncoder(&GUID_ContainerFormatPng,std::ptr::null())}?;
@@ -94,7 +94,13 @@ fn frame(factory:&IWICImagingFactory,output:&Path,folder:&Path,dark:bool,icon:i3
     let mut session=storage::default_session();session.tabs=vec![ExplorerTab::new(1,ShellLocation::Path(folder.into()))];session.next_id=2;
     session.ui.appearance.color_scheme=if dark{ColorScheme::Dark}else{ColorScheme::Light};session.ui.appearance.backdrop=BackdropStyle::Solid;
     if marked {
+        // Ensure nested contents and an independently formatted caption
+        // can coexist. The test directory contains only generated media.
+        let sample=folder.join("03-folder-cyan").join("subfolder");
+        fs::create_dir_all(&sample)?;
+        fs::write(sample.join("size.bin"),vec![0u8;1_572_864])?;
         session.ui.folder_color_marks=true;
+        session.ui.thumbnail_folder_sizes=true;
         session.ui.file_colors.insert(folder.join("03-folder-cyan"),5);
         session.ui.file_colors.insert(folder.join("04-folder-green"),4);
     }
@@ -137,6 +143,35 @@ fn frame(factory:&IWICImagingFactory,output:&Path,folder:&Path,dark:bool,icon:i3
     set_mode(FVM_ICON.0,icon)?;
     {slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().set_checkboxes(false)?;}
     let shell=current()?;let view:IFolderView2=shell.cast()?;
+    if marked{
+        let list=size_units::find_list(unsafe{shell.GetWindow()}?).context("missing thumbnail list")?;
+        // Reproduce a previously inflated Shell cell and a later layout reset.
+        for _ in 0..2 {
+            unsafe { SendMessageW(list,LVM_SETICONSPACING,None,Some(LPARAM(1580 | (1370 << 16)))); }
+            for _ in 0..32 { slot.borrow_mut().as_mut().unwrap().poll_folder_sizes_inner(); }
+            pump(100);
+            let spacing=unsafe{SendMessageW(list,LVM_GETITEMSPACING,Some(WPARAM(0)),None)}.0 as u32;
+            let dpi=unsafe{GetDpiForWindow(list)}.max(96);
+            ensure!((spacing & 0xffff) <= scale(320,dpi) as u32 && (spacing>>16) <= scale(420,dpi) as u32,
+                "oversize cell persisted: {spacing:#x}");
+            let mut client=RECT::default();unsafe{GetClientRect(list,&mut client)}?;
+            for i in 0..4 {
+                let mut rect=RECT{left:LVIR_ICON as i32,..Default::default()};
+                ensure!(unsafe{SendMessageW(list,LVM_GETITEMRECT,Some(WPARAM(i)),Some(LPARAM((&mut rect as *mut RECT) as isize)))}.0!=0
+                    && rect.right>0 && rect.left<client.right && rect.bottom>0 && rect.top<client.bottom,
+                    "thumbnail {i} outside viewport: {rect:?} in {client:?}");
+            }
+        }
+        let until=Instant::now()+Duration::from_secs(12);
+        loop{
+            pump(50);
+            let mut guard=slot.borrow_mut();let state=guard.as_mut().unwrap();
+            state.poll_folder_sizes_inner();
+            if matches!(state.folder_sizes.status(),folder_sizes::Status::Ready{known:2,unknown:0,..}){break;}
+            ensure!(Instant::now()<until,"folder caption scan: {:?} mode={:?}",state.folder_sizes.status(),state.browser.as_ref().unwrap().view_mode());
+        }
+        slot.borrow().as_ref().unwrap().folder_sizes.captions.painted.set(0);
+    }
     let deadline=Instant::now()+Duration::from_secs(15);
     let(width,height,pixels,cyan,green)=loop{
         pump(100);let(width,height,pixels)=capture(&shell)?;let(cyan,green)=markers(&pixels);
@@ -149,6 +184,29 @@ fn frame(factory:&IWICImagingFactory,output:&Path,folder:&Path,dark:bool,icon:i3
     for pixel in pixels.chunks_exact(4){*colors.entry([pixel[0],pixel[1],pixel[2]]).or_default()+=1;}
     let(background,background_pixels)=colors.into_iter().max_by_key(|(_,count)|*count).context("native background pixels")?;
     let image=output.join(format!("{}-{icon}.png",if dark{"dark"}else{"light"}));png(factory,&image,width,height,&pixels)?;
+    if marked{
+        let drawn=slot.borrow().as_ref().unwrap().folder_sizes.captions.painted.get();
+        ensure!(drawn>=2,"native thumbnail caption not painted");
+        let sizes=slot.borrow().as_ref().unwrap().folder_sizes.captions.clone();
+        let key=folder.join("03-folder-cyan").to_string_lossy().to_lowercase();
+        let caption=sizes.get(&key).context("missing caption value")?;
+        ensure!(String::from_utf16_lossy(&caption)=="1.50 MB","nested total missing or inaccurate");
+        ensure!(sizes.get(&folder.join("01-cyan.png").to_string_lossy().to_lowercase()).is_none(),"file got a folder caption");
+        // Force a same-view rescan with different contents. The old caption
+        // should stay visible until the new value arrives, even mid-scan.
+        fs::write(folder.join("03-folder-cyan/subfolder/size.bin"),vec![0u8;2_621_440])?;
+        slot.borrow_mut().as_mut().unwrap().folder_sizes_changed();
+        let until=Instant::now()+Duration::from_secs(12);
+        loop {
+            pump(20);
+            slot.borrow_mut().as_mut().unwrap().poll_folder_sizes_inner();
+            let current=sizes.get(&key).context("caption disappeared during refresh")?;
+            let value=String::from_utf16_lossy(&current);
+            if value=="2.50 MB"{break;}
+            ensure!(value=="1.50 MB" && Instant::now()<until,"caption not refreshed: {value}");
+        }
+        println!("Icon captions painted={drawn}, dark={dark}, 1.50 MB -> 2.50 MB without blanking");
+    }
     let mut bounds=RECT::default();unsafe{GetWindowRect(owner.0,&mut bounds)}?;
     ensure!(bounds.left>screen_right&&bounds.top>screen_bottom,"test window entered the visible desktop");
     ensure!(background_pixels>(width*height/4)as usize&&background.iter().all(|color|if dark{*color<=80}else{*color>=200}),"native view did not adopt requested light/dark background: {background:?}");

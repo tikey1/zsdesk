@@ -79,11 +79,12 @@ mod drawn_menu;
 pub use drawn_menu::{paint_command_icon,paint_custom_command_icon};
 #[path="menu_target.rs"]
 mod menu_target;
-pub use menu_target::ViewMenuTarget;
+pub use menu_target::{ViewMenuTarget,FolderClickItem,folder_click_item};
 pub fn selected_view_item_at(view: HWND, position: LPARAM) -> bool {
     menu_target::selected_at(view, position)
 }
 pub fn classify_view_menu_point(view:HWND,source:HWND,position:LPARAM)->ViewMenuTarget{menu_target::classify(view,source,position)}
+pub use menu_target::gesture_background;
 pub fn drawn_menu_open()->bool{drawn_menu::is_open()}
 pub fn drawn_menu_window()->Option<HWND>{drawn_menu::popup_window()}
 pub fn drawn_menu_snapshot()->serde_json::Value{drawn_menu::diagnostic_snapshot()}
@@ -165,7 +166,7 @@ extern "C" { fn zs_menu_shared_host(enabled:i32); fn zs_menu_set_working_directo
 const CMIC_MASK_UNICODE: u32 = 0x4000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum MenuOutcome { NewTabHere,NewWindowHere,PinTaskbar,ToggleFolderPin,MarkColor,Dismissed, Application(u32), Rename, Open, Explore, RevealResult, NewFolder, QuickAccessChanged, ShellInvoked, NativeHandled, CompressZip, Copy, Cut, Paste, PinInExplorer, ChooseApplication, Share, Delete{permanent:bool} }
+pub enum MenuOutcome { NewTabHere,NewWindowHere,PinTaskbar,ToggleFolderPin,MarkColor,Dismissed, Application(u32), Rename, Open, Explore, RevealResult, NewFolder, PinQuickAccess, UnpinQuickAccess, QuickAccessChanged, ShellInvoked, NativeHandled, CompressZip, Copy, Cut, Paste, PinInExplorer, ChooseApplication, Share, Delete{permanent:bool} }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuInterceptions { pub rename: bool, pub open: bool, pub file_actions:bool }
@@ -644,7 +645,11 @@ impl ShellMenu {
     pub fn hmenu(&self) -> HMENU { self.hmenu }
     pub fn file_manager_commands(&self,folder:bool,exe:bool,options:&ContextMenuOptions)->Result<()>{
         self.file_host.set(folder||exe);
-        host_commands::normalize(self,folder,exe,options)
+        host_commands::normalize(self,folder,exe,options,None)
+    }
+    pub fn file_manager_commands_with_pin(&self,folder:bool,exe:bool,options:&ContextMenuOptions,pinned:Option<bool>)->Result<()>{
+        self.file_host.set(folder||exe);
+        host_commands::normalize(self,folder,exe,options,pinned)
     }
     pub fn set_input_context(&self,keyboard:bool,f10:bool){self.input_flags.set(u32::from(keyboard)|(u32::from(keyboard&&f10)<<1));}
     pub fn set_directory(&self,path:Option<&std::path::Path>){
@@ -783,7 +788,7 @@ impl ShellMenu {
         let intercept=if self.recycle_contents{MenuInterceptions::default()}else{intercept};
         let mut applications = application_ids(application_count)?;
         if self.exposed_new_folder.get() { applications.push(EXPOSED_NEW_FOLDER); }
-        for i in 0..6{if self.file_host_mask.get()&(1<<i)!=0{applications.push(host_commands::TAB+i);}}
+        for i in 0..8{if self.file_host_mask.get()&(1<<i)!=0{applications.push(host_commands::TAB+i);}}
         let options=context_menu_options();
         #[cfg(all(target_arch="x86_64",target_env="msvc"))]
         if !options.drawn&&uses_modern_presenter(options.modern,self.extended.get()&&self.input_flags.get()&2==0,application_count,background,folder.is_some()){
@@ -1172,9 +1177,9 @@ unsafe extern "system" fn view_menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     let state = unsafe { &*(data as *const ViewMenuState) };
     let modern = state.modern.get();
     if msg==windows::Win32::UI::WindowsAndMessaging::WM_NOTIFY && lp.0!=0 {
-        use windows::Win32::UI::{Controls::{NMHDR,LVN_BEGINDRAG},Shell::IResultsFolder};
+        use windows::Win32::UI::{Controls::{NMHDR,LVN_BEGINDRAG,LVN_BEGINRDRAG},Shell::IResultsFolder};
         let header=unsafe{&*(lp.0 as *const NMHDR)};
-        if header.code==LVN_BEGINDRAG && state.view.cast::<IFolderView2>().and_then(|folder|unsafe{folder.GetFolder::<IResultsFolder>()}).is_ok() {
+        if matches!(header.code,LVN_BEGINDRAG|LVN_BEGINRDRAG) && state.view.cast::<IFolderView2>().and_then(|folder|unsafe{folder.GetFolder::<IResultsFolder>()}).is_ok() {
             let view=state.view.clone();
             if let Ok(paths)=super::file_transfer::selected_paths(&view) {
                 if !paths.is_empty() && super::file_transfer::drag_paths(hwnd,&paths).is_ok(){return LRESULT(0);}

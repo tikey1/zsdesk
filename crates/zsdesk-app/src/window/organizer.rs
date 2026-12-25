@@ -94,7 +94,8 @@ impl WindowState {
         let ui = &self.session.ui;
         let l = &self.layout;
         let row = l.command_row;
-        if ui.quick_sort_bar && !row.is_empty() && l.status.height > 0 && parent.is_some() {
+        let searching = matches!(self.current_location(), ShellLocation::Search {..});
+        if ui.quick_sort_bar && !row.is_empty() && l.status.height > 0 && (parent.is_some() || searching) {
             let pane =
                 |id: &CommandId| matches!(id, CommandId::PreviewPane | CommandId::DetailsPane);
             let y = row.y + (row.height - self.s(30)) / 2;
@@ -114,8 +115,8 @@ impl WindowState {
                 .min()
                 .unwrap_or(row.right())
                 - self.s(8);
-            let mut order = vec![0, 1, 2, 3, 4];
-            if ui.media_resolution {
+            let mut order = if searching { vec![0, 1, 3] } else { vec![0, 1, 2, 3, 4] };
+            if ui.media_resolution && !searching {
                 order.insert(2, 5);
             }
             if row.height <= self.s(50) {
@@ -406,7 +407,8 @@ impl WindowState {
     pub(super) fn quick_sort(&mut self, index: usize) {
         if self.pending.is_some()
             || self.picker.is_some()
-            || self.current_location().as_path().is_none()
+            || (self.current_location().as_path().is_none()
+                && !(matches!(self.current_location(), ShellLocation::Search {..}) && matches!(index,0|1|3)))
         {
             return;
         }
@@ -421,6 +423,7 @@ impl WindowState {
         } else if let Some(&column) = FIELDS.get(index) {
             self.media.cancel();
             self.shell_result(self.browser.as_ref().map(|b| b.set_sort(column, asc)));
+            self.sync_search_sort();
             self.refresh_sort_buttons();
         }
     }
@@ -436,9 +439,14 @@ impl WindowState {
             return;
         }
         let ui = &self.session.ui;
-        if ui.folder_color_marks {
+        if ui.folder_color_marks || ui.thumbnail_folder_sizes {
             if let Some(browser) = self.browser.as_ref() {
-                install_colors(browser, self.current_location(), ui);
+                install_colors(
+                    browser,
+                    self.current_location(),
+                    ui,
+                    self.folder_sizes.captions.clone(),
+                );
             }
             if let (Some(browser), Some(tab)) = (
                 self.other_pane.browser.as_ref(),
@@ -447,7 +455,12 @@ impl WindowState {
                     .tabs
                     .get(self.session.secondary_pane.active_tab),
             ) {
-                install_colors(browser, tab.current(), ui);
+                install_colors(
+                    browser,
+                    tab.current(),
+                    ui,
+                    self.other_pane.folder_sizes.captions.clone(),
+                );
             }
         }
     }
@@ -461,11 +474,14 @@ struct Marks {
     colors: HashMap<String, u8>,
     reading: std::cell::Cell<bool>,
     active: Cell<Option<(usize, COLORREF)>>,
+    captions: Rc<thumbnail_sizes::Captions>,
+    caption: RefCell<Option<(usize, Rc<[u16]>)>>,
 }
 fn install_colors(
     browser: &ExplorerBrowserHost,
     location: &ShellLocation,
     ui: &zsdesk_core::model::explorer::ExplorerUi,
+    captions: Rc<thumbnail_sizes::Captions>,
 ) {
     use windows::core::Interface;
     let Some(list) = browser.view_window().and_then(size_units::find_list) else {
@@ -497,16 +513,19 @@ fn install_colors(
     let Some(dir) = location.as_path() else {
         return;
     };
-    if ui.hide_file_colors || ui.file_colors.is_empty() || theme::high_contrast() {
+    if theme::high_contrast() {
         return;
     }
-    let colors: HashMap<_, _> = ui
-        .file_colors
-        .iter()
-        .filter(|(p, _)| p.parent().is_some_and(|v| same(v, dir)))
-        .map(|(p, i)| (p.to_string_lossy().to_lowercase(), *i))
-        .collect();
-    if colors.is_empty() {
+    let colors: HashMap<_, _> = if !ui.folder_color_marks || ui.hide_file_colors {
+        HashMap::new()
+    } else {
+        ui.file_colors
+            .iter()
+            .filter(|(p, _)| p.parent().is_some_and(|v| same(v, dir)))
+            .map(|(p, i)| (p.to_string_lossy().to_lowercase(), *i))
+            .collect()
+    };
+    if colors.is_empty() && !ui.thumbnail_folder_sizes {
         return;
     }
     let Ok(view) = unsafe { browser.current_view() }.and_then(|v| v.cast()) else {
@@ -516,6 +535,8 @@ fn install_colors(
         list,
         view,
         colors,
+        captions,
+        caption: RefCell::new(None),
         reading: std::cell::Cell::new(false),
         active: Cell::new(None),
     })));
@@ -608,6 +629,12 @@ unsafe extern "system" fn mark_proc(
     let index = unsafe { (*draw).nmcd.dwItemSpec };
     let selected = unsafe { (*draw).nmcd.uItemState.0 } & CDIS_SELECTED.0 != 0;
     if stage == CDDS_ITEMPOSTPAINT {
+        let caption = marks.caption.borrow_mut().take();
+        if let Some((_, text)) = caption.filter(|(i, _)| *i == index) {
+            marks
+                .captions
+                .draw(marks.list, unsafe { (*draw).nmcd.hdc }, index, &text);
+        }
         if let Some((_, tint)) = marks.active.take().filter(|(row, _)| *row == index) {
             swatch(marks.list, unsafe { (*draw).nmcd.hdc }, index, tint);
         }
@@ -626,6 +653,9 @@ unsafe extern "system" fn mark_proc(
         }
     }
     if stage == CDDS_ITEMPREPAINT {
+        if marks.colors.is_empty() && !marks.captions.has_values() {
+            return result;
+        }
         if marks.reading.replace(true) {
             return result;
         }
@@ -637,6 +667,7 @@ unsafe extern "system" fn mark_proc(
         }
         let _reset = Reset(&marks.reading);
         marks.active.set(None);
+        marks.caption.borrow_mut().take();
         if let Ok(item) = unsafe { marks.view.GetItem::<IShellItem>(index as i32) } {
             if let Ok(value) = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) } {
                 let path = unsafe { value.to_string() }
@@ -645,6 +676,9 @@ unsafe extern "system" fn mark_proc(
                 unsafe {
                     windows::Win32::System::Com::CoTaskMemFree(Some(value.0.cast()));
                 }
+                let caption = marks.captions.get(&path);
+                let has_caption = caption.is_some();
+                *marks.caption.borrow_mut() = caption.map(|text| (index, text));
                 if let Some((_, [r, g, b])) =
                     marks.colors.get(&path).and_then(|v| file_colors::color(*v))
                 {
@@ -663,6 +697,9 @@ unsafe extern "system" fn mark_proc(
                             | (CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT | CDRF_NOTIFYSUBITEMDRAW)
                                 as isize,
                     );
+                }
+                if has_caption {
+                    return LRESULT(result.0 | CDRF_NOTIFYPOSTPAINT as isize);
                 }
             }
         }

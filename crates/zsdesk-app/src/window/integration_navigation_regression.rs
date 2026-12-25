@@ -1,5 +1,7 @@
 //! Side-button navigation and Listary's read-only folder contract on an unswitched desktop.
 use super::*;
+#[path="network_navigation_regression.rs"]
+mod network_navigation;
 use anyhow::ensure;
 use std::{ffi::c_void, fs, path::Path, ptr, thread, time::{Duration, Instant}};
 use windows::Win32::System::SystemServices::{APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD};
@@ -211,6 +213,9 @@ fn verify_source_modes_and_selection(output: &Path) -> Result<()> {
             state.session.ui.appearance.color_scheme = scheme;
             state.apply_theme();
             unsafe { state.focus_address(); }
+            // Force the exact idle-timer path while the palette is changing.
+            // The 1200 ms timer otherwise races only the last test case.
+            state.poll_folder_sizes();
             state.address_edit
         };
         pump(runner.hwnd, 40);
@@ -259,6 +264,31 @@ fn verify_source_modes_and_selection(output: &Path) -> Result<()> {
                 "selection painting changed the address");
         }
         runner.slot.borrow_mut().as_mut().unwrap().end_address_edit();
+        let search=runner.slot.borrow().as_ref().unwrap().search_edit;
+        let original=navigation::window_text(search);
+        unsafe{let _=SetFocus(Some(search));SetWindowTextW(search,PCWSTR(wide("文件搜索 123 ABC").as_ptr()))?;}
+        for (focus,select) in [(true,true),(true,false),(false,false)]{
+            unsafe{
+                SendMessageW(search,EM_SETSEL,Some(WPARAM(0)),Some(LPARAM(if select{-1}else{0})));
+                if !focus{let _=SetFocus(Some(runner.hwnd));}
+            }
+            let mut rect=RECT::default();unsafe{GetClientRect(search,&mut rect)}?;
+            let surface=Surface::new(rect.right,rect.bottom).context("search DIB")?;
+            unsafe{
+                SendMessageW(search,WM_PRINTCLIENT,Some(WPARAM(surface.dc.0 as usize)),Some(LPARAM((PRF_CLIENT|PRF_ERASEBKGND)as isize)));
+                let _=windows::Win32::Graphics::Gdi::GdiFlush();
+            }
+            let pixels=unsafe{std::slice::from_raw_parts(surface.bits,surface.pixel_bytes()as usize)};
+            let bg=&pixels[..3];
+            let mut contrast=0;
+            for p in pixels.chunks_exact(4){
+                ensure!(p[3]==255,"search alpha leak, {scheme:?}, focus={focus}");
+                if p[..3].iter().zip(bg).map(|(a,b)|u32::from(a.abs_diff(*b))).sum::<u32>()>300{contrast+=1;}
+            }
+            ensure!(contrast>12 && navigation::window_text(search)=="文件搜索 123 ABC","unreadable search, {scheme:?} focus={focus}");
+            println!("search {scheme:?}: focus={focus}, selection={select}, contrasting pixels={contrast}");
+        }
+        unsafe{SetWindowTextW(search,PCWSTR(wide(&original).as_ptr()))?;let _=KillTimer(Some(runner.hwnd),TIMER_SEARCH);}
     }
     Ok(())
 }
@@ -464,6 +494,25 @@ fn native_auto_name_width_and_tab_limit() -> Result<()> {
         let narrow=width(&short)?;
         let wide=width(&long)?;
         ensure!(wide>narrow+40,"Name column was not fitted: {narrow} -> {wide}");
+        let measured=width(&short)?;
+        let manual=measured+157;
+        {
+            let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+            let mut bounds=RECT::default();unsafe{GetWindowRect(state.view_hwnd,&mut bounds)?;}
+            state.name_column_press(&MSG{hwnd:state.view_hwnd,message:WM_LBUTTONDOWN,pt:POINT{x:bounds.left+measured as i32,y:bounds.top+8},..Default::default()});
+            ensure!(state.name_drag.is_some(),"missed header gesture");
+            let browser=state.browser.as_ref().unwrap();let (_,dpi)=browser.name_width().context("visible name width")?;
+            ensure!(browser.apply_name_width(manual,dpi),"could not widen name");
+            state.finish_name_width();
+            ensure!(storage::load(&state.config_path)?.ui.manual_name_widths.len()==1,"width not saved in shared profile");
+        }
+        ensure!(width(&long)?==wide,"manual width leaked into another folder");
+        ensure!(width(&short)?.abs_diff(manual)<=2,"delayed auto fit shrank user width");
+        runner.slot.borrow_mut().as_mut().unwrap().reset_name_width();
+        pump(runner.hwnd,300);
+        go(&runner,&long)?;
+        ensure!(width(&short)?.abs_diff(measured)<=2,"reset did not restore fitting");
+        println!("Name width persisted: {measured} -> {manual} -> {measured}");
         super::interaction_regression::side_tab_controls(&runner.slot,runner.hwnd)?;
         let mut slot=runner.slot.borrow_mut();
         let state=slot.as_mut().unwrap();
@@ -611,6 +660,90 @@ fn native_organizer_pins_colors_and_mixed_resolution_sort()->Result<()>{
     })
 }
 #[test]
+#[ignore="Original Shell renderer without size, color or font preferences, on an isolated desktop"]
+fn native_ctrl_click_directui_folder()->Result<()>{
+    isolated_navigation("ctrl-directui",|root|{
+        unsafe{OleInitialize(None)?;}let _apt=Apartment;
+        let runner=create(root)?;
+        let dir=root.join("root");let target=dir.join("素材");
+        fs::create_dir_all(&target)?;
+        go(&runner,&dir)?;
+        {
+            let mut slot=runner.slot.borrow_mut();let s=slot.as_mut().unwrap();
+            s.apply_interface_choice("ctrl-click-folder-tab");
+            s.browser.as_ref().unwrap().set_view_mode(4,16)?;
+        }
+        settled(&runner)?;pump(runner.hwnd,360);
+        let hwnd=view(&runner)?;
+        let mut click=hover_preview::MiddleClick::new(runner.hwnd);
+        let old=runner.slot.borrow().as_ref().unwrap().session.tabs.len();
+        let mut matched=false;
+        for y in [42,32,52,62,70,79,88,98,110,122]{
+            let mut pt=POINT{x:46,y};
+            let lp=LPARAM(((y<<16)|46)as isize);
+            unsafe{ClientToScreen(hwnd,&mut pt)}.ok()?;
+            let mut msg=MSG{hwnd,pt,lParam:lp,wParam:WPARAM(9),message:WM_LBUTTONDOWN,..Default::default()};
+            if !click.process(&msg,&runner.slot){continue;}
+            msg.wParam=WPARAM(8);msg.message=WM_LBUTTONUP;
+            ensure!(click.process(&msg,&runner.slot),"release failed");
+            matched=true;break;
+        }
+        ensure!(matched,"default Shell item not recognized");
+        settled(&runner)?;pump(runner.hwnd,120);
+        ensure!(path(&runner)==ShellLocation::Path(target) && runner.slot.borrow().as_ref().unwrap().session.tabs.len()==old+1,"default view did not open the exact folder");
+        Ok(serde_json::json!({"default_renderer":true}))
+    })
+}
+#[test]
+#[ignore="Local Ctrl+click through the actual Shell list on an unswitched desktop"]
+fn native_ctrl_click_folder_tab_and_multiselect()->Result<()>{
+    isolated_navigation("ctrl-click",|root|{
+        unsafe{OleInitialize(None)?;}let _apt=Apartment;
+        let runner=create(root)?;
+        let dir=root.join("测试");let target=dir.join("模型库");
+        fs::create_dir_all(&target)?;fs::write(dir.join("project.txt"),b"demo")?;
+        go(&runner,&dir)?;
+        {
+            let mut slot=runner.slot.borrow_mut();let s=slot.as_mut().unwrap();
+            ensure!(!s.session.ui.ctrl_click_folder_tab && !s.session.ui.thumbnail_folder_sizes,"new settings are not opt-in");
+            s.apply_interface_choice("thumbnail-folder-sizes");
+        }
+        settled(&runner)?;pump(runner.hwnd,160);
+        let list={
+            let slot=runner.slot.borrow();let s=slot.as_ref().unwrap();
+            s.browser.as_ref().unwrap().set_view_mode(4,16)?;
+            size_units::find_list(s.view_hwnd).context("native click target")?
+        };
+        pump(runner.hwnd,160);
+        let event=|i:usize,down:bool|->Result<MSG>{
+            let mut r=RECT{left:LVIR_LABEL as i32,..Default::default()};
+            ensure!(unsafe{SendMessageW(list,LVM_GETITEMRECT,Some(WPARAM(i)),Some(LPARAM(&mut r as*mut _ as isize)))}.0!=0,"missing row");
+            let mut pt=POINT{x:r.left+6,y:(r.top+r.bottom)/2};
+            let lp=LPARAM(((pt.x as u16 as u32)|((pt.y as u16 as u32)<<16))as isize);
+            unsafe{ClientToScreen(list,&mut pt)}.ok()?;
+            Ok(MSG{hwnd:list,pt,lParam:lp,wParam:WPARAM(if down{9}else{8}),message:if down{WM_LBUTTONDOWN}else{WM_LBUTTONUP},..Default::default()})
+        };
+        let mut click=hover_preview::MiddleClick::new(runner.hwnd);
+        let items=runner.slot.borrow().as_ref().unwrap().browser.as_ref().unwrap().item_paths_limit(3);
+        let index=items.iter().position(|x|Path::new(x)==target).context("folder row")?;
+        ensure!(!click.process(&event(index,true)?,&runner.slot),"disabled Ctrl+click intercepted");
+        runner.slot.borrow_mut().as_mut().unwrap().apply_interface_choice("ctrl-click-folder-tab");
+        ensure!(!click.process(&event(1-index,true)?,&runner.slot),"file Ctrl selection intercepted");
+        let mut shifted=event(index,true)?;shifted.wParam.0|=4;
+        ensure!(!click.process(&shifted,&runner.slot),"Ctrl+Shift selection intercepted");
+        let count=runner.slot.borrow().as_ref().unwrap().session.tabs.len();
+        ensure!(click.process(&event(index,true)?,&runner.slot),"Ctrl+click folder not intercepted");
+        ensure!(click.process(&event(index,false)?,&runner.slot),"folder release not consumed");
+        settled(&runner)?;pump(runner.hwnd,160);
+        ensure!(path(&runner)==ShellLocation::Path(target),"wrong Ctrl+click destination");
+        let slot=runner.slot.borrow();let state=slot.as_ref().unwrap();
+        ensure!(state.session.tabs.len()==count+1,"not exactly one new tab");
+        let ui=storage::load(&state.config_path)?.ui;ensure!(ui.ctrl_click_folder_tab && ui.thumbnail_folder_sizes && !ui.everything_folder_sizes,"independent settings lost");
+        Ok(serde_json::json!({"folder_tab":true,"files_native":true,"disabled_native":true}))
+    })
+}
+
+#[test]
 #[ignore="Private desktop, excludes all user Recycle Bin items"]
 fn native_dark_recycle_tab_exit_keeps_themed_browser()->Result<()>{
     isolated_navigation("dark-recycle-exit",|root|{
@@ -675,5 +808,90 @@ fn native_file_edit_does_not_accept_a_stale_parent_completion()->Result<()>{
         ensure!(runner.slot.borrow().as_ref().unwrap().session.tabs.len()==old+1,"new tab lost");
         Ok(serde_json::json!({"stale_parent_ignored":true,"explicit_navigation":true,"new_tab":true,
           "back_ms_including_pump":back_ms,"enter_ms_including_pump":enter_ms}))
+    })
+}
+
+#[test]
+#[ignore="Read-only Quick access hit testing on an unswitched private desktop. No pin changes."]
+fn native_quick_access_targets_and_pin_provider()->Result<()>{
+    isolated_navigation("quick-access",|root|{
+        use windows::Win32::UI::Controls::{TVM_GETNEXTITEM,TVM_GETITEMRECT,TVGN_ROOT,TVGN_CHILD,TVGN_NEXT};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        unsafe{OleInitialize(None)?;}let _apt=Apartment;
+        use crate::context_menu_process::{self as worker,isolation_tests::Environment};
+        let _desktop=Environment::set("ZSDESK_MENU_TEST_DESKTOP",format!("ZSDesk.IntegrationNavigation.{}",std::process::id()));
+        let _workspace=Environment::set("ZSDESK_MENU_ROOT",root.join("workers"));
+        let _probe=Environment::set("ZSDESK_MENU_TEST_PROBE","menu-dismiss");
+        let runner=create(root)?;
+        {let mut slot=runner.slot.borrow_mut();let state=slot.as_mut().unwrap();
+            state.session.ui.context_menu.mode=zsdesk_core::model::explorer::ContextMenuMode::Windows11;
+            state.session.ui.context_menu.quick_first=false;
+            crate::context_preferences::publish(&state.config_path,&state.session.ui.context_menu);
+        }
+        let before=path(&runner);
+        let (hwnd,tree)=runner.slot.borrow().as_ref().unwrap().tree.as_ref().context("missing navigation tree")?.menu_control().context("tree view")?;
+        let next=|how:u32,id:isize|unsafe{SendMessageW(hwnd,TVM_GETNEXTITEM,Some(WPARAM(how as usize)),Some(LPARAM(id)))}.0;
+        let end=Instant::now()+Duration::from_secs(5);
+        while next(TVGN_CHILD,next(TVGN_ROOT,0))==0&&Instant::now()<end{pump(runner.hwnd,50);}
+        let mut node=next(TVGN_CHILD,next(TVGN_ROOT,0));
+        let mut client=RECT::default();unsafe{GetClientRect(hwnd,&mut client)?;}
+        let mut count=0;let mut resolved=0;let mut fullrow=0;let mut shell=0;let mut direct=0;
+        let mut targets=std::collections::HashSet::new();
+        let mut clicked=None;
+        while node!=0&&count<24{
+            let mut r=RECT::default();unsafe{std::ptr::write_unaligned((&mut r as *mut RECT).cast::<isize>(),node);}
+            let ok=unsafe{SendMessageW(hwnd,TVM_GETITEMRECT,Some(WPARAM(1)),Some(LPARAM((&mut r as *mut RECT)as isize)))}.0;
+            if ok==0||r.bottom>client.bottom{break;}
+            if r.top>=0{
+                count+=1;
+                let mut label=POINT{x:r.left+2,y:(r.top+r.bottom)/2};
+                unsafe{ClientToScreen(hwnd,&mut label)}.ok()?;
+                let mut edge=POINT{x:client.right-12,y:(r.top+r.bottom)/2};unsafe{ClientToScreen(hwnd,&mut edge)}.ok()?;
+                if let Some(id)=navigation_menu::probe_item(hwnd,&tree,label){
+                    resolved+=1;
+                    if navigation_menu::probe_item(hwnd,&tree,edge).as_ref()==Some(&id){fullrow+=1;}
+                    if let Ok(item)=zsdesk_windows::shell::pidl::item_from_pidl(&id){
+                        if unsafe{item.BindToHandler::<_,windows::Win32::UI::Shell::IContextMenu>(None,&windows::Win32::UI::Shell::BHID_SFUIObject)}.is_ok(){direct+=1;}
+                    }
+                    if zsdesk_windows::shell::menu::ShellMenu::for_items(runner.hwnd,std::slice::from_ref(&id)).is_ok(){shell+=1;}
+                    if count>=5 || clicked.is_none(){clicked=Some((r.left+2,(r.top+r.bottom)/2,id.clone()));}
+                    targets.insert(id);
+                }
+            }
+            node=next(TVGN_NEXT,node);
+        }
+        println!("Quick access: rows={count}, label={resolved}, row={fullrow}, unique={}, parent_bind={shell}, item_bind={direct}",targets.len());
+        ensure!(resolved==count && fullrow==count && targets.len()==count,"unresolved or ambiguous Quick access target");
+        if let Some((x,y,id))=clicked {
+            let lp=LPARAM(((x as u16 as u32)|((y as u16 as u32)<<16))as isize);
+            unsafe{SendMessageW(hwnd,WM_RBUTTONDOWN,Some(WPARAM(2)),Some(lp));SendMessageW(hwnd,WM_RBUTTONUP,Some(WPARAM(0)),Some(lp));}
+            ensure!(navigation_menu::test_active(runner.hwnd),"no tree menu created for actual click");
+            let until=Instant::now()+Duration::from_secs(12);
+            while navigation_menu::test_active(runner.hwnd){pump(runner.hwnd,12);ensure!(Instant::now()<until,"tree menu timeout");}
+            let diag=worker::read_recent_diagnostics()["current"].clone();
+            println!("Provider result: error={} observed={} phase={}",diag["error"],diag["timing"]["menu_open_observation"],diag["phase"]);
+            worker::shutdown_idle_worker();
+            let menu=zsdesk_windows::shell::menu::ShellMenu::for_items(runner.hwnd,&[id])?;
+            menu.populate(false,false)?;
+            let verbs=(0..unsafe{GetMenuItemCount(Some(menu.hmenu()))}).filter_map(|i|menu.verb(unsafe{GetMenuItemID(menu.hmenu(),i)})).filter(|v|v.contains("home")||v.contains("frequent")).collect::<Vec<_>>();
+            println!("Tree collection verbs: {verbs:?}");
+            ensure!(diag["error"].is_null()&&diag["timing"]["menu_open_observation"].is_string(),"no tree menu presented");
+        }
+        // Ignore bursts caused by icons or duplicate provider updates. Keeping
+        // the native node stable also preserves hover and expansion state.
+        for i in 0..4{
+            for _ in 0..16{post(runner.hwnd,zsdesk_windows::shell::WM_QUICK_ACCESS_CHANGED,0,0);}
+            let until=Instant::now()+Duration::from_secs(5);
+            loop{
+                pump(runner.hwnd,80);
+                if runner.slot.borrow().as_ref().unwrap().quick_refresh.completed()>i{break;}
+                ensure!(Instant::now()<until,"Quick access refresh worker did not complete");
+            }
+        }
+        let rebuilds=runner.slot.borrow().as_ref().unwrap().quick_refresh.rebuilds;
+        ensure!(rebuilds<=1,"unchanged Quick access rebuilt {rebuilds} times");
+        println!("64 repeated notifications: {rebuilds} Quick access rebuilds");
+        ensure!(before==path(&runner),"right-click probe navigated");
+        Ok(serde_json::json!({"rows":count,"full_row":fullrow,"no_navigation":true,"pins_modified":false}))
     })
 }
