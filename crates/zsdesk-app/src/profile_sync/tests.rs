@@ -70,7 +70,8 @@ fn webdav_restore_preserves_local_integrations_tabs_and_rollback() -> Result<()>
             && !body.contains("file_dialog_takeover")
             && !body.contains("forward_while_running")
     );
-    let before = fingerprint(&snapshot(&dest)?.encode()?);
+    let before_bytes = snapshot(&dest)?.encode()?;
+    let before = fingerprint(&before_bytes);
     queue(&dest, Snapshot::decode(body.as_bytes())?, &before)?;
     assert_eq!(fs::read(&dest)?, original);
     assert!(queue(&dest, remote, &before).is_err());
@@ -93,7 +94,7 @@ fn webdav_restore_preserves_local_integrations_tabs_and_rollback() -> Result<()>
         .unwrap()?
         .path();
     assert_eq!(fs::read(backup.join("explorer-session.json"))?, original);
-    assert_eq!(fs::read(backup.join("before.json"))?, current.encode()?);
+    assert_eq!(fs::read(backup.join("before.json"))?, before_bytes);
     Ok(())
 }
 #[test]
