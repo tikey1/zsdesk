@@ -62,6 +62,7 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 |---|---|
 | `docs/07-UI-DESIGN-WINUI3.md` | Win10 / WinUI 3 风格界面设计方案（与源项目同名文档 SHA256 一致） |
 | `docs/10-FORK-ROADMAP-COREUI.md` | 改造路线图、硬冲突、分阶段计划、工程规范 |
+| `docs/16-ENGINEERING-DISCIPLINE.md` | 对标工程纪律（借鉴 rustyfiles / Arke 的纪律与验证口径，不移植引擎与跑分） |
 | `assets/*.uix`、`assets/themes.json` | 静态布局与主题 token（遵守 D-15：只声明布局 / 样式 / token，无事件属性、无业务脚本） |
 | `README-FORK.md` | 本文件 |
 
@@ -94,4 +95,4 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 
 ## 工程规范
 
-沿用 `dev-discipline` 与代码审查机制（Gate 0~4 / R1~R12 / 三遍法 / DoD）；每次写完代码做审查留痕；创建 CI 前先复查 UI 设计代码是否正在更新；成果上传云盘需用户明确确认。详见路线图第 5 节。
+沿用 `dev-discipline` 与代码审查机制（Gate 0~4 / R1~R12 / 三遍法 / DoD）；每次写完代码做审查留痕；创建 CI 前先复查 UI 设计代码是否正在更新；成果上传云盘需用户明确确认。详见路线图第 5 节；对标 rustyfiles / Arke 的工程纪律见 [docs/16-ENGINEERING-DISCIPLINE.md](docs/16-ENGINEERING-DISCIPLINE.md)（只借鉴纪律与验证口径，不移植引擎、不追跑分）。
