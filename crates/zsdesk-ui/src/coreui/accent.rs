@@ -262,7 +262,7 @@ fn style_ranges(lower: &str) -> Vec<(usize, usize)> {
 mod tests {
     use super::*;
 
-    const THEMES: &str = r#"{"light":{"--app-bg":"#F3F3F3","--app-divider":"#E0E0E0","--app-accent":"#2563EB"},"dark":{"--app-bg":"#202020","--app-accent":"#60A5FA"}}"#;
+    const THEMES: &str = r##"{"light":{"--app-bg":"#F3F3F3","--app-divider":"#E0E0E0","--app-accent":"#2563EB"},"dark":{"--app-bg":"#202020","--app-accent":"#60A5FA"}}"##;
 
     #[test]
     fn accent_source_and_log_line() {
