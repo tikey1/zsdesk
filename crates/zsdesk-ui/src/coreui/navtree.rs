@@ -218,7 +218,8 @@ mod tests {
 
     #[test]
     fn quick_access_and_known_folders_present() {
-        let ids: Vec<_> = NavTreeModel::default().visible_nodes().into_iter().map(|n| n.id.as_str()).collect();
+        let model = NavTreeModel::default();
+        let ids: Vec<_> = model.visible_nodes().into_iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids, vec!["quick_access", "this_pc", "recycle_bin", "network"]);
     }
 }
