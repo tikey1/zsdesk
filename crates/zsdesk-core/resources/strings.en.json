@@ -1745,5 +1745,14 @@
   "清理已停止": "Cleanup stopped",
   "清理完成": "Cleanup complete",
   "正在清理": "Cleaning up",
-  "搜索已取消": "Search cancelled"
+  "搜索已取消": "Search cancelled",
+  "共享对象": "Share with",
+  "确定": "OK",
+  "已过期，确认后回收": "Expired; confirm to recycle",
+  "回收中断，请重新扫描": "Recycling interrupted. Please rescan.",
+  "全局搜索快捷键及其后台登录启动已关闭。主窗口登录启动单独设置。": "Global search hotkey and its sign-in startup are disabled. File manager sign-in startup is configured separately.",
+  ".NET 中间构建文件": ".NET intermediate build files",
+  "CMake 构建缓存": "CMake build cache",
+  "此页只统计占用。要勾选并清理文件，请点下方的“选盘清理”。": "Storage overview. To select and clean files, click \"Select drive to clean\" below.",
+  "JetBrains 旧版本缓存": "JetBrains old-version caches"
 }
