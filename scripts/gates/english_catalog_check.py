@@ -182,7 +182,8 @@ def scan_sources(crates_dir: Path, out_dir: Path | None
 
 
 def parse_args() -> argparse.Namespace:
-    default_root = Path(__file__).resolve().parents[1]
+    # <repo>/scripts/gates/english_catalog_check.py -> parents[2] = <repo>
+    default_root = Path(__file__).resolve().parents[2]
     ap = argparse.ArgumentParser(description="英文译文目录静态门禁（只读）")
     ap.add_argument("--root", default=str(default_root),
                     help="项目根目录（默认脚本所在目录的上两级）")
