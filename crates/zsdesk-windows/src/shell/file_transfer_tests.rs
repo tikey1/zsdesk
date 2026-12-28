@@ -171,6 +171,15 @@ use windows::Win32::{Foundation::{HINSTANCE,LRESULT},System::LibraryLoader::GetM
     assert_eq!(&bytes[16..20],&1u32.to_le_bytes());assert!(bytes.ends_with(&[0,0,0,0]));
     assert_eq!(bytes.len(),20+paths.iter().map(|path|wide(path).len()*2).sum::<usize>()+2);
 }
+#[test]
+fn remote_paste_only_recognizes_bridge_names_and_staging_components(){
+    assert!(remote_file_provider(r"C:\Program Files\VMware\VMware Workstation\vmware.exe"));
+    assert!(remote_file_provider(r"C:\Program Files\VMware\VMware Tools\VMToolsD.EXE"));
+    assert!(!remote_file_provider(r"C:\vmware.exe\explorer.exe"));
+    assert!(!remote_file_provider("not-vmware.exe"));
+    assert!(bridge_staging_path(Path::new(r"C:\Temp\vmwarednd\123\客机.txt")));
+    assert!(!bridge_staging_path(Path::new(r"C:\Temp\VMwareDnD-old\客机.txt")));
+}
 #[test]fn hdrop_parser_accepts_unicode_and_ansi_and_rejects_truncated_payloads(){
     let paths=vec![PathBuf::from(r"E:\中文 空格\甲.txt"),PathBuf::from(r"\\server\share\乙.txt")];
     let bytes=hdrop_bytes(&paths).unwrap();assert_eq!(parse_hdrop(&bytes).unwrap(),paths);
@@ -300,6 +309,23 @@ fn exercise(root:&Path)->anyhow::Result<serde_json::Value>{
     }
     ensure!(has_paste_content()&&!has_filesystem_clipboard(),"virtual-file paste did not retain its native route");
     ensure!(!persist_owned_file_clipboard(owner.0)?,"virtual provider was converted to a path snapshot");
+    // Mixed providers expose an unmaterialized absolute path or just a guest
+    // filename alongside a valid virtual descriptor. Do not touch either
+    // placeholder, enqueue a filesystem transfer, or consume the clipboard.
+    for name in ["guest.txt",r"C:\guest-only\missing.txt"] {
+        let mut hdrop=vec![0u8;20];
+        hdrop[..4].copy_from_slice(&20u32.to_le_bytes());
+        hdrop[16..20].copy_from_slice(&1u32.to_le_bytes());
+        hdrop.extend(name.encode_utf16().chain([0,0]).flat_map(u16::to_le_bytes));
+        {
+            let _clipboard=Clipboard::open(Some(owner.0))?;
+            Memory::new(&hdrop)?.publish(15)?;
+        }
+        let sequence=unsafe{GetClipboardSequenceNumber()};
+        ensure!(has_filesystem_clipboard() && has_virtual_files(),"mixed provider missing");
+        ensure!(!try_paste_files(owner.0,root)?,"guest placeholder entered physical transfer queue");
+        ensure!(unsafe{GetClipboardSequenceNumber()}==sequence,"virtual clipboard changed before Shell paste");
+    }
     set_text(owner.0,"隔离剪贴板")?;
     let source=root.join("source");let destination=root.join("copied");let moved=root.join("moved");let cancelled=root.join("cancelled");
     for folder in [&source,&destination,&moved,&cancelled]{fs::create_dir_all(folder)?;}
@@ -308,6 +334,7 @@ fn exercise(root:&Path)->anyhow::Result<serde_json::Value>{
     use std::os::windows::fs::OpenOptionsExt;
     let locks=paths.iter().map(|path|fs::OpenOptions::new().read(true).share_mode(0).open(path)).collect::<std::io::Result<Vec<_>>>()?;
     let started=Instant::now();copy_paths(owner.0,&paths,true)?;let clipboard_micros=started.elapsed().as_micros();
+    ensure!(same_cut_selection(&cut_clipboard_paths()?,&paths),"physical cut lost its source feedback");
     ensure!(persist_owned_file_clipboard(owner.0)?,"file clipboard did not become static");
     let(snapshot,effect,sequence)=clipboard_files()?;ensure!(snapshot==paths&&effect&2!=0,"Unicode multi-file cut intent changed");
     ensure!(clipboard_micros<500_000,"clipboard snapshot blocked");
@@ -497,6 +524,89 @@ fn ordinary_copy_and_move_preserve_the_expected_source() -> anyhow::Result<()> {
     let a=PathBuf::from(r"C:\first");let b=PathBuf::from(r"C:\second");
     assert!(same_cut_selection(&[a.clone(),b.clone()],&[b.clone(),a.clone()]));
     assert!(!same_cut_selection(&[a.clone(),b.clone()],&[a.clone(),a]));
+}
+
+#[test]
+#[ignore = "Run alone. Benchmarks synthetic copies and the right-click OLE object on a private window station."]
+fn native_fast_copy_clipboard_and_timings() -> anyhow::Result<()> {
+    with_private_transfer_station(&mut [false; 3], || {
+        unsafe { OleInitialize(None)?; }
+        let _apartment = Apartment;
+        let owner = window()?;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut paths = Vec::new();
+        for i in 0..128 {
+            let path = root.join(format!("小文件 {i:03}.bin"));
+            fs::write(&path, [i as u8; 4096])?;
+            paths.push(path);
+        }
+        let ids = paths.iter().map(|p| super::super::pidl::location_pidl(
+            &zsdesk_core::model::explorer::ShellLocation::Path(p.clone())).context("fixture PIDL")
+        ).collect::<anyhow::Result<Vec<_>>>()?;
+        for cut in [true, false] {
+            copy_items(owner.0, &ids, cut)?;
+            let (actual, effect, _) = clipboard_files()?;
+            ensure!(has_shell_payload() && same_cut_selection(&paths, &actual));
+            ensure!(effect == if cut { 2 } else { 1 });
+        }
+        let initial = unsafe { GetClipboardSequenceNumber() };
+        let destination = root.join("右键粘贴");
+        fs::create_dir(&destination)?;
+        let mut ui = zsdesk_core::model::explorer::ExplorerUi::default();
+        ui.fast_copy = true;
+        configure_fast_operations(&ui);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { configure_fast_operations(&Default::default()); }
+        }
+        let _reset = Reset;
+        ensure!(direct_ops::enabled(Operation::Copy) && !direct_ops::enabled(Operation::Move)
+            && !direct_ops::enabled(Operation::Delete { permanent: false }));
+        paste_into_shell_folder(owner.0, &destination)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while pending_operations() > 0 {
+            ensure!(Instant::now() < deadline, "copy did not finish");
+            pump();
+            thread::sleep(Duration::from_millis(5));
+        }
+        pump();
+        ensure!(RESULTS.with(|codes| codes.borrow().as_slice() == [0]));
+        ensure!(fs::read_dir(&destination)?.count() == paths.len());
+        for p in &paths {
+            ensure!(fs::read(p)? == fs::read(destination.join(p.file_name().unwrap()))?);
+        }
+        for count in [1, 128] {
+            let mut timings = [Vec::new(), Vec::new()];
+            for round in 0..6 {
+                for side in 0..2 {
+                    let mode = (side + round) % 2;
+                    let dest = root.join(format!("目标-{count}-{round}-{mode}"));
+                    fs::create_dir(&dest)?;
+                    let mut job = request(owner.0, paths[..count].to_vec(), Some(dest.clone()), Operation::Copy, None);
+                    job.direct = mode == 1;
+                    let start = Instant::now();
+                    let done = if job.direct {
+                        direct_ops::perform(&job).context("unexpected fallback")?
+                    } else {
+                        perform(&job, true)?
+                    };
+                    let elapsed = start.elapsed().as_micros();
+                    ensure!(!done.aborted && done.completed == count && done.outputs.len() == count,
+                        "copy failed: {done:?}");
+                    if round > 0 { timings[mode].push(elapsed); }
+                    for p in &paths[..count] {
+                        ensure!(fs::read(p)? == fs::read(dest.join(p.file_name().unwrap()))?);
+                    }
+                }
+            }
+            for v in &mut timings { v.sort_unstable(); }
+            println!("BENCHMARK count={count} size=4096 median_us native={} fast={}",timings[0][2],timings[1][2]);
+        }
+        ensure!(unsafe { GetClipboardSequenceNumber() } == initial);
+        unsafe { windows::Win32::System::Ole::OleSetClipboard(None::<&windows::Win32::System::Com::IDataObject>)?; }
+        Ok(())
+    })
 }
 
 #[test]

@@ -111,6 +111,18 @@ impl ExplorerTab {
         self.history[self.history_index] = location;
     }
 
+    /// Do not duplicate credentials embedded in a provider address into the
+    /// local history, including a previous page reachable with Back.
+    pub fn can_remember_closed(&self) -> bool {
+        !self.history.is_empty() && self.history.iter().all(|location| match location {
+            ShellLocation::Shell { parsing_name, .. } => !parsing_name.split_once("://")
+                .is_some_and(|(_, rest)| rest.split(['/', '\\', '?', '#']).next()
+                    .and_then(|authority| authority.rsplit_once('@'))
+                    .is_some_and(|(login, _)| login.contains(':'))),
+            _ => true,
+        })
+    }
+
     pub fn can_go_back(&self) -> bool {
         self.history_index > 0
     }
@@ -382,11 +394,37 @@ pub enum ContextMenuMode {
     DrawnWindows11,
 }
 
+/// A local command is kept with its menu row so editing or reordering toolbar
+/// buttons can never change what a context menu entry runs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickMenuAction {
+    Builtin(String),
+    Custom(CustomCommand),
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuickMenuRow {
+    pub action: QuickMenuAction,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+/// An empty group inherits the default layout. A group with every row hidden
+/// still has the non-removable link to the complete Shell menu.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct QuickMenuLayouts {
+    pub files: Vec<QuickMenuRow>,
+    pub folder: Vec<QuickMenuRow>,
+    pub background: Vec<QuickMenuRow>,
+}
+
 /// Menu visibility does not disable commands or keyboard shortcuts.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ContextMenuPreferences {
     pub quick_first:bool,
+    pub quick_layouts: QuickMenuLayouts,
     pub native_first_page_apps:Vec<String>,
     pub hidden_commands:Vec<String>,
     pub shown_commands:Vec<String>,
@@ -404,7 +442,7 @@ pub struct ContextMenuPreferences {
 
 impl Default for ContextMenuPreferences {
     fn default() -> Self {
-        Self { quick_first:false,native_first_page_apps:Vec::new(),hidden_commands:Vec::new(),shown_commands:Vec::new(),mode: ContextMenuMode::Windows11, show_cut_copy_paste: true, show_copy_path: true,
+        Self { quick_first:false,quick_layouts:QuickMenuLayouts::default(),native_first_page_apps:Vec::new(),hidden_commands:Vec::new(),shown_commands:Vec::new(),mode: ContextMenuMode::Windows11, show_cut_copy_paste: true, show_copy_path: true,
             show_rename: true, show_delete: true, show_properties: true, show_share: true,
             show_new: true, show_seven_zip: true, show_wps: true }
     }
@@ -506,6 +544,10 @@ pub enum NavigationSpacing { #[default] System, Compact, Normal, Relaxed }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum FileListSpacing { #[default] System, Compact, Normal, Relaxed }
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum NavigationStyle { #[default] System, Classic, Modern }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -521,6 +563,7 @@ pub struct ExplorerUi {
     pub dense_side_tabs: bool,
     pub reuse_folder_tabs: bool,
     pub limit_folder_tabs: bool,
+    pub closed_tab_limit: usize,
     pub auto_name_width: bool,
     /// Width in physical pixels and the DPI at the time of a manual header drag.
     #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]
@@ -532,6 +575,7 @@ pub struct ExplorerUi {
     pub thumbnail_folder_sizes: bool,
     pub ctrl_click_folder_tab: bool,
     pub pinned_folders: Vec<PathBuf>,
+    pub fast_copy: bool,
     pub fast_move: bool,
     pub fast_delete: bool,
     pub dual_pane: bool,
@@ -550,6 +594,9 @@ pub struct ExplorerUi {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_tab_sources: Option<NewTabSources>,
     pub navigation_spacing: NavigationSpacing,
+    pub file_list_spacing: FileListSpacing,
+    /// Extra space around each file pane, in logical pixels.
+    pub file_area_margin: u8,
     pub navigation_style: NavigationStyle,
     pub file_size_unit: FileSizeUnit,
     pub confirm_close_tab: bool,
@@ -575,6 +622,8 @@ pub struct ExplorerUi {
     /// Right bookmark panel width in DIP.
     pub bookmarks_width: i32,
     pub explorer_tray: bool,
+    /// End the local tray, hotkey and dialog listeners after the last file window closes.
+    pub exit_on_last_window: bool,
     pub show_preview: bool,
     pub preview_width: Option<i32>,
     /// Independent of the document preview. Stored in logical pixels.
@@ -598,6 +647,8 @@ pub struct ExplorerUi {
     pub everything_executable: Option<PathBuf>,
     pub space_preview: bool,
     pub hover_preview: bool,
+    /// A lightweight property card instead of the document preview host.
+    pub hover_info: bool,
     /// Double-clicking a .zip/.cab runs its default program instead of
     /// browsing it as a folder in ZSDesk.
     pub archives_open_externally: bool,
@@ -606,6 +657,10 @@ pub struct ExplorerUi {
     pub forward_while_running: bool,
     #[serde(alias="file_dialog_tabs")]
     pub file_dialog_takeover: bool,
+    /// Only ordinary native Save As windows. The source app still saves the file.
+    pub save_dialog_takeover: bool,
+    pub filee_enabled: bool,
+    pub filee_executable: Option<PathBuf>,
     pub preview_provider: PreviewProviderPreference,
     pub navigation_auto_expand: Option<bool>,
     pub navigation_show_libraries: Option<bool>,
@@ -648,6 +703,7 @@ fn new_tab_defaults_migrate_from_one_flag_and_round_trip_mixed_sources() {
         let mut ui: ExplorerUi = serde_json::from_value(serde_json::json!({"open_folders_in_new_tab":old})).unwrap();
         assert_eq!(ui.tab_sources(), NewTabSources::uniform(old));
         assert_eq!(ui.navigation_spacing, NavigationSpacing::System);
+        assert_eq!((ui.file_list_spacing,ui.file_area_margin), (FileListSpacing::System,0));
         assert_eq!(ui.navigation_style, NavigationStyle::System);
         let mixed = NewTabSources { bookmarks:true, tree:true, ..Default::default() };
         ui.set_tab_sources(mixed);
@@ -661,20 +717,22 @@ fn new_tab_defaults_migrate_from_one_flag_and_round_trip_mixed_sources() {
 
 impl Default for ExplorerUi {
     fn default() -> Self {
-        Self { language:crate::i18n::LanguagePreference::System,startup_location:StartupLocation::default(),new_tab_location:NewTabLocation::default(), tab_placement:TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dense_side_tabs:false,reuse_folder_tabs:true,limit_folder_tabs:false,auto_name_width:true,manual_name_widths:Default::default(),quick_sort_bar:false,media_resolution:false,folder_pin_bar:false,folder_color_marks:false,thumbnail_folder_sizes:false,ctrl_click_folder_tab:false,pinned_folders:Vec::new(),fast_move:false,fast_delete:false,dual_pane:false, folder_layouts:Default::default(), saved_view_preset: None, pane_ratio:500,
+        Self { language:crate::i18n::LanguagePreference::System,startup_location:StartupLocation::default(),new_tab_location:NewTabLocation::default(), tab_placement:TabPlacement::Top, side_tabs_width:210,side_tabs_compact:true,dense_side_tabs:false,reuse_folder_tabs:true,limit_folder_tabs:false,closed_tab_limit:10,auto_name_width:true,manual_name_widths:Default::default(),quick_sort_bar:false,media_resolution:false,folder_pin_bar:false,folder_color_marks:false,thumbnail_folder_sizes:false,ctrl_click_folder_tab:false,pinned_folders:Vec::new(),fast_copy:true,fast_move:false,fast_delete:false,dual_pane:false, folder_layouts:Default::default(), saved_view_preset: None, pane_ratio:500,
             double_click_close_tab:true, right_click_close_tab:false, right_click_empty_strip_close_tab:false, open_folders_in_new_tab:false, new_tab_sources:None,
             navigation_spacing:NavigationSpacing::System, navigation_style:NavigationStyle::System, file_size_unit:FileSizeUnit::System, mouse_gestures:true, everything_folder_sizes:false,
+            file_list_spacing:FileListSpacing::System, file_area_margin:0,
             confirm_close_tab:false, confirm_close_window:false,
-            close_window_on_last_tab:true,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
+            close_window_on_last_tab:true,exit_on_last_window:false,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
             show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, preview_width: None, details_width: None, system_details_pane: false, local_shortcuts: Default::default(), file_colors:Default::default(), hide_file_colors:false, show_details: false, columns: ColumnPreferences::default(),
             command_bar: CommandBarPreferences::default(), context_menu: ContextMenuPreferences::default(),
             search_all_files: true, search_switch_scope: false, search_applications: false, search_backend: SearchBackendPreference::NativeNtfs, space_preview: true,
             search_include_development:false,search_index_metadata:false,search_pinyin_initials:false,search_idle_seconds:300,
             everything_executable:None,
-            hover_preview: false, archives_open_externally: false, preview_provider: PreviewProviderPreference::System,
+            hover_preview: false, hover_info: false, archives_open_externally: false, preview_provider: PreviewProviderPreference::System,
             forward_unhandled_windows: true,
             forward_while_running: false,
             file_dialog_takeover: true,
+            save_dialog_takeover: false, filee_enabled: false, filee_executable: None,
             navigation_auto_expand: None,navigation_show_libraries:None,navigation_show_recycle_bin:true,navigation_show_network:true,navigation_expand_this_pc:None,
             appearance: AppearancePreferences::default(),
             window: None }
@@ -750,6 +808,7 @@ impl ExplorerSession {
     }
 
     pub fn normalize(&mut self) {
+        if self.ui.hover_info { self.ui.hover_preview = false; }
         self.ui.pinned_folders.retain(|p|p.is_absolute()&&p.file_name().is_some());
         self.ui.pinned_folders.truncate(1024);
         if self.ui.search_backend.is_builtin(){self.ui.search_backend=SearchBackendPreference::NativeNtfs;}
@@ -767,10 +826,12 @@ impl ExplorerSession {
         for tab in &mut self.secondary_pane.tabs { tab.normalize(); }
         self.secondary_pane.active_tab = self.secondary_pane.active_tab.min(self.secondary_pane.tabs.len().saturating_sub(1));
         self.ui.pane_ratio = self.ui.pane_ratio.clamp(200, 800);
+        self.ui.closed_tab_limit = self.ui.closed_tab_limit.clamp(1, 100);
         self.active_tab = self.active_tab.min(self.tabs.len() - 1);
         self.ui.tree_width = self.ui.tree_width.clamp(120, 800);
         self.ui.bookmarks_width = self.ui.bookmarks_width.clamp(120, 600);
         if ![100,115,130,150].contains(&self.ui.interface_text_percent){self.ui.interface_text_percent=100;}
+        if !matches!(self.ui.file_area_margin,0|4|8|12) { self.ui.file_area_margin=0; }
         self.ui.side_tabs_width=self.ui.side_tabs_width.clamp(120,420);
         let largest = self.tabs.iter().chain(self.secondary_pane.tabs.iter()).map(|t|t.id)
             .chain(self.bookmarks.iter().map(|b|b.id)).max().unwrap_or(0);
@@ -1057,7 +1118,9 @@ mod tests {
     fn old_preferences_do_not_enable_hover_or_background_features() {
         let ui: ExplorerUi = serde_json::from_str(r#"{"tree_width":271,"space_preview":false}"#).unwrap();
         assert_eq!(ui.tree_width, 271);
-        assert!(!ui.space_preview && !ui.hover_preview && ui.navigation_auto_expand.is_none());
+        assert!(!ui.space_preview && !ui.hover_preview && !ui.hover_info && ui.navigation_auto_expand.is_none());
+        let old: ExplorerUi = serde_json::from_str(r#"{"hover_preview":true}"#).unwrap();
+        assert!(old.hover_preview && !old.hover_info);
         assert_eq!(ui.appearance, AppearancePreferences::default());
         assert_eq!(ui.search_backend, SearchBackendPreference::NativeNtfs);
         assert!(!ui.dual_pane && !ui.everything_folder_sizes && !ui.thumbnail_folder_sizes && !ui.ctrl_click_folder_tab);

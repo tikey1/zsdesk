@@ -9,6 +9,8 @@ use zsdesk_core::model::explorer::{Bookmark,ExplorerSession,SearchPreferences};
 
 #[path = "portable_import.rs"]
 pub(crate) mod portable;
+#[path = "closed_tabs.rs"]
+pub(crate) mod closed_tabs;
 
 // A process may host several window threads. Serialize their read/merge/write
 // transactions, not only the final rename, and never share a temporary file.
@@ -65,6 +67,16 @@ pub fn load(path: &Path) -> Result<ExplorerSession> {
     serde_json::from_str(&text).context("invalid explorer session")
 }
 
+/// The first file window may start the dialog watcher before its first save.
+/// Do not create a session here or treat an unreadable profile as a new one.
+pub(crate) fn load_or_default(path: &Path) -> Result<ExplorerSession> {
+    match load(path) {
+        Err(error) if error.downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => Ok(default_session()),
+        result => result,
+    }
+}
+
 pub fn default_session() -> ExplorerSession {
     let mut session = ExplorerSession::default();
     if crate::edition::themed() {
@@ -86,6 +98,7 @@ pub fn save_new_tab_location(path:&Path,location:&zsdesk_core::model::explorer::
     let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;
     let mut session=if path.try_exists()?{load(path)?}else{default_session()};session.ui.new_tab_location=location.clone();save_unlocked(path,&session)
 }
+#[cfg(test)]
 pub fn save_file_dialog_takeover(path:&Path,enabled:bool)->Result<()>{
     let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;
     let mut session=if path.try_exists()?{load(path)?}else{default_session()};session.ui.file_dialog_takeover=enabled;save_unlocked(path,&session)
@@ -134,7 +147,7 @@ pub(crate) fn seed_initial_extensions(path: &Path, ids: Vec<String>) -> Result<(
 
 pub fn save_context_menu(path:&Path,options:&zsdesk_core::model::explorer::ContextMenuPreferences)->Result<()> {
     let _write=SAVE_LOCK.lock().map_err(|_|anyhow::anyhow!("会话保存锁异常"))?;
-    let mut session=load(path)?;session.ui.context_menu=options.clone();save_unlocked(path,&session)?;
+    let mut session=load_or_default(path)?;session.ui.context_menu=options.clone();save_unlocked(path,&session)?;
     crate::context_preferences::publish(path,options);Ok(())
 }
 
@@ -204,6 +217,7 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.set_tab_sources(saved.ui.tab_sources());
         next.ui.reuse_folder_tabs=saved.ui.reuse_folder_tabs;
         next.ui.limit_folder_tabs=saved.ui.limit_folder_tabs;
+        next.ui.closed_tab_limit=saved.ui.closed_tab_limit;
         next.ui.auto_name_width=saved.ui.auto_name_width;
         next.ui.manual_name_widths.clone_from(&saved.ui.manual_name_widths);
         next.ui.quick_sort_bar=saved.ui.quick_sort_bar;
@@ -212,13 +226,21 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.folder_color_marks=saved.ui.folder_color_marks;
         next.ui.thumbnail_folder_sizes=saved.ui.thumbnail_folder_sizes;
         next.ui.ctrl_click_folder_tab=saved.ui.ctrl_click_folder_tab;
+        next.ui.hover_info=saved.ui.hover_info;
+        next.ui.hover_preview=saved.ui.hover_preview;
         next.ui.pinned_folders.clone_from(&saved.ui.pinned_folders);
+        next.ui.fast_copy=saved.ui.fast_copy;
         next.ui.fast_move=saved.ui.fast_move;
         next.ui.fast_delete=saved.ui.fast_delete;
         next.ui.navigation_spacing=saved.ui.navigation_spacing;
+        next.ui.file_list_spacing=saved.ui.file_list_spacing;
+        next.ui.file_area_margin=saved.ui.file_area_margin;
         next.ui.navigation_style=saved.ui.navigation_style;
         next.ui.file_size_unit=saved.ui.file_size_unit;
         next.ui.file_dialog_takeover=saved.ui.file_dialog_takeover;
+        next.ui.save_dialog_takeover=saved.ui.save_dialog_takeover;
+        next.ui.filee_enabled=saved.ui.filee_enabled;
+        next.ui.filee_executable.clone_from(&saved.ui.filee_executable);
         next.ui.navigation_show_network=saved.ui.navigation_show_network;
         next.ui.navigation_show_recycle_bin=saved.ui.navigation_show_recycle_bin;
         next.ui.navigation_expand_this_pc=saved.ui.navigation_expand_this_pc;
@@ -226,6 +248,7 @@ pub(crate) fn save_window_preferences(path:&Path,session:&ExplorerSession,second
         next.ui.mouse_gestures=saved.ui.mouse_gestures;
         next.ui.double_click_close_tab=saved.ui.double_click_close_tab;
         next.ui.close_window_on_last_tab=saved.ui.close_window_on_last_tab;
+        next.ui.exit_on_last_window=saved.ui.exit_on_last_window;
         next.ui.confirm_close_tab=saved.ui.confirm_close_tab;
         next.ui.confirm_close_window=saved.ui.confirm_close_window;
         next.ui.local_shortcuts.clone_from(&saved.ui.local_shortcuts);
@@ -322,22 +345,33 @@ mod tests {
             ui.navigation_show_recycle_bin=false;
             ui.navigation_expand_this_pc=Some(true);
             ui.navigation_spacing=zsdesk_core::model::explorer::NavigationSpacing::Relaxed;
+            ui.file_list_spacing=zsdesk_core::model::explorer::FileListSpacing::Compact;
+            ui.file_area_margin=8;
             ui.navigation_style=zsdesk_core::model::explorer::NavigationStyle::Classic;
             ui.set_tab_sources(zsdesk_core::model::explorer::NewTabSources { bookmarks:true,tree:true,..Default::default() });
             ui.navigation_auto_expand=Some(false);
+            ui.fast_copy=false;
+            ui.closed_tab_limit=37;
+            ui.hover_info=true;
             ui.file_dialog_takeover=false;
             ui.double_click_close_tab=false;
             ui.close_window_on_last_tab=false;
+            ui.exit_on_last_window=true;
         })?;
         for secondary in [true,false] {
             save_window_with_shared_preferences(&path,&stale,secondary,&stale.ui.search_preferences(),&stale.bookmarks)?;
             let ui=load(&path)?.ui;
             assert!(!ui.mouse_gestures && !ui.navigation_show_network && !ui.navigation_show_recycle_bin);
+            assert!(!ui.fast_copy && !ui.fast_move && !ui.fast_delete);
+            assert_eq!(ui.closed_tab_limit,37);
+            assert!(ui.hover_info && !ui.hover_preview);
             assert_eq!((ui.navigation_expand_this_pc,ui.navigation_auto_expand),(Some(true),Some(false)));
             assert_eq!(ui.navigation_spacing,zsdesk_core::model::explorer::NavigationSpacing::Relaxed);
+            assert_eq!((ui.file_list_spacing, ui.file_area_margin),(zsdesk_core::model::explorer::FileListSpacing::Compact,8));
             assert_eq!(ui.navigation_style,zsdesk_core::model::explorer::NavigationStyle::Classic);
             assert!(ui.tab_sources().bookmarks && ui.tab_sources().tree && !ui.tab_sources().files);
             assert!(!ui.file_dialog_takeover && !ui.double_click_close_tab && !ui.close_window_on_last_tab);
+            assert!(ui.exit_on_last_window);
         }
         fs::remove_file(path)?;
         Ok(())

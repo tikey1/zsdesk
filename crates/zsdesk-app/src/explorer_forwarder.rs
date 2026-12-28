@@ -12,7 +12,7 @@ mod supervisor;
 pub(crate) mod receiver_close;
 use receiver_close::{CloseReceipt,Disposition};
 pub use supervisor::Bridge;
-use visibility_guard::{Connection,Event,Lease};
+use visibility_guard::{Connection,Event,Lease,Origin};
 
 /// Invoke before application startup so the recovery helper does not enter the
 /// normal single-instance/runtime lifecycle.
@@ -199,14 +199,17 @@ fn supported_source(folder:&Path,selected:&[PathBuf])->bool {
 fn read_snapshot(browser:&IWebBrowser2,window:HWND,pid:u32)->windows::core::Result<Snapshot>{
     snapshot_for_handoff(browser,window,pid,None)
 }
-fn snapshot_for_handoff(browser:&IWebBrowser2,window:HWND,pid:u32,observing:Option<bool>)->windows::core::Result<Snapshot>{
+#[derive(Clone,Copy)]
+struct Observation { origin: Origin, awaiting_display: bool }
+fn snapshot_for_handoff(browser:&IWebBrowser2,window:HWND,pid:u32,observing:Option<Observation>)->windows::core::Result<Snapshot>{
     let busy=unsafe{browser.Busy()}.is_ok_and(|busy|busy.as_bool());
     if busy && observing.is_none(){return Err(E_PENDING.into());}
     // Document.SelectedItems can still be empty while the active DefView
     // already has the /select target. Prefer the live view and fall back to
     // Automation on providers that do not expose IShellBrowser.
     let (folder,selected)=match native_folder_location(browser,window) {
-        Ok((folder,selected)) if folder.is_absolute() && selected.is_empty()=>{
+        Ok((folder,selected)) if folder.is_absolute() && selected.is_empty()
+            && !observing.is_some_and(|o| o.awaiting_display && o.origin == Origin::Codex)=>{
             // During startup the two interfaces may publish in either order.
             // Only supplement a selection for the very same physical folder.
             let items=automation_location(browser).ok()
@@ -224,7 +227,7 @@ fn snapshot_for_handoff(browser:&IWebBrowser2,window:HWND,pid:u32,observing:Opti
     // A fast /select can be visible only during enumeration, including AFTER
     // the mask was acknowledged. This evidence may be remembered, never sent
     // or used for a close until the source is read again and no longer busy.
-    if busy && !wechat::can_observe_loading(observing,&folder,&selected){return Err(E_PENDING.into());}
+    if busy && !wechat::can_observe_loading(observing.map(|o| o.origin != Origin::Other),&folder,&selected){return Err(E_PENDING.into());}
     let this_pc=folder.to_string_lossy().eq_ignore_ascii_case("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
     Ok(Snapshot{window,pid,folder,selected,browser:browser.clone(),this_pc,loading:busy})
 }
@@ -273,7 +276,7 @@ fn native_folder_location(browser:&IWebBrowser2,window:HWND)->windows::core::Res
 fn snapshots(shell:&IShellWindows)->Result<Snapshots>{
     snapshots_for(shell,None)
 }
-fn snapshots_for(shell:&IShellWindows,requested:Option<&HashMap<isize,bool>>)->Result<Snapshots>{
+fn snapshots_for(shell:&IShellWindows,requested:Option<&HashMap<isize,Observation>>)->Result<Snapshots>{
     let mut result=Vec::new();let mut counts=HashMap::new();
     let explorer=PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(||r"C:\Windows".into())).join("explorer.exe");
     for index in 0..unsafe{shell.Count()?}.clamp(0,128){
@@ -373,15 +376,15 @@ struct Candidate {
 impl Candidate {
     fn new(lease: Lease) -> Self {
         Self {
-            prepared_at:lease.started,wechat:lease.wechat,selection:Default::default(),supported_at:None,displayed_at:None,
+            prepared_at:lease.started,wechat:lease.origin==Origin::WeChat,selection:Default::default(),supported_at:None,displayed_at:None,
             lease, hidden: false, activation_launched: false, ready_at: None, first: None,
             observed: None, sent: None, confirmed: false, launched: false, committed: false,
         }
     }
     fn observe_source(&mut self, snapshot:&mut Snapshot,stamp:u64){
         self.supported_at.get_or_insert(stamp);
-        self.wechat=self.lease.wechat||wechat::message_folder(&snapshot.folder);
-        if self.wechat{
+        self.wechat=self.lease.origin==Origin::WeChat||wechat::message_folder(&snapshot.folder);
+        if self.wechat || self.lease.origin != Origin::Other {
             self.selection.observe(&snapshot.folder,&mut snapshot.selected,stamp);
         }else{
             self.selection.forget();
@@ -451,6 +454,18 @@ fn display_ready(stable:u64,now:u64,selected:bool,filesystem:bool,wechat:bool)->
     // Selection settlement governs retiring the source, never how long we
     // keep a verified filesystem destination from the user.
     can_deliver(stable,now,selected)||(filesystem&&(wechat||now.saturating_sub(stable)>=120))
+}
+fn ready_for_origin(origin: Origin, stable: u64, now: u64, selected: bool, physical: bool, wechat: bool) -> bool {
+    // Only the display is accelerated. A delayed /select can still arrive,
+    // and closing still requires a fresh independent verification.
+    if physical && !selected && !wechat {
+        match origin {
+            Origin::Codex => return true,
+            Origin::Wps => return now.saturating_sub(stable) >= 60,
+            _ => {}
+        }
+    }
+    display_ready(stable, now, selected, physical, wechat)
 }
 #[cfg(test)]
 pub(crate) fn first_wechat_packet(folder:&Path,item:&Path)->Result<Vec<u8>>{
@@ -528,8 +543,8 @@ fn update_candidate(profile:&Path,guard:&Connection,dispatch:&mut Dispatch,candi
     if !unchanged { candidate.confirmed = false; }
     // Show an ordinary directory promptly, while still observing the source
     // for late selections. Never display a transient startup namespace early.
-    if !display_ready(stable,stamp,selected,snapshot.folder.is_absolute(),candidate.wechat){return Ok(());}
-    if candidate.wechat && !selected && candidate.sent.as_ref().is_some_and(|(_,sent,_)|
+    if !ready_for_origin(candidate.lease.origin,stable,stamp,selected,snapshot.folder.is_absolute(),candidate.wechat){return Ok(());}
+    if (candidate.wechat || candidate.lease.origin != Origin::Other) && !selected && candidate.sent.as_ref().is_some_and(|(_,sent,_)|
         sent.same_location(snapshot)&&!sent.selected.is_empty()){
         // A cleared intermediate view cannot downgrade a file verification
         // to a folder-only success. Leave the source recoverable on timeout.
@@ -610,30 +625,32 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
     let mut shell:Option<IShellWindows>=None;let mut guard:Option<Connection>=None;
     let mut candidates=std::collections::BTreeMap::<u64,Candidate>::new();let mut enabled=false;
     let mut dispatch=Dispatch::default();
+    let mut status=ForwardingStatus::default();
+    let mut reconnect_error=None;
     let mut refresh=Instant::now()-Duration::from_secs(3);let mut heartbeat=Instant::now();let mut forwarded=0u64;
     while signal.pulse(){
         if refresh.elapsed()>=Duration::from_secs(2){
             enabled=self::enabled(&profile);
             if signal.stopped(){break;}
             refresh=Instant::now();
-            if !enabled{guard.take();shell=None;candidates.clear();write_status(&profile,false,forwarded,None,None);}
+            if !enabled{guard.take();shell=None;candidates.clear();status.publish(&profile,false,forwarded,None,None);}
             else if guard.is_none(){
                 match Connection::spawn().and_then(|connection|{connection.enable(true)?;Ok(connection)}){
-                    Ok(connection)=>{write_status(&profile,true,forwarded,None,Some(connection.pid()));guard=Some(connection);},
-                    Err(error)=>write_status(&profile,false,forwarded,Some(&format!("{error:#}")),None),
+                    Ok(connection)=>{status.publish(&profile,true,forwarded,None,Some(connection.pid()));guard=Some(connection);},
+                    Err(error)=>status.publish(&profile,false,forwarded,Some(&format!("{error:#}")),None),
                 }
             }
         }
         // A temporary session must not reopen ZSDesk after its last window closes.
         if enabled&&find_target(&profile).is_none()&&!owns_integration(&profile){
-            enabled=false;guard.take();shell=None;candidates.clear();write_status(&profile,false,forwarded,None,None);
+            enabled=false;guard.take();shell=None;candidates.clear();status.publish(&profile,false,forwarded,None,None);
         }
         if enabled{
             let beat=heartbeat.elapsed()>=Duration::from_millis(250);
             if guard.as_mut().is_some_and(|g|g.exited()||(beat&&g.heartbeat().is_err())){
                 guard.take();shell=None;candidates.clear();
                 let reason="窗口可见性守护已断开，正在重新连接";
-                write_status(&profile,false,forwarded,Some(reason),None);
+                status.publish(&profile,false,forwarded,Some(reason),None);
                 crate::window::diagnostics::record("explorer-forwarding","guard-disconnected",None);
                 // Keep the two-second retry cadence if startup itself fails.
             }
@@ -651,20 +668,21 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                             let delivered=done.displayed_at.map(|at|at.saturating_sub(done.prepared_at));
                             let selected_at=done.selection.first_file_at.map(|at|at.saturating_sub(done.prepared_at));
                             crate::window::diagnostics::record("explorer-forwarding",
-                                &format!("source-closed selected={count} cold={} mask_ms={hidden_at} elapsed_ms={elapsed} wechat={} origin_hint={} ready_ms={ready:?} accepted_ms={delivered:?} first_count={:?} first_file_ms={selected_at:?} recovered={}",
-                                    done.launched,done.wechat,done.lease.wechat,done.selection.first_count,done.selection.recovered),None);
+                                &format!("source-closed selected={count} cold={} mask_ms={hidden_at} elapsed_ms={elapsed} wechat={} origin_hint={:?} ready_ms={ready:?} accepted_ms={delivered:?} first_count={:?} first_file_ms={selected_at:?} recovered={}",
+                                    done.launched,done.wechat,done.lease.origin,done.selection.first_count,done.selection.recovered),None);
                         }
-                        forwarded+=1;write_status(&profile,true,forwarded,None,Some(guard.pid()));
+                        forwarded+=1;status.publish(&profile,true,forwarded,None,Some(guard.pid()));
                     },
                     Event::Restored{lease,reason}=>{
                         let Some(candidate)=candidates.remove(&lease) else { continue; };
                         if !candidate.hidden {
                             if reason=="lease-expired-or-interrupted"||reason=="preparation-expired"{
-                                crate::window::diagnostics::record("explorer-forwarding","source-not-ready-or-interrupted",None);
+                                crate::window::diagnostics::record("explorer-forwarding",&format!(
+                                    "source-not-ready-or-interrupted origin={:?} elapsed_ms={}", candidate.lease.origin, visibility_guard::now().saturating_sub(candidate.prepared_at)),None);
                             }
                             continue;
                         }
-                        let stage=match candidate {
+                        let stage=match &candidate {
                             c if c.committed=>"waiting-for-source-close",
                             c if c.confirmed=>"observing-late-selection",
                             c if c.sent.is_some()=>"waiting-for-destination-confirmation",
@@ -672,8 +690,8 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                             c if c.first.is_some()=>"waiting-for-stable-target",
                             _=>"waiting-for-source-folder",
                         };
-                        let error=format!("系统窗口已恢复：{reason} ({stage})");
-                        write_status(&profile,true,forwarded,Some(&error),Some(guard.pid()));
+                        let error=format!("系统窗口已恢复：{reason} ({stage}) origin={:?} elapsed_ms={}", candidate.lease.origin, visibility_guard::now().saturating_sub(candidate.prepared_at));
+                        status.publish(&profile,true,forwarded,Some(&error),Some(guard.pid()));
                         crate::window::diagnostics::record("explorer-forwarding",&error,None);
                     },
                 }}
@@ -686,9 +704,10 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                 if !candidates.is_empty(){
                     if shell.is_none(){shell=unsafe{CoCreateInstance::<_,IShellWindows>(&ShellWindows,None,CLSCTX_LOCAL_SERVER)}.ok();}
                     let requested:HashMap<_,_>=candidates.values().filter(|c|!c.committed && guard.active(&c.lease))
-                        .map(|c|(c.lease.identity.window,c.lease.wechat)).collect();
+                        .map(|c|(c.lease.identity.window,Observation{origin:c.lease.origin,awaiting_display:c.displayed_at.is_none()})).collect();
                     if let Some(value)=shell.as_ref().filter(|_|!requested.is_empty()){match snapshots_for(value,Some(&requested)){
                         Ok(mut batch)=>{
+                            reconnect_error=None;
                             if signal.stopped(){break;}
                             let mut cancel=Vec::new();
                             for(id,candidate)in &mut candidates{
@@ -719,21 +738,24 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                                     candidate.observed=None;
                                 }
                             }
-                            for(id,error)in cancel{guard.restore(id);candidates.remove(&id);write_status(&profile,true,forwarded,Some(&error),Some(guard.pid()));crate::window::diagnostics::record("explorer-forwarding",&error,None);}
+                            for(id,error)in cancel{guard.restore(id);candidates.remove(&id);status.publish(&profile,true,forwarded,Some(&error),Some(guard.pid()));crate::window::diagnostics::record("explorer-forwarding",&error,None);}
                         },
                         Err(error)=>{
                             // Reconnect on the next pass within the original deadlines.
                             // Never replay a sent request or extend an existing lease.
                             shell=None;
                             for candidate in candidates.values_mut(){candidate.observed=None;}
-                            crate::window::diagnostics::record("explorer-forwarding","shell-reconnect",
-                                error.downcast_ref::<windows::core::Error>().map(|e|e.code().0));
+                            let code=error.downcast_ref::<windows::core::Error>().map(|e|e.code().0);
+                            if reconnect_error!=Some(code) {
+                                crate::window::diagnostics::record("explorer-forwarding","shell-reconnect",code);
+                                reconnect_error=Some(code);
+                            }
                         },
                     }}
                 }
             }
         }
-        if candidates.is_empty() { shell=None;dispatch = Dispatch::default(); }
+        if candidates.is_empty() { shell=None;dispatch = Dispatch::default();reconnect_error=None; }
         // Each pass crosses process boundaries. Once a folder is
         // confirmed we only need to catch a late /select, not poll at 200 Hz.
         let interval = if candidates.is_empty() { 25 }
@@ -741,24 +763,70 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
             else if candidates.values().all(|c| !c.hidden && visibility_guard::now().saturating_sub(c.lease.started)>1000) { 250 }
             else if candidates.values().all(|c| !c.hidden || c.confirmed || c.committed) { 80 }
             else { 20 };
-        thread::sleep(Duration::from_millis(interval));
+        thread::park_timeout(Duration::from_millis(interval));
     }
     // Dropping the connection requests restoration before the helper
     // exits; a host crash is independently detected by that helper.
     drop(guard);
 }
-fn write_status(profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard_pid:Option<u32>){
-    if let Ok(bytes)=serde_json::to_vec(&serde_json::json!({"schema":2,"pid":std::process::id(),"active":active,"forwarded":forwarded,
+// One writer per worker. A restarted worker publishes its initial state even
+// when the previous worker stopped with identical counters.
+#[derive(Default)]
+struct ForwardingStatus {
+    last: Option<(bool, u64, Option<String>, Option<u32>)>,
+    retry_after: Option<Instant>,
+}
+impl ForwardingStatus {
+    fn publish(&mut self, profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard_pid:Option<u32>){
+        let state = (active, forwarded, error.map(str::to_owned), guard_pid);
+        if self.last.as_ref() == Some(&state) && self.retry_after.is_none_or(|at| Instant::now() < at) {
+            return;
+        }
+        self.last = Some(state);
+        self.retry_after = self.write(profile,active,forwarded,error,guard_pid)
+            .err().map(|_|Instant::now()+Duration::from_secs(30));
+    }
+
+    fn write(&self,profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard_pid:Option<u32>)->anyhow::Result<()>{
+        let bytes=serde_json::to_vec(&serde_json::json!({"schema":2,"pid":std::process::id(),"active":active,"forwarded":forwarded,
         "last_error":error,"visibility_guard_pid":guard_pid,"maximum_hidden_ms":visibility_guard::LEASE_MS,
         "maximum_prepare_ms":visibility_guard::PREPARE_MS,"first_paint_ms":visibility_guard::FIRST_PAINT_MS,"wechat_paint_ms":visibility_guard::WECHAT_PAINT_MS,"wechat_display_wait_ms":0,"selection_settle_ms":EMPTY_STABLE_MS,
+        "codex_paint_ms":visibility_guard::CODEX_PAINT_MS,"codex_display_wait_ms":0,"wps_display_wait_ms":60,
         "empty_observation_ms":MAX_EMPTY_OBSERVATION_MS,"empty_verify_budget_ms":EMPTY_VERIFY_BUDGET_MS,"selected_observation_ms":SELECTED_OBSERVATION_MS,
-        "selection_stable_ms":SELECTION_STABLE_MS,"minimum_close_budget_ms":CLOSE_RESERVE_MS})){
-        let _=crate::quick_search::control::atomic_write(&profile.with_file_name("explorer-forwarding-status.json"),&bytes);
+        "selection_stable_ms":SELECTION_STABLE_MS,"minimum_close_budget_ms":CLOSE_RESERVE_MS}))?;
+        crate::quick_search::control::atomic_write(&profile.with_file_name("explorer-forwarding-status.json"),&bytes)
     }
 }
 
 #[cfg(test)] mod tests{
     use super::*;
+    #[test]
+    fn idle_refresh_does_not_replace_the_status_file() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("zsdesk-idle-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let profile = dir.join("session.json");
+        let path = dir.join("explorer-forwarding-status.json");
+        let mut writer = ForwardingStatus::default();
+        for (active, forwarded, error, pid) in [
+            (false,0,None,None), (false,0,Some("start failed"),None),
+            (true,0,None,Some(4)), (true,1,None,Some(4)), (true,1,None,Some(7)),
+            (false,1,None,None)
+        ] {
+            writer.publish(&profile, active, forwarded, error, pid);
+            let bytes=std::fs::read(&path)?;
+            let snapshot:serde_json::Value=serde_json::from_slice(&bytes)?;
+            assert_eq!(snapshot["forwarded"],forwarded);
+            assert_eq!(snapshot["active"],active);
+            assert_eq!(snapshot["last_error"],serde_json::json!(error));
+            assert_eq!(snapshot["visibility_guard_pid"],serde_json::json!(pid));
+            std::fs::write(&path, b"unchanged")?;
+            for _ in 0..10 { writer.publish(&profile,active,forwarded,error,pid); }
+            assert_eq!(std::fs::read(&path)?,b"unchanged");
+        }
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
+    }
     #[test]fn filesystem_snapshots_require_direct_children_and_a_supported_folder(){
         let folder=Path::new(r"E:\Downloads");
         assert!(supported_source(folder,&[folder.join("报告.pdf")]));
@@ -810,6 +878,17 @@ fn write_status(profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard
             assert!(!close_due(900,stamp,500,500,true),"slow selected view must restore rather than close");
         }
         assert!(!close_due(900,900,100,550,true));assert!(!close_due(900,1000,100,550,true));
+    }
+    #[test]fn origin_changes_display_timing_but_never_authorizes_virtual_or_early_close(){
+        assert!(ready_for_origin(Origin::Codex, 100,100,false,true,false));
+        assert!(!ready_for_origin(Origin::Wps,100,159,false,true,false));
+        assert!(ready_for_origin(Origin::Wps,100,160,false,true,false));
+        assert!(!ready_for_origin(Origin::Other,100,160,false,true,false));
+        for origin in [Origin::Codex,Origin::Wps,Origin::WeChat,Origin::Other] {
+            assert!(!ready_for_origin(origin,100,100,false,false,false));
+            assert!(ready_for_origin(origin,100,100,true,true,false));
+            assert!(!close_due(8000,100,100,100,false));
+        }
     }
     #[test]fn provisional_folder_does_not_overtake_late_wechat_file(){
         assert!(display_ready(938,938,false,true,true));

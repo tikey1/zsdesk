@@ -271,6 +271,7 @@ pub struct MenuTimings {
     pub parent_validation_microseconds:u64,pub worker_validation_count:u64,pub menu_open_observation:Option<String>,
     #[serde(default)]pub foreground_microseconds:u64,
     #[serde(default)]pub tracking_to_menu_microseconds:Option<u64>,
+    #[serde(default)]pub selection_type:Option<String>,
 }
 #[derive(Clone,Serialize,Deserialize)]
 struct Status{token:String,pid:u32,window:isize,phase:String,validation:u64,before_invoke:bool,outcome:Option<MenuOutcome>,error:Option<String>,
@@ -546,6 +547,7 @@ impl Client{
                 self.timing.com_microseconds=status.timing.com_microseconds;self.timing.worker_setup_microseconds=status.timing.worker_setup_microseconds;
                 self.timing.validation_microseconds=status.timing.validation_microseconds;self.timing.worker_validation_count=status.validation;
                 self.timing.foreground_microseconds=status.timing.foreground_microseconds;
+                self.timing.selection_type.clone_from(&status.timing.selection_type);
                 self.last_status=Some(status);
             }
         }
@@ -574,6 +576,14 @@ impl Client{
             "error":error.map(redacted_error),"stderr":redacted_error(&worker_stderr(&self.workspace))});
         let crash_saved=save_crash(root,exit,&value);
         if self.mode.prewarm(){let _=write(&root.join("menu-prewarm.json"),&value);return crash_saved;}
+        let popup=&value["native_menu"]["submenus"];
+        let ms=|key:&str| popup[key].as_u64().unwrap_or_default()/1000;
+        let (open, handler, more)=(ms("slowest_open_us"),ms("slowest_handler_us"),ms("prepare_more_us"));
+        if open.max(more)>=150 {
+            crate::window::diagnostics::record("context-menu",&format!(
+                "slow-submenu kind={} open_ms={open} handler_ms={handler} more_ms={more}",
+                self.timing.selection_type.as_deref().unwrap_or("other")),None);
+        }
         let current=root.join("menu-diagnostics.current.json");let previous=root.join("menu-diagnostics.previous.json");
         if let Ok(old)=read_small::<serde_json::Value>(&current,128*1024){let _=write(&previous,&old);}
         let _=write(&current,&value);
@@ -798,6 +808,7 @@ impl Worker<'_>{
         self.status.phase=phase.into();self.status.native_menu=serde_json::to_value(zsdesk_windows::shell::menu_diagnostics())?;
         self.status.native_menu["presentation"]=zsdesk_windows::shell::menu::presentation_name().into();
         self.status.native_menu["drawn_renderer_ready"]=zsdesk_windows::shell::menu::drawn_renderer_ready().into();
+        self.status.native_menu["submenus"]=serde_json::to_value(zsdesk_windows::shell::menu::popup_times())?;
         write(&self.path.with_file_name("status.json"),&self.status)?;EventSet::signal(self.events.status);Ok(())
     }
     fn allow(&mut self,before_invoke:bool)->windows::core::Result<()>{
@@ -848,9 +859,25 @@ fn owner_alive(request:&Request)->bool{
 }
 fn pump(ms:u64){
     let end=Instant::now()+Duration::from_millis(ms);
+    // Resolving the Shell selection can re-enter this pump while the drawn
+    // menu is tracking. Its outer loop, not DefWindowProc, owns the click
+    // and keyboard sequence. Leave input queued while the view settles.
+    let tracking=zsdesk_windows::shell::menu::drawn_menu_open();
+    let ranges:&[(u32,u32)]=if tracking {
+        &[(0,WM_KEYFIRST-1),(WM_KEYLAST+1,WM_MOUSEFIRST-1),(WM_MOUSELAST+1,0xffff)]
+    } else { &[(0,0)] };
     loop{
-        let mut message=MSG::default();for _ in 0..64{if !unsafe{PeekMessageW(&mut message,None,0,0,PM_REMOVE)}.as_bool(){break;}if message.message!=WM_QUIT{unsafe{let _=TranslateMessage(&message);DispatchMessageW(&message);}}}
-        if Instant::now()>=end{break;}let _=wait_signal(&[],(end.saturating_duration_since(Instant::now()).as_millis()as u32).min(10));
+        let mut message=MSG::default();
+        for _ in 0..64 {
+            if !ranges.iter().any(|&(first,last)|unsafe{PeekMessageW(&mut message,None,first,last,PM_REMOVE)}.as_bool()){break;}
+            if message.message!=WM_QUIT{unsafe{let _=TranslateMessage(&message);DispatchMessageW(&message);}}
+        }
+        if Instant::now()>=end{break;}
+        let wait=(end.saturating_duration_since(Instant::now()).as_millis()as u32).min(10);
+        if tracking {
+            // Waiting on all *available* input here would spin on the saved click.
+            unsafe { wait_messages(0,std::ptr::null(),wait,QS_ALLINPUT.0,0); }
+        } else { let _=wait_signal(&[],wait); }
     }
 }
 fn classic_menu_visible()->bool{
@@ -871,7 +898,9 @@ impl Watch{
             else if zsdesk_windows::shell::menu::drawn_menu_window().is_some_and(|window|unsafe{IsWindowVisible(window)}.as_bool()){Some("drawn-win11-menu")}
             else if self.request.options.modern&&unsafe{zs_menu_is_open(hwnd)}!=0{Some("native-presenter-open")}
             else if classic_menu_visible(){Some("visible-classic-menu")}else{None};
-        #[cfg(test)]let observation=observation.or_else(||(self.classic_loop.get()&&self.request.probe.as_deref()==Some("modern-owner-copy")).then_some("classic-menu-entered"));
+        #[cfg(test)]let observation=observation
+            .or_else(||isolation_tests::private_drawn_window().map(|_|"drawn-win11-menu"))
+            .or_else(||(self.classic_loop.get()&&self.request.probe.as_deref()==Some("modern-owner-copy")).then_some("classic-menu-entered"));
         if let Some(observation)=observation{
             self.menu_open.set(true);
             #[cfg(test)]if self.request.probe.as_deref()==Some("menu-dismiss"){unsafe{SetTimer(Some(hwnd),2,80,None);}}
@@ -883,7 +912,7 @@ impl Watch{
 }
 #[cfg(test)]
 fn visual_probe(state:&Watch){
-    let Some(root)=zsdesk_windows::shell::menu::drawn_menu_window()else{return;};
+    let Some(root)=isolation_tests::private_drawn_window()else{return;};
     let Some(output)=std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").map(PathBuf::from)else{return;};
     let probe=state.request.probe.as_deref().unwrap_or_default();
     let snap=zsdesk_windows::shell::menu::drawn_menu_snapshot();
@@ -891,12 +920,13 @@ fn visual_probe(state:&Watch){
     if levels.is_empty(){return;}
     let _=write(&output.join(format!("{probe}.json")),&snap);
     let path:&[&str]=match probe{"visual-new"=>&["新建"],"visual-create-folder"=>&["新建文件夹"],"visual-reveal"=>&["打开所在文件夹"],"visual-seven"|"visual-legacy"=>&["7-zip"],"visual-deep"=>&["7-zip","crc"],
-        "visual-archive"=>&["7-zip","one.7z"],"visual-more"=>&["显示更多选项"],
+        "visual-archive"=>&["7-zip","one.7z"],"visual-more"|"visual-more-hover"|"visual-more-pdf"|"visual-more-word"|"visual-more-archive-file"=>&["显示更多选项"],
         "visual-more-zip"=>&["显示更多选项","7-zip"],"visual-more-archive"=>&["显示更多选项","7-zip","sevenzip","two.7z"],
         "visual-openwith"=>&["打开方式"],_=>&[]};
     let depth=levels.len()-1;
     if depth>=path.len(){let _=zsdesk_windows::shell::menu::dismiss_active_menu(root);return;}
-    if state.visual_step.get()>depth{return;}
+    let hover=probe=="visual-more-hover" && depth==0;
+    if state.visual_step.get()>depth && !hover{return;}
     let lvl=&levels[depth];
     let Some(rows)=lvl["rows"].as_array()else{return;};
     let Some(row)=rows.iter().find(|row|row["enabled"]==true&&row["height"].as_f64().unwrap_or(0.)>0.&&
@@ -907,7 +937,13 @@ fn visual_probe(state:&Watch){
     let mut point=POINT{x:x as i32+40,y:y as i32+(row_y+height/2.-lvl["scroll"].as_f64().unwrap_or(0.))as i32};
     if !unsafe{windows::Win32::Graphics::Gdi::ScreenToClient(root,&mut point)}.as_bool(){return;}
     let packed=LPARAM((point.x as u16 as u32|((point.y as u16 as u32)<<16))as isize);
-    state.visual_step.set(depth+1);
+    if hover {
+        let tick=state.visual_step.get();
+        if tick>=3 {return;}
+        state.visual_step.set(tick+1);
+        if tick==0 {let _=unsafe{PostMessageW(Some(root),WM_MOUSEMOVE,WPARAM(0),packed)};}
+        if tick<2 {return;}
+    } else {state.visual_step.set(depth+1);}
     unsafe{let _=PostMessageW(Some(root),WM_MOUSEMOVE,WPARAM(0),packed);
         let _=PostMessageW(Some(root),WM_LBUTTONDOWN,WPARAM(1),packed);
         let _=PostMessageW(Some(root),WM_LBUTTONUP,WPARAM(0),packed);}
@@ -943,7 +979,16 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
             }
             #[cfg(test)]if matches!(state.request.probe.as_deref(),Some("modern-owner-copy"|"modern-expand-copy"|"modern-owner-new-folder"|"modern-owner-static-probe"|"modern-owner-properties"|"modern-owner-extension"))&&state.menu_open.get(){
                 if let Some(command)=state.command.take(){
-                    if state.classic_loop.get()&&unsafe{zs_menu_is_open(hwnd)}==0&&matches!(state.request.probe.as_deref(),Some("modern-owner-copy"|"modern-expand-copy")){
+                    if state.request.probe.as_deref()==Some("modern-owner-copy") && zsdesk_windows::shell::menu::drawn_menu_open() {
+                        if isolation_tests::click_drawn_copy(command).is_some() {
+                            state.classic_commands.set(state.classic_commands.get()+1);
+                        } else {
+                            let snap=zsdesk_windows::shell::menu::drawn_menu_snapshot();
+                            eprintln!("Missing copy target: id={command} root={:?} toolbar={:?}",isolation_tests::private_drawn_window(),
+                                snap["levels"][0]["toolbar"].as_array().map(|buttons|buttons.iter().map(|b| (&b["id"], &b["enabled"])).collect::<Vec<_>>()));
+                            let _=zsdesk_windows::shell::menu::dismiss_active_menu(hwnd);
+                        }
+                    } else if state.classic_loop.get()&&unsafe{zs_menu_is_open(hwnd)}==0&&matches!(state.request.probe.as_deref(),Some("modern-owner-copy"|"modern-expand-copy")){
                         let mut label=[0u16;1024];let count=unsafe{GetMenuStringW(state.menu.get(),command,Some(&mut label),MF_BYCOMMAND)}.max(0)as usize;
                         let mut mnemonic=None;let mut index=0;
                         while index+1<count{if label[index]==b'&' as u16{if label[index+1]==b'&' as u16{index+=2;continue;}mnemonic=Some(label[index+1]);break;}index+=1;}
@@ -971,7 +1016,25 @@ fn windows10_full_menu_can_reuse_its_loaded_renderer(){
     assert!(!can_park_menu(false,true,false,true));
 }
 
+// Only fixed categories leave the worker. Never emit a file name, a custom
+// extension, an application command or a Shell parsing name.
+fn selection_type(paths: &[PathBuf]) -> &'static str {
+    let [path] = paths else { return "multiple" };
+    match path.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "doc"|"docx"|"wps" => "document",
+        "xls"|"xlsx"|"xlsm"|"et" => "spreadsheet",
+        "ppt"|"pptx"|"dps" => "presentation",
+        "pdf" => "pdf",
+        "zip"|"7z"|"rar"|"tar"|"gz" => "archive",
+        "png"|"jpg"|"jpeg"|"bmp"|"webp" => "image",
+        "dwg"|"dxf" => "cad",
+        "exe"|"msi" => "executable",
+        "txt"|"md" => "text",
+        _ => "other",
+    }
+}
 fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_report_available:bool)->Result<bool>{
+    zsdesk_windows::shell::menu::reset_popup_times();
     let _language=request.english.map(zsdesk_core::i18n::Scope::english);
     // A fresh worker defaults to light and a parked worker may have served
     // a different window. Apply this request before creating any Shell HWND.
@@ -1003,7 +1066,10 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
     state.status.window=window.0 as isize;unsafe{SetTimer(Some(window),1,15,None);}
     state.status.timing.worker_setup_microseconds=micros(setup.elapsed());
     let result=(||->Result<MenuOutcome>{
-        let request=state.request.clone();
+        let mut request=state.request.clone();
+        if request.options.filee && !common::filee_targets(&request) {
+            std::rc::Rc::make_mut(&mut request).options.filee = false;
+        }
         let classic_gesture=request.extended&&!request.view_context.as_ref().is_some_and(|context|context.keyboard&&context.f10);
         let mut requested=request.options.clone();
         if classic_gesture {requested.modern=false;requested.drawn=false;}
@@ -1011,15 +1077,15 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         if request.mode.prewarm(){
             let effective=zsdesk_windows::shell::menu::context_menu_options();
             if effective.drawn { zsdesk_windows::shell::menu::prepare_drawn_runtime()?; }
-            let legacy=zsdesk_windows::theme::windows10_shell(zsdesk_windows::theme::os_build());
-            let warm_background=(legacy || !effective.drawn) && request.mode==Mode::PrepareBackground;
+            // The drawn first page is cheap, but its expanded page still loads
+            // the same Shell handlers. Warm them in the cancellable local-only
+            // worker, never in a visible menu or in the file manager's STA.
+            let warm_background=request.mode==Mode::PrepareBackground;
             let warm_extensions=effective.drawn && effective.native_first_page_apps.as_ref().is_some_and(|apps|!apps.is_empty());
             if request.folder.is_some() && (warm_background || warm_extensions) {
                 if let Some(folder)=request.view_context.as_ref().and_then(|context|context.folder.as_deref()) {
                     background_view::prepare_folder(folder,&request,events)?;
-                    // The classic Windows 10 menu binds the real handlers on
-                    // every request; load them now so the first one is warm.
-                    if warm_background && !effective.drawn {
+                    if warm_background {
                         let _=background_view::warm_extensions(window,folder,&request,events);
                     }
                 }
@@ -1032,6 +1098,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             return Ok(MenuOutcome::NativeHandled);
         }
         let mut properties=request.mode==Mode::Properties;
+        let mut paste_sequence = None;
         if common::enabled(&request){
             let first=common::specification(&request);
             state.allow(false)?;
@@ -1057,6 +1124,15 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
                     return Ok(MenuOutcome::ShellInvoked);
                 }
                 Some("properties")=>properties=true,
+                Some("paste") if common::native_background_paste(&request,
+                    zsdesk_windows::shell::file_transfer::has_filesystem_clipboard()) => {
+                    // Keep the captured target and the original authorization
+                    // channel. Bind and invoke exactly once on this STA.
+                    paste_sequence = Some(unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() });
+                    let native = std::rc::Rc::make_mut(&mut request);
+                    native.mode = Mode::PasteBackground;
+                    native.layout = None;
+                }
                 Some(verb @ ("pintohome"|"unpinfromhome"))=>{
                     state.allow(true)?;
                     return crate::quick_access::execute(&request.pidls,verb=="pintohome");
@@ -1079,7 +1155,16 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             return Ok(MenuOutcome::ShellInvoked);
         }
         state.state("binding")?;let started=Instant::now();
-        let is_background=matches!(request.mode,Mode::Background|Mode::New|Mode::CatalogBackground|Mode::PasteBackground|Mode::PrepareBackground)||(request.mode==Mode::Paste&&request.pidls.is_empty());
+        // A real directory selected as the destination must receive its own
+        // background paste verb. A selection menu belongs to the parent view.
+        let folder_paste = request.mode == Mode::Paste && request.pidls.len() == 1 && {
+            use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM,SFGAO_FOLDER,SFGAO_STREAM};
+            let mask = SFGAO_FILESYSTEM | SFGAO_FOLDER | SFGAO_STREAM;
+            zsdesk_windows::shell::pidl::item_from_pidl(&request.pidls[0])
+                .and_then(|item|unsafe{item.GetAttributes(mask)})
+                .is_ok_and(|a| a.0 & mask.0 == (SFGAO_FILESYSTEM | SFGAO_FOLDER).0)
+        };
+        let is_background=matches!(request.mode,Mode::Background|Mode::New|Mode::CatalogBackground|Mode::PasteBackground|Mode::PrepareBackground)||(request.mode==Mode::Paste&&request.pidls.is_empty())||folder_paste;
         let background=if is_background{
             Some(if let Some(pidl)=request.pidls.first(){zsdesk_windows::shell::pidl::item_from_pidl(pidl)?}
                 else{unsafe{zsdesk_windows::shell::shell_item(&zsdesk_core::model::explorer::ShellLocation::Path(request.folder.clone().context("粘贴目标缺失")?))}?})
@@ -1152,11 +1237,16 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         if matches!(request.mode,Mode::Open|Mode::Paste|Mode::PasteBackground){
             menu.populate_for_invoke(request.extended)?;state.status.populate_microseconds=started.elapsed().as_micros()as u64;
             let verb=if matches!(request.mode,Mode::Paste|Mode::PasteBackground){"paste"}else{"open"};
-            state.allow(true)?;menu.invoke_verb(window,verb,false)?;return Ok(MenuOutcome::ShellInvoked);
+            state.allow(true)?;
+            if let Some(sequence) = paste_sequence {
+                ensure!(sequence == unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() },
+                    "剪贴板已改变，请重新粘贴");
+            }
+            menu.invoke_verb(window,verb,false)?;return Ok(MenuOutcome::ShellInvoked);
         }
         menu.populate(request.rename,request.extended)?;
         let (folder,exe)=common::selected_kind(&request);
-        if folder||exe{
+        if folder||exe||effective_options.filee{
             let pinned=if folder{crate::quick_access::target(&request.pidls).and_then(|p|crate::quick_access::pinned(&p).ok())}else{None};
             menu.file_manager_commands_with_pin(folder,exe,&effective_options,pinned)?;
         }
@@ -1218,8 +1308,15 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         }else{None};
         #[cfg(not(test))]let probe_outcome:Option<MenuOutcome>=None;
         watch.tracking_started.set(monotonic_us());
-        let file_actions=request.file_actions&&(is_background||
-            zsdesk_windows::shell::file_transfer::paths_from_pidls(&request.pidls).is_ok());
+        let file_actions=if is_background {
+            state.status.timing.selection_type=Some("background".into());
+            request.file_actions
+        } else if request.file_actions {
+            match zsdesk_windows::shell::file_transfer::paths_from_pidls(&request.pidls) {
+                Ok(paths)=>{state.status.timing.selection_type=Some(selection_type(&paths).into());true}
+                Err(_)=>false,
+            }
+        } else { false };
         let outcome=if let Some(outcome)=probe_outcome{outcome}
             else if request.mode==Mode::New{menu.track_new(window,point,&mut||state.allow(true))?}
             else if let (Some(item),Some(host))=(&background,&background_view){menu.track_background_view_with_interceptions(window,point,item,&host.browser,MenuInterceptions{file_actions,..Default::default()},&mut||state.allow(true))?}
@@ -1231,7 +1328,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             state.allow(true)?;
             return crate::quick_access::execute(&request.pidls,outcome==MenuOutcome::PinQuickAccess);
         }
-        if matches!(outcome,MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer){state.allow(true)?;return Ok(outcome);}
+        if matches!(outcome,MenuOutcome::Filee|MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer){state.allow(true)?;return Ok(outcome);}
         if reveal && outcome == MenuOutcome::Application(zsdesk_windows::shell::menu::APP_FIRST) {
             state.allow(true)?;
             return Ok(MenuOutcome::RevealResult);
@@ -1290,7 +1387,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             Err(_)=>break false,
         }
     };
-    let host_action=matches!(state.status.outcome,Some(MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer|MenuOutcome::Application(_)|MenuOutcome::Rename|MenuOutcome::Open|
+    let host_action=matches!(state.status.outcome,Some(MenuOutcome::QuickCommand(_)|MenuOutcome::Filee|MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer|MenuOutcome::Application(_)|MenuOutcome::Rename|MenuOutcome::Open|
         MenuOutcome::Explore|MenuOutcome::RevealResult|MenuOutcome::NewFolder|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::Delete{..}));
     if state.status.before_invoke&&!host_action{
         // Property sheets and similar command UI appear asynchronously; let

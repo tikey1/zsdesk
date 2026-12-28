@@ -2,6 +2,8 @@
 use super::*;
 #[path="network_navigation_regression.rs"]
 mod network_navigation;
+#[path="list_spacing_regression.rs"]
+mod list_spacing_regression;
 use anyhow::ensure;
 use std::{ffi::c_void, fs, path::Path, ptr, thread, time::{Duration, Instant}};
 use windows::Win32::System::SystemServices::{APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD};
@@ -265,7 +267,12 @@ fn verify_source_modes_and_selection(output: &Path) -> Result<()> {
         }
         runner.slot.borrow_mut().as_mut().unwrap().end_address_edit();
         let search=runner.slot.borrow().as_ref().unwrap().search_edit;
+        let runner_dark=runner.slot.borrow().as_ref().unwrap().dark;
         let original=navigation::window_text(search);
+        // Exercise the extended-frame child path even in the standard edition.
+        ensure!(address_input::set_glass_edit(search, true), "opaque search child unavailable");
+        ensure!(unsafe { GetWindowLongPtrW(search, GWL_EXSTYLE) } & WS_EX_LAYERED.0 as isize != 0,
+            "search edit is not isolated from glass");
         unsafe{let _=SetFocus(Some(search));SetWindowTextW(search,PCWSTR(wide("文件搜索 123 ABC").as_ptr()))?;}
         for (focus,select) in [(true,true),(true,false),(false,false)]{
             unsafe{
@@ -281,14 +288,20 @@ fn verify_source_modes_and_selection(output: &Path) -> Result<()> {
             let pixels=unsafe{std::slice::from_raw_parts(surface.bits,surface.pixel_bytes()as usize)};
             let bg=&pixels[..3];
             let mut contrast=0;
+            let mut glyphs=0;
             for p in pixels.chunks_exact(4){
                 ensure!(p[3]==255,"search alpha leak, {scheme:?}, focus={focus}");
                 if p[..3].iter().zip(bg).map(|(a,b)|u32::from(a.abs_diff(*b))).sum::<u32>()>300{contrast+=1;}
+                if !select && (if runner_dark { p[..3].iter().all(|v|*v>175) } else { p[..3].iter().all(|v|*v<90) }) {
+                    glyphs+=1;
+                }
             }
+            ensure!(select || glyphs>8, "search glyphs lost contrast: {scheme:?}, focus={focus}");
             ensure!(contrast>12 && navigation::window_text(search)=="文件搜索 123 ABC","unreadable search, {scheme:?} focus={focus}");
             println!("search {scheme:?}: focus={focus}, selection={select}, contrasting pixels={contrast}");
         }
         unsafe{SetWindowTextW(search,PCWSTR(wide(&original).as_ptr()))?;let _=KillTimer(Some(runner.hwnd),TIMER_SEARCH);}
+        ensure!(address_input::set_glass_edit(search, false), "could not restore ordinary edit surface");
     }
     Ok(())
 }
@@ -657,6 +670,31 @@ fn native_organizer_pins_colors_and_mixed_resolution_sort()->Result<()>{
             ensure!(state.browser.as_ref().unwrap().sort()==Some((zsdesk_windows::shell::commands::Column::Name,false)),"name shortcut did not reverse order");
         }
         Ok(serde_json::json!({"mixed_media":true,"ascending_and_descending":true,"pin_restore":true,"color_list":true}))
+    })
+}
+#[test]
+#[ignore="Private desktop, generated local files, no pointer or focus changes"]
+fn native_hover_info_card() -> Result<()> {
+    isolated_navigation("hover-info", |root| {
+        unsafe { OleInitialize(None)?; }
+        let _apt = Apartment;
+        let runner = create(root)?;
+        let directory = root.join("图纸");
+        fs::create_dir_all(directory.join("桥梁工程"))?;
+        fs::write(directory.join("桥梁工程/明细表.txt"), b"item")?;
+        fs::write(directory.join("施工进度计划-第一版.txt"), vec![b'X'; 1536])?;
+        go(&runner, &directory)?;
+        pump(runner.hwnd, 250);
+        {
+            let mut guard = runner.slot.borrow_mut();
+            let state = guard.as_mut().unwrap();
+            state.apply_interface_choice("hover-preview");
+            state.apply_interface_choice("hover-info");
+            let ui = storage::load(&state.config_path)?.ui;
+            ensure!(ui.hover_info && !ui.hover_preview, "hover mode was not saved");
+        }
+        hover_preview::check_native_card(&runner.slot, &directory, root)?;
+        Ok(serde_json::json!({"file":true, "folder":true, "selection_unchanged":true}))
     })
 }
 #[test]

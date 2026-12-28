@@ -17,6 +17,8 @@ mod input;
 mod keyboard;
 mod routing_settings;
 mod navigation;
+mod list_spacing;
+mod file_layout;
 mod address_input;
 mod address_drag;
 pub(crate) mod archive_actions;
@@ -32,6 +34,7 @@ mod preview_handlers;
 mod hover_preview;
 mod paint;
 pub(crate) mod picker;
+pub(crate) mod filee;
 mod global_search;
 mod search_panel;
 mod integrated_search;
@@ -40,6 +43,7 @@ mod context_menu;
 mod navigation_menu;
 mod name_width;
 mod context_manager;
+mod context_layout;
 #[cfg(test)]mod context_menu_regression;
 #[cfg(test)]mod session_regression;
 mod listary;
@@ -228,6 +232,7 @@ pub fn run(session: ExplorerSession, config_path: PathBuf, selection: Option<std
     crate::runtime::trace("window-ole-init");
     unsafe { OleInitialize(None).context("OleInitialize failed")?; }
     let result = unsafe { run_inner(session, config_path, selection, modern, secondary_window,focus_search) };
+    if result.is_ok() { crate::runtime::file_window_closed(); }
     crate::runtime::trace("window-loop-return");
     let clipboard=zsdesk_windows::shell::file_transfer::persist_thread_clipboard();
     unsafe { OleUninitialize(); }
@@ -430,6 +435,8 @@ unsafe fn run_window(session: ExplorerSession, config_path: PathBuf, selection: 
                 }}
             }
             if !editing && local_keys::dispatch(&slot, hwnd, &msg, modifiers) {continue;}
+            if !editing && modifiers.control && modifiers.shift && !modifiers.alt
+                && msg.wParam.0==VK_E.0 as usize && filee::shortcut(&slot,&msg) {continue;}
             if let Some(action) = keyboard::resolve(msg.wParam.0 as u16, modifiers, true, editing) {
                 let loading=slot.try_borrow().ok().is_some_and(|s|s.as_ref().is_some_and(|state|state.file_input_loading(msg.hwnd)));
                 if loading{if let Ok(mut slot)=slot.try_borrow_mut(){if let Some(state)=slot.as_mut(){state.show_message(zsdesk_core::i18n::text("文件夹正在加载，请完成后再操作").into());}}continue;}
@@ -548,7 +555,7 @@ pub(super) enum CrumbPart { Crumb(usize), Chevron(usize), Overflow }
 pub(super) struct CrumbSlot { pub part: CrumbPart, pub rect: LayoutRect }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct TabDrag { pub index: usize, pub start: POINT, pub moved: bool }
+pub(super) struct TabDrag { pub index: usize, pub id: u64, pub start: POINT, pub point: POINT, pub moved: bool }
 #[derive(Clone,Copy)]
 pub(super) struct BookmarkDrag { pub id:u64,pub start:POINT,pub point:POINT,pub moved:bool }
 
@@ -568,6 +575,7 @@ struct WindowState {
     session_ending:bool,
     shell_registry: Option<crate::shell_window_registry::Registry>,
     shell_registration_warning: bool,
+    shell_registration_failure: Option<(std::time::Instant, i32)>,
     modern: bool,
     browser: Option<ExplorerBrowserHost>,
     destroyed:bool,
@@ -652,6 +660,7 @@ struct WindowState {
     browser_role:BrowserRole,
     bin_contents: BinContents,
     native_theme_dark:Option<bool>,
+    file_layout: file_layout::Policy,
     fast_search:Option<crate::fast_search::FastSearch>,
     fast_generation:u64,
     fast_submitted:Option<integrated_search::SubmittedSearch>,
@@ -674,6 +683,7 @@ impl WindowState {
         if !modern{session.ui.context_menu.mode=zsdesk_core::model::explorer::ContextMenuMode::Original;}
         let modern=crate::context_preferences::modern(&session.ui.context_menu);
         crate::context_preferences::register(&config_path,&session.ui.context_menu);
+        filee::register(&config_path, session.ui.filee_enabled);
         Self {
             picker:None,
             search_panel:search_panel::SearchPanel::default(),
@@ -690,7 +700,7 @@ impl WindowState {
             drop_registration: None, drop_zones: Rc::new(Cell::new(DropZones::default())), last_focus: HWND::default(),
             pending: None, queued: None, shown_tab: None, closed_tabs: Vec::new(),recent_tabs:Vec::new(), status: String::new(),navigation_notice:None,
             launch_selection, open_inbox:Default::default(), deferred_selection:None, rename_follow:None, open_requests: Default::default(), search_scope: None, search_result: None,
-            browser_role:BrowserRole::Fresh,bin_contents:BinContents::default(),native_theme_dark:None,fast_search:None,fast_generation:0,fast_submitted:None,fast_found:0,search_progress:None,fast_events:Default::default(),
+            browser_role:BrowserRole::Fresh,bin_contents:BinContents::default(),native_theme_dark:None,file_layout:Default::default(),fast_search:None,fast_generation:0,fast_submitted:None,fast_found:0,search_progress:None,fast_events:Default::default(),
             fast_reset_pending:false,fast_clearing:None,fast_restore:None,
             search_settings_job:None,
             fullscreen_restore:None,wheel_remainder:0,
@@ -699,13 +709,14 @@ impl WindowState {
             preview_rect:None,
             shell_registry:None,
             shell_registration_warning:false,
+            shell_registration_failure:None,
         }
     }
 
     unsafe fn create(&mut self, hwnd: HWND) -> Result<()> {
         diagnostics::initialize();diagnostics::record("window","create",None);
         zsdesk_windows::shell::set_open_archives_externally(self.session.ui.archives_open_externally);
-        zsdesk_windows::shell::file_transfer::configure_fast_operations(self.session.ui.fast_move,self.session.ui.fast_delete);
+        zsdesk_windows::shell::file_transfer::configure_fast_operations(&self.session.ui);
         self.hwnd = hwnd;
         self.dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         listary::initialize(hwnd)?;
@@ -754,6 +765,9 @@ impl WindowState {
                 self.show_message(zsdesk_core::tr_format!("文件位置绑定检查失败：{error}", error=error));
             }
             if let Err(error) = crate::quick_search::start_if_enabled(&self.config_path) {
+                if self.session.ui.file_dialog_takeover || self.session.ui.save_dialog_takeover {
+                    diagnostics::record("file-dialog", "background-start-failed", None);
+                }
                 self.show_message(zsdesk_core::tr_format!("后台搜索启动失败：{error:#}", error=error));
             }
             crate::update_check::start_daily(&self.config_path,hwnd);
@@ -868,6 +882,15 @@ impl WindowState {
         }
         self.layout_dual_pane();
         self.layout_organizer();
+        if self.picker.is_none() && !self.columns.active && list_spacing::keep_gutter(&self.session.ui) {
+            self.layout.browser=list_spacing::inset(self.layout.browser,self.view_mode.0,self.dpi);
+            self.layout.other_browser=list_spacing::inset(self.layout.other_browser,self.other_pane.view_mode.0,self.dpi);
+        }
+        if self.picker.is_none() && !self.columns.active && self.session.ui.file_area_margin != 0 {
+            let margin=scale(i32::from(self.session.ui.file_area_margin),self.dpi);
+            self.layout.browser=file_layout::inset(self.layout.browser,margin);
+            self.layout.other_browser=file_layout::inset(self.layout.other_browser,margin);
+        }
         self.layout_crumbs();
         self.drop_zones.set(DropZones { bookmarks: if self.layout.bookmarks_row.is_empty(){self.layout.bookmark_overflow}else{self.layout.bookmarks_row}, strip: self.layout.strip,tabs:self.layout.tab_panel,
             identity:if self.background_pane{self.drop_zones.get().identity}else{self.identity_for_source(self.browser_source)} });
@@ -937,15 +960,13 @@ impl WindowState {
     }
 
     fn set_text_percent(&mut self, percent:u16) {
-        let switch_renderer = self.session.ui.file_size_unit == zsdesk_core::model::explorer::FileSizeUnit::System
-            && (self.session.ui.interface_text_percent == 100) != (percent == 100);
+        let was_list = size_units::needs_list(&self.session.ui);
         self.session.ui.interface_text_percent = percent;
+        let switch_renderer = was_list != size_units::needs_list(&self.session.ui);
         unsafe { self.update_font(); }
         self.crumbs_for = None;
         if switch_renderer {
-            self.native_theme_dark = None;
-            self.other_pane.native_theme_dark = None;
-            self.rebuild_color_scheme_views();
+            self.switch_file_layout(true, self.session.ui.dual_pane);
         }
     }
     unsafe fn update_font(&mut self) {
@@ -989,6 +1010,10 @@ impl WindowState {
         // edit paints another theme-dependent layer over this explicit palette.
         for edit in [self.address_edit, self.search_edit] {
             let _=unsafe{windows::Win32::UI::Controls::SetWindowTheme(edit,windows::core::w!(""),windows::core::w!(""))};
+            if !address_input::set_glass_edit(edit, crate::edition::themed() && self.mica) {
+                // Unsupported child composition: keep the frame out of the inputs.
+                self.mica = false;
+            }
             let _=unsafe{InvalidateRect(Some(edit),None,true)};
         }
     }
@@ -1018,8 +1043,12 @@ impl WindowState {
         }
         if self.font.is_invalid(){return;}
         if let Some(tree)=&self.tree{tree.set_label_font(self.font,self.session.ui.interface_text_percent!=100);}
-        for browser in [&self.browser,&self.other_pane.browser].into_iter().flatten(){
-            if let Some(view)=browser.view_window(){apply_view_font(view,self.font,self.session.ui.interface_text_percent!=100);}
+        for (browser,policy) in [(&self.browser,self.file_layout),(&self.other_pane.browser,self.other_pane.file_layout)] {
+            let Some(browser)=browser else {continue;};
+            if let Some(view)=browser.view_window(){
+                let custom=self.session.ui.interface_text_percent!=100;
+                file_layout::apply(view,self.font,self.interface_dpi(),custom,policy,self.session.ui.file_list_spacing);
+            }
         }
     }
     fn invalidate(&self) { let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) }; }
@@ -1061,9 +1090,11 @@ impl WindowState {
             self.bin_contents.observe(Some(status.items));
         }
         if status != self.view_status || mode != self.view_mode {
+            let mode_changed = mode != self.view_mode;
             let selection_changed = (status.selected > 0) != (self.view_status.selected > 0);
             self.view_status = status;
             self.view_mode = mode;
+            if mode_changed { self.file_view_mode_changed(); }
             self.invalidate_rect(self.layout.status);
             if selection_changed { self.invalidate_rect(self.layout.command_row); }
         }
@@ -1096,6 +1127,9 @@ impl WindowState {
         }
         if let Ok(saved)=storage::load(&self.config_path) {
             self.session.ui.file_dialog_takeover=saved.ui.file_dialog_takeover;
+            self.session.ui.save_dialog_takeover=saved.ui.save_dialog_takeover;
+            self.session.ui.filee_enabled=saved.ui.filee_enabled;
+            self.session.ui.filee_executable=saved.ui.filee_executable;
             self.session.ui.folder_layouts=saved.ui.folder_layouts;
         }
         if let Some(options)=crate::context_preferences::current(&self.config_path){self.session.ui.context_menu=options;}
@@ -1119,9 +1153,23 @@ impl WindowState {
         Ok(remap)
     }
 
-    fn toggle_file_dialog_takeover(&mut self){
-        let value=!storage::load(&self.config_path).map_or(self.session.ui.file_dialog_takeover,|saved|saved.ui.file_dialog_takeover);
-        match storage::save_file_dialog_takeover(&self.config_path,value){Ok(())=>{self.session.ui.file_dialog_takeover=value;let _=crate::quick_search::start_if_enabled(&self.config_path);},Err(error)=>self.show_message(zsdesk_core::tr_format!("无法保存文件选择设置：{error}", error=error))}
+    fn toggle_file_dialog_takeover(&mut self, save_as: bool){
+        match storage::update_shared_ui(&self.config_path, |ui| {
+            let flag=if save_as { &mut ui.save_dialog_takeover } else { &mut ui.file_dialog_takeover };
+            *flag=!*flag;
+            (ui.file_dialog_takeover,ui.save_dialog_takeover)
+        }) {
+            Ok((open,save)) => {
+                self.session.ui.file_dialog_takeover=open;
+                self.session.ui.save_dialog_takeover=save;
+                let _=crate::quick_search::control::signal(&self.config_path,"reload");
+                if let Err(error)=crate::quick_search::start_if_enabled(&self.config_path) {
+                    diagnostics::record("file-dialog", "background-start-failed", None);
+                    self.show_message(zsdesk_core::tr_format!("后台接管未启动：{error}", error=error));
+                }
+            }
+            Err(error)=>self.show_message(zsdesk_core::tr_format!("无法保存文件选择设置：{error}", error=error))
+        }
     }
 
     fn remember_placement(&mut self) {
@@ -1139,6 +1187,16 @@ impl WindowState {
 
     unsafe fn destroy(&mut self) {
         if std::mem::replace(&mut self.destroyed,true){return;}
+        // A close has now been accepted. Withdraw the destination before
+        // Shell teardown can re-enter our procedure and accept a lost open.
+        if self.picker.is_none() {
+            let key = crate::instance::property(&self.config_path);
+            let route = crate::routing_control::profile_property(&self.config_path);
+            unsafe {
+                let _ = RemovePropW(self.hwnd, PCWSTR(key.as_ptr()));
+                let _ = RemovePropW(self.hwnd, PCWSTR(route.as_ptr()));
+            }
+        }
         if let Some(picker)=&self.picker{
             // Return while the UI is closing, before Shell COM teardown can
             // delay completion and cause the original caller to reappear.
@@ -1721,6 +1779,7 @@ impl WindowState {
                         close_prompt::Action::Window
                     };
                     if self.picker_close_pending() || !self.allow_close(action) { return Some(LRESULT(0)); }
+                    if !matches!(action,close_prompt::Action::Transfer) { self.remember_window(); }
                     if self.picker.is_none() && !crate::runtime::exiting() && !matches!(action,close_prompt::Action::Transfer) {
                         crate::explorer_forwarder::receiver_close::accepted(self.hwnd,|tag,body|
                             self.confirms_forwarded_open(tag,body));
@@ -1818,6 +1877,7 @@ impl WindowState {
                     if self.session.ui.dual_pane && self.other_pane.ready_for_columns(){
                         if let Some(browser)=&self.other_pane.browser{let _=browser.settle_column_header();}
                     }
+                    self.settle_file_layout();
                 }
                 if wp.0==name_width::WATCH && unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)}>=0{
                     self.finish_name_width();
@@ -2142,7 +2202,8 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         if msg == EM_SETSEL || (msg == WM_SETFOCUS && id!=ID_SEARCH) || msg == WM_LBUTTONUP
             || (id!=ID_ADDRESS && matches!(msg,WM_KILLFOCUS|WM_SETTEXT|WM_PASTE|WM_CUT|WM_CLEAR|WM_IME_ENDCOMPOSITION))
-            || (msg==WM_CHAR && wp.0>=32 && !edit_composing(hwnd))
+            || (msg==WM_CHAR && (wp.0>=32 || wp.0==8) && !edit_composing(hwnd))
+            || matches!(msg, WM_UNDO | EM_UNDO | EM_REPLACESEL | WM_LBUTTONDBLCLK)
             || (msg == WM_MOUSEMOVE && wp.0 & 1 != 0) || (msg == WM_KEYUP && unsafe { GetFocus() } == hwnd)
         {
             let result = unsafe { DefSubclassProc(hwnd, msg, wp, lp) };

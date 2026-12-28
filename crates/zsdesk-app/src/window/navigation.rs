@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::storage::closed_tabs::Change;
+
 fn folder_tab(tabs:&[ExplorerTab],active:usize,location:&ShellLocation)->Option<usize>{
     let same=|tab:&ExplorerTab|shell_registration::same_location(tab.current(),location);
     if tabs.get(active).is_some_and(same){Some(active)}else{tabs.iter().position(same)}
@@ -299,7 +301,9 @@ impl WindowState {
         if global && matches!(self.browser_role,BrowserRole::Ordinary|BrowserRole::RecycleBin){
             if let Err(error)=self.reset_browser_host(){self.show_message(zsdesk_core::tr_format!("无法创建搜索结果视图：{error}", error=error));unsafe{self.navigation_failed();}return;}
         }
-        if let Some(browser) = &self.browser { browser.use_list_renderer(size_units::needs_list(&self.session.ui)); }
+        let saved_mode=self.pending.as_ref().and_then(|request|request.tab.view.as_ref()).map(|view|view.mode);
+        self.file_layout=file_layout::Policy::for_folder(&self.session.ui,self.picker.is_some(),&target,saved_mode);
+        if let Some(browser) = &self.browser { browser.use_list_renderer(self.file_layout.use_list()); }
         self.browser_role=if global{BrowserRole::Results}else if recycle{BrowserRole::RecycleBin}else{BrowserRole::Ordinary};
         if global { if let Some(browser)=&self.browser {
             let saved=&self.session.ui.columns;
@@ -391,7 +395,8 @@ impl WindowState {
                 if let ShellLocation::Search { scope, .. } = &location {
                     let tab = self.pending.as_ref().map_or(self.session.active_tab().id, |request| request.tab.id);
                     let leaving = self.queued.as_ref().is_some_and(|request| request.tab.id == tab && !matches!(request.tab.current(), ShellLocation::Search { .. }));
-                    if !leaving {
+                    // A late Shell completion must not recreate a closed tab's draft.
+                    if !leaving && self.session.tabs.iter().any(|candidate| candidate.id == tab) {
                         let origin = self.session.tabs.iter().find(|candidate| candidate.id == tab)
                             .map(|candidate| candidate.current().clone()).filter(|current| !matches!(current, ShellLocation::Search { .. }))
                             .unwrap_or_else(|| scope.clone().map(ShellLocation::Path).unwrap_or(ShellLocation::ThisPc));
@@ -467,6 +472,7 @@ impl WindowState {
         }
         if !self.background_pane && self.queued.is_none() { self.restore_folder_layout(); }
         if self.queued.is_none(){
+            self.file_layout.restore(self.browser.as_ref());
             // Picture templates can switch to icon view after OnNavigationComplete.
             // Coalesce rapid navigation and only revisit the final layout.
             unsafe{SetTimer(Some(self.hwnd),TIMER_SHELL_HEADER,160,None);}
@@ -538,8 +544,8 @@ impl WindowState {
             [self.shown_tab,self.pending.as_ref().map(|r|r.tab.id),self.queued.as_ref().map(|r|r.tab.id)]) {
             let removed=self.session.tabs.remove(index);
             if index<self.session.active_tab{self.session.active_tab-=1;}
-            self.closed_tabs.push(removed);
-            if self.closed_tabs.len()>20{self.closed_tabs.remove(0);}
+            self.search_panel.tabs.remove(&removed.id);
+            self.remember_tabs(vec![removed]);
         }
     }
     pub(super) unsafe fn new_tab(&mut self,location:ShellLocation) {
@@ -589,26 +595,59 @@ impl WindowState {
             return;
         }
         if !transferred && !self.allow_close(close_prompt::Action::Tabs(1)) { return; }
-        if self.session.tabs.len()==1 && self.session.ui.close_window_on_last_tab && self.close_last_pane_tab() {return;}
+        if self.session.tabs.len()==1 && self.session.ui.close_window_on_last_tab && self.close_last_pane_tab(transferred) {return;}
         unsafe {self.capture_active();}
         let active_id=self.session.active_tab().id;
         let removed=self.session.tabs.remove(index);
-        self.closed_tabs.push(removed.clone());
-        if self.closed_tabs.len()>20 {self.closed_tabs.remove(0);}
+        let removed_id=removed.id;
+        self.search_panel.tabs.remove(&removed_id);
+        if !transferred { self.remember_tabs(vec![removed]); }
         if self.session.tabs.is_empty() {
             let id=self.session.take_id();self.session.tabs.push(ExplorerTab::new(id,ShellLocation::ThisPc));
         }
         self.session.active_tab=self.session.tabs.iter().position(|t|t.id==active_id).unwrap_or(index.min(self.session.tabs.len()-1));
-        if self.queued.as_ref().map(|r|r.tab.id)==Some(removed.id) {self.queued=None;}
+        if self.queued.as_ref().map(|r|r.tab.id)==Some(removed_id) {self.queued=None;}
         unsafe {self.rebuild_tabs();}
-        if removed.id==active_id {unsafe {self.navigate_current();}}
+        if removed_id==active_id {unsafe {self.navigate_current();}}
         self.save();
     }
+    pub(super) fn edit_history(&mut self, change: Change) -> Option<ExplorerTab> {
+        if self.picker.is_some() { return None; }
+        match storage::closed_tabs::edit(&self.config_path, self.session.ui.closed_tab_limit, change, &mut self.closed_tabs) {
+            Ok(tab) => tab,
+            Err(_) => {
+                diagnostics::record("history","closed-tab-storage-failed",None);
+                if !self.destroyed { self.show_message(zsdesk_core::i18n::text("无法更新最近关闭的标签页").into()); }
+                None
+            }
+        }
+    }
+    pub(super) fn remember_tabs(&mut self, tabs: Vec<ExplorerTab>) {
+        self.edit_history(Change::Close(tabs));
+    }
+    pub(super) fn remember_window(&mut self) {
+        if self.picker.is_some() { return; }
+        let mut closed = Vec::new();
+        if self.has_other_pane_tabs() {
+            closed.extend(self.session.secondary_pane.tabs.iter().cloned());
+        }
+        closed.extend(self.session.tabs.iter().enumerate()
+            .filter(|(i,_)| *i!=self.session.active_tab).map(|(_,t)|t.clone()));
+        if let Some(tab) = self.session.tabs.get(self.session.active_tab) { closed.push(tab.clone()); }
+        self.edit_history(Change::Window(closed));
+    }
     pub(super) unsafe fn reopen_tab(&mut self) {
-        if let Some(mut tab)=self.closed_tabs.pop() {
+        unsafe { self.restore_closed(None); }
+    }
+    pub(super) unsafe fn reopen_closed_tab(&mut self, id:u64) {
+        unsafe { self.restore_closed(Some(id)); }
+    }
+    unsafe fn restore_closed(&mut self, id:Option<u64>) {
+        if let Some(mut tab)=self.edit_history(Change::Reopen(id)) {
             unsafe {self.capture_active();}
             tab.id=self.session.take_id();self.session.tabs.push(tab);self.session.active_tab=self.session.tabs.len()-1;
             unsafe {self.rebuild_tabs();self.navigate_current();}
+            self.save();
         }
     }
     pub(super) unsafe fn travel(&mut self,back:bool) {

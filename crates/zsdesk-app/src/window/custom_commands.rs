@@ -202,6 +202,12 @@ impl WindowState {
             self.show_message(tr("此位置没有文件系统工作目录，请先打开文件夹").into()); return;
         };
         let selected = if self.view_status.selected > 0 { self.browser.as_ref().map(|b| b.selection_paths()).unwrap_or_default() } else { Vec::new() };
+        self.run_command_at(command, dir, selected);
+    }
+
+    /// A context-menu invocation carries the validated original target, even
+    /// when the user right-clicks empty space next to a retained selection.
+    pub(super) fn run_command_at(&mut self, command: CustomCommand, dir: PathBuf, selected: Vec<String>) {
         let other = self.other_folder_destination();
         let owner = self.hwnd;
         let title = if command.name.trim().is_empty() { tr("运行命令").to_owned() } else { command.name.trim().to_owned() };
@@ -351,11 +357,19 @@ fn dark_colors(msg: u32, wp: WPARAM) -> isize {
     }
 }
 
-struct Editor { initial: CustomCommand, adding: bool, result: RefCell<Option<CustomCommand>>, dark: bool }
+struct Editor { initial: CustomCommand, adding: bool, menu: bool, result: RefCell<Option<CustomCommand>>, dark: bool }
 
 /// Shows the editor; `None` when cancelled.
 pub(super) fn edit_command(owner: HWND, initial: &CustomCommand, adding: bool) -> Option<CustomCommand> {
-    let state = Editor { initial: initial.clone(), adding, result: RefCell::new(None), dark: dark_dialog() };
+    editor(owner, initial, adding, false)
+}
+
+pub(super) fn edit_menu_command(owner: HWND, initial: &CustomCommand, adding: bool) -> Option<CustomCommand> {
+    editor(owner, initial, adding, true)
+}
+
+fn editor(owner: HWND, initial: &CustomCommand, adding: bool, menu: bool) -> Option<CustomCommand> {
+    let state = Editor { initial: initial.clone(), adding, menu, result: RefCell::new(None), dark: dark_dialog() };
     let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.ok()?.0);
     unsafe { DialogBoxParamW(Some(instance), PCWSTR(EDITOR as usize as *const u16), Some(owner), Some(editor_procedure), LPARAM(&state as *const _ as isize)) };
     state.result.into_inner()
@@ -376,6 +390,14 @@ unsafe extern "system" fn editor_procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp:
         for (id, label) in [(241, "按钮名称"), (243, "图标"), (245, "命令（工作目录为当前文件夹；可写多行）"), (INSERT, "插入变量…"),
             (248, "用哪个 Shell 运行"), (250, "窗口"), (SHOW_LABEL, "在按钮上显示名称"), (1, "保存"), (2, "取消")] {
             set_text(hwnd, id, tr(label));
+        }
+        if state.menu {
+            set_text(hwnd, 241, tr("菜单名称"));
+            for id in [243, ICON, SHOW_LABEL] {
+                if let Ok(control) = unsafe { GetDlgItem(Some(hwnd), id) } {
+                    let _ = unsafe { ShowWindow(control, SW_HIDE) };
+                }
+            }
         }
         set_text(hwnd, NAME, &state.initial.name);
         set_text(hwnd, COMMAND, &state.initial.command.replace("\r\n", "\n").replace('\n', "\r\n"));
@@ -442,11 +464,18 @@ unsafe extern "system" fn editor_procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp:
     }
 }
 
-struct Prompt<'a> { title: &'a str, prompt: &'a str, result: RefCell<Option<String>>, dark: bool }
+struct Prompt<'a> { title: &'a str, prompt: &'a str, result: RefCell<Option<String>>, dark: bool, count: Option<usize> }
 
 /// Asks for the text of an `{input}` variable; `None` when cancelled.
 fn ask_text(owner: HWND, title: &str, prompt: &str) -> Option<String> {
-    let state = Prompt { title, prompt, result: RefCell::new(None), dark: dark_dialog() };
+    show_prompt(owner,title,prompt,None)
+}
+pub(super) fn ask_closed_limit(owner: HWND, current: usize) -> Option<usize> {
+    show_prompt(owner, tr("最近关闭的标签页"), tr("输入要保留的记录条数（1–100）"), Some(current))?
+        .trim().parse().ok()
+}
+fn show_prompt(owner: HWND, title: &str, prompt: &str, count: Option<usize>) -> Option<String> {
+    let state = Prompt { title, prompt, result: RefCell::new(None), dark: dark_dialog(), count };
     let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.ok()?.0);
     unsafe { DialogBoxParamW(Some(instance), PCWSTR(PROMPT as usize as *const u16), Some(owner), Some(prompt_procedure), LPARAM(&state as *const _ as isize)) };
     state.result.into_inner()
@@ -458,9 +487,15 @@ unsafe extern "system" fn prompt_procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp:
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp.0) };
         theme_dialog(hwnd, state.dark, state.title, &[PROMPT_FIELD, 1, 2]);
         set_text(hwnd, PROMPT_TEXT, state.prompt);
-        set_text(hwnd, 1, tr("运行"));
+        set_text(hwnd, 1, tr(if state.count.is_some() { "保存" } else { "运行" }));
         set_text(hwnd, 2, tr("取消"));
-        if let Ok(field) = unsafe { GetDlgItem(Some(hwnd), PROMPT_FIELD) } { let _ = unsafe { SetFocus(Some(field)) }; }
+        if let Ok(field) = unsafe { GetDlgItem(Some(hwnd), PROMPT_FIELD) } {
+            if let Some(count) = state.count {
+                set_text(hwnd, PROMPT_FIELD, &count.to_string());
+                unsafe { SendMessageW(field, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))); }
+            }
+            let _ = unsafe { SetFocus(Some(field)) };
+        }
         return 0;
     }
     let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Prompt;
@@ -468,7 +503,18 @@ unsafe extern "system" fn prompt_procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp:
     let state = unsafe { &*p };
     match msg {
         WM_COMMAND => match (wp.0 & 0xffff) as i32 {
-            1 => { state.result.replace(Some(get_text(hwnd, PROMPT_FIELD))); let _ = unsafe { EndDialog(hwnd, 1) }; 1 }
+            1 => {
+                let value = get_text(hwnd, PROMPT_FIELD);
+                if state.count.is_some() && !value.trim().parse::<usize>().is_ok_and(|n|(1..=100).contains(&n)) {
+                    set_text(hwnd, PROMPT_TEXT, tr("请输入 1 到 100 之间的整数"));
+                    if let Ok(field) = unsafe { GetDlgItem(Some(hwnd), PROMPT_FIELD) } {
+                        let _ = unsafe { SetFocus(Some(field)) };
+                        unsafe { SendMessageW(field, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))); }
+                    }
+                    return 1;
+                }
+                state.result.replace(Some(value)); let _ = unsafe { EndDialog(hwnd, 1) }; 1
+            }
             2 => { let _ = unsafe { EndDialog(hwnd, 0) }; 1 }
             _ => 0,
         },

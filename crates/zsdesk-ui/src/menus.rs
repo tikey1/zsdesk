@@ -212,6 +212,23 @@ pub fn language_menu(preference:zsdesk_core::i18n::LanguagePreference)->MenuItem
     ])
 }
 
+pub fn file_list_layout(ui: &ExplorerUi) -> MenuItemSpec {
+    use zsdesk_core::i18n::text as tr;
+    submenu(tr("文件列表布局"), vec![
+        entry(tr("跟随系统"), "file-spacing-system", true, ui.file_list_spacing == FileListSpacing::System),
+        entry(tr("紧凑（减少左侧留白）"), "file-spacing-compact", true, ui.file_list_spacing == FileListSpacing::Compact),
+        entry(tr("标准"), "file-spacing-normal", true, ui.file_list_spacing == FileListSpacing::Normal),
+        entry(tr("宽松"), "file-spacing-relaxed", true, ui.file_list_spacing == FileListSpacing::Relaxed),
+        MenuItemSpec::Separator,
+        submenu(tr("文件区边距"), vec![
+            entry(tr("无"), "file-margin-0", true, ui.file_area_margin == 0),
+            entry("4 DIP", "file-margin-4", true, ui.file_area_margin == 4),
+            entry("8 DIP", "file-margin-8", true, ui.file_area_margin == 8),
+            entry("12 DIP", "file-margin-12", true, ui.file_area_margin == 12),
+        ]),
+    ])
+}
+
 fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
     let mut buttons: Vec<MenuItemSpec> = COMMAND_BAR_CHOICES.iter().map(|(label, key)| {
         entry(zsdesk_core::i18n::text(label), &format!("command-bar-item-{}", key.key()), ui.command_bar.visible, ui.command_bar.item_visible(*key))
@@ -223,6 +240,7 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
     group(zsdesk_core::i18n::text("布局"), "settings-layout", vec![
         entry(zsdesk_core::i18n::text("按文件名自动调整名称列宽"), "auto-name-width", true, ui.auto_name_width),
         item(zsdesk_core::i18n::text("恢复当前文件夹的自动列宽"), "reset-name-width"),
+        file_list_layout(ui),
         submenu(zsdesk_core::i18n::text("排序与文件夹标记"),vec![
             entry(zsdesk_core::i18n::text("命令栏显示快捷排序"),"quick-sort-bar",true,ui.quick_sort_bar),
             entry(zsdesk_core::i18n::text("图片与视频分辨率排序"),"media-resolution",true,ui.media_resolution),
@@ -242,6 +260,7 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
         ]),
         entry(zsdesk_core::i18n::text("收藏栏"), "interface-bookmarks", true, ui.show_bookmarks),
         entry(zsdesk_core::i18n::text("资源管理器托盘图标"), "explorer-tray", true, ui.explorer_tray),
+        entry(zsdesk_core::i18n::text("关闭最后一个文件窗口时退出后台"), "exit-on-last-window", true, ui.exit_on_last_window),
         submenu(zsdesk_core::i18n::text("收藏栏位置"),vec![
             entry(zsdesk_core::i18n::text("上方"),"bookmarks-placement-top",true,!ui.bookmarks_on_right),
             entry(zsdesk_core::i18n::text("右侧"),"bookmarks-placement-right",true,ui.bookmarks_on_right),
@@ -287,7 +306,7 @@ fn layout_settings(ui: &ExplorerUi) -> MenuItemSpec {
     ])
 }
 
-use zsdesk_core::model::explorer::{NavigationSpacing, NavigationStyle, NewTabSources};
+use zsdesk_core::model::explorer::{FileListSpacing, NavigationSpacing, NavigationStyle, NewTabSources};
 
 fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
     let sources = ui.tab_sources();
@@ -316,6 +335,13 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
         entry(zsdesk_core::i18n::text("复用已打开的文件夹标签"), "reuse-folder-tabs", true, ui.reuse_folder_tabs),
         entry(zsdesk_core::i18n::text("Ctrl + 左键单击文件夹新建标签页"),"ctrl-click-folder-tab",true,ui.ctrl_click_folder_tab),
         entry(zsdesk_core::i18n::text("自动收起较少使用的标签（保留 10 个未锁定标签）"), "limit-folder-tabs", true, ui.limit_folder_tabs),
+        submenu(&zsdesk_core::tr_format!("最近关闭的标签页（{} 条）",ui.closed_tab_limit), {
+            let mut entries = [5,10,20,50,100].into_iter().map(|n|
+                entry(&zsdesk_core::tr_format!("保留 {} 条",n), &format!("closed-tab-limit-{n}"), true, ui.closed_tab_limit == n)
+            ).collect::<Vec<_>>();
+            entries.push(item(zsdesk_core::i18n::text("自定义条数…"),"closed-tab-custom"));
+            entries
+        }),
         entry(zsdesk_core::i18n::text("恢复侧边标签宽度"), "side-tabs-width-reset", ui.tab_placement != TabPlacement::Top, false),
         MenuItemSpec::Separator,
         entry(zsdesk_core::i18n::text("双击关闭标签页"), "double-click-close-tab", true, ui.double_click_close_tab),
@@ -350,6 +376,7 @@ fn tab_settings(ui: &ExplorerUi) -> MenuItemSpec {
 fn preview_settings(ui: &ExplorerUi) -> MenuItemSpec {
     group(zsdesk_core::i18n::text("预览与操作"), "settings-preview", vec![
         submenu(zsdesk_core::i18n::text("文件操作"), vec![
+            entry(zsdesk_core::i18n::text("快速复制（本地和 NAS 小文件）"), "fast-copy", true, ui.fast_copy),
             entry(zsdesk_core::i18n::text("快速移动（同盘，不覆盖）"), "fast-move", true, ui.fast_move),
             entry(zsdesk_core::i18n::text("快速删除（确认后永久删除）"), "fast-delete", true, ui.fast_delete),
         ]),
@@ -360,6 +387,7 @@ fn preview_settings(ui: &ExplorerUi) -> MenuItemSpec {
             entry(zsdesk_core::i18n::text("内置预览（默认）"),"space-preview-builtin",true,ui.space_preview),
             entry(zsdesk_core::i18n::text("QuickLook（需单独安装并运行）"),"space-preview-quicklook",true,!ui.space_preview),
         ]),
+        entry(zsdesk_core::i18n::text("悬停显示文件信息"), "hover-info", true, ui.hover_info),
         entry(zsdesk_core::i18n::text("悬停预览文件"), "hover-preview", true, ui.hover_preview),
         submenu(zsdesk_core::i18n::text("Office 文档预览"), vec![
             entry(zsdesk_core::i18n::text("系统默认"), "preview-provider-system", true, ui.preview_provider == PreviewProviderPreference::System),
@@ -404,7 +432,7 @@ fn search_settings(ui: &ExplorerUi) -> MenuItemSpec {
 }
 
 /// Applies a recognized settings choice; the host then saves and relayouts.
-pub fn interface_requires_dialog(choice:&str)->bool{matches!(choice,"folder-filter"|"quick-access-remove"|"file-colors"|"local-keys"|"tab-color-selected"|"tab-color-inactive"|"search-everything-program"|"search-backend-everything"|"startup-folder"|"new-tab-folder")}
+pub fn interface_requires_dialog(choice:&str)->bool{matches!(choice,"closed-tab-custom"|"folder-filter"|"quick-access-remove"|"file-colors"|"local-keys"|"tab-color-selected"|"tab-color-inactive"|"search-everything-program"|"search-backend-everything"|"startup-folder"|"new-tab-folder")}
 
 /// Settings entries that run an action instead of toggling a preference.
 pub fn interface_action(choice:&str)->bool{
@@ -414,6 +442,11 @@ pub fn interface_action(choice:&str)->bool{
 }
 
 pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
+    if let Some(limit)=choice.strip_prefix("closed-tab-limit-") {
+        let Some(value)=limit.parse::<usize>().ok().filter(|n|(1..=100).contains(n)) else {return false;};
+        ui.closed_tab_limit=value;
+        return true;
+    }
     match choice {
         "command-bar-visible" => ui.command_bar.visible = !ui.command_bar.visible,
         // Built-in buttons only; user-defined commands are kept.
@@ -433,6 +466,7 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "language-zh"=>ui.language=zsdesk_core::i18n::LanguagePreference::Chinese,
         "language-en"=>ui.language=zsdesk_core::i18n::LanguagePreference::English,
         "explorer-tray" => ui.explorer_tray=!ui.explorer_tray,
+        "exit-on-last-window" => ui.exit_on_last_window = !ui.exit_on_last_window,
         "interface-bookmarks" => ui.show_bookmarks = !ui.show_bookmarks,
         "interface-text-100"=>ui.interface_text_percent=100,
         "interface-text-115"=>ui.interface_text_percent=115,
@@ -463,6 +497,14 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "navigation-spacing-compact" => ui.navigation_spacing = NavigationSpacing::Compact,
         "navigation-spacing-normal" => ui.navigation_spacing = NavigationSpacing::Normal,
         "navigation-spacing-relaxed" => ui.navigation_spacing = NavigationSpacing::Relaxed,
+        "file-spacing-system" => ui.file_list_spacing = FileListSpacing::System,
+        "file-spacing-compact" => ui.file_list_spacing = FileListSpacing::Compact,
+        "file-spacing-normal" => ui.file_list_spacing = FileListSpacing::Normal,
+        "file-spacing-relaxed" => ui.file_list_spacing = FileListSpacing::Relaxed,
+        "file-margin-0" => ui.file_area_margin = 0,
+        "file-margin-4" => ui.file_area_margin = 4,
+        "file-margin-8" => ui.file_area_margin = 8,
+        "file-margin-12" => ui.file_area_margin = 12,
         "navigation-style-system" => ui.navigation_style = NavigationStyle::System,
         "navigation-style-classic" => ui.navigation_style = NavigationStyle::Classic,
         "navigation-style-modern" => ui.navigation_style = NavigationStyle::Modern,
@@ -504,6 +546,7 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "folder-color-marks"=>ui.folder_color_marks=!ui.folder_color_marks,
         "thumbnail-folder-sizes"=>ui.thumbnail_folder_sizes=!ui.thumbnail_folder_sizes,
         "ctrl-click-folder-tab"=>ui.ctrl_click_folder_tab=!ui.ctrl_click_folder_tab,
+        "fast-copy"=>ui.fast_copy=!ui.fast_copy,
         "fast-move"=>ui.fast_move=!ui.fast_move,
         "fast-delete"=>ui.fast_delete=!ui.fast_delete,
         "side-tabs-width-reset"=>ui.side_tabs_width=210,
@@ -524,7 +567,14 @@ pub fn apply_interface_setting(ui: &mut ExplorerUi, choice: &str) -> bool {
         "search-native-idle-60"=>ui.search_idle_seconds=60,
         "search-native-idle-300"=>ui.search_idle_seconds=300,
         "search-native-idle-900"=>ui.search_idle_seconds=900,
-        "hover-preview" => ui.hover_preview = !ui.hover_preview,
+        "hover-preview" => {
+            ui.hover_preview = !ui.hover_preview;
+            if ui.hover_preview { ui.hover_info = false; }
+        }
+        "hover-info" => {
+            ui.hover_info = !ui.hover_info;
+            if ui.hover_info { ui.hover_preview = false; }
+        }
         "search-all-files" => { ui.search_all_files = true; ui.search_switch_scope = false; },
         "search-current-folder" => { ui.search_all_files = false; ui.search_switch_scope = false; },
         "search-switch-scope" => ui.search_switch_scope = true,
@@ -550,6 +600,8 @@ pub fn context_menu_settings_menu_for(options: &ContextMenuPreferences, _modern_
         modern,
         entry(zsdesk_core::i18n::text("Windows 10 经典风格"), "context-menu-original", true, original),
         entry(zsdesk_core::i18n::text("优先显示常用命令"), "context-menu-quick-first", true, options.quick_first),
+        item(zsdesk_core::i18n::text("自定义常用命令…"),"manage-quick-layout"),
+        item(zsdesk_core::i18n::text("管理此处的完整右键菜单…"),"manage-context-commands"),
         item(zsdesk_core::i18n::text("管理应用扩展…"),"manage-native-first-page"),
         MenuItemSpec::Separator,
         submenu(zsdesk_core::i18n::text("显示的命令"), vec![
@@ -627,6 +679,12 @@ pub fn app_menu_with_capabilities(state: AppMenuState, ui: &ExplorerUi, themed: 
         entry(zsdesk_core::i18n::text("默认打开文件夹、磁盘和此电脑"), "integration-default", true, state.integration == 2),
         entry(zsdesk_core::i18n::text("接管新出现的系统浏览窗口"), "integration-forward-unhandled", true, if state.integration==2{state.forward_unhandled_windows}else{ui.forward_while_running}),
         entry(zsdesk_core::i18n::text("接管文件选择窗口（多标签）"), "integration-file-dialog-takeover", true, ui.file_dialog_takeover),
+        entry(zsdesk_core::i18n::text("接管另存为窗口（多标签）"), "integration-save-dialog-takeover", true, ui.save_dialog_takeover),
+        submenu(zsdesk_core::i18n::text("Filee 格式转换"),vec![
+            entry(zsdesk_core::i18n::text("启用 Filee 转换（Ctrl+Shift+E）"),"filee-enabled",true,ui.filee_enabled),
+            entry(zsdesk_core::i18n::text("自动查找 Filee"),"filee-auto",true,ui.filee_executable.is_none()),
+            item(zsdesk_core::i18n::text("选择 Filee.exe…"),"filee-choose"),
+        ]),
         MenuItemSpec::Separator,
         item(zsdesk_core::i18n::text("开机启动与全局快捷键…"), "quick-search-settings"),
         item(zsdesk_core::i18n::text("快速搜索…"), "quick-search-open"),
@@ -686,12 +744,23 @@ pub fn apply_appearance(preferences: &mut AppearancePreferences, choice: &str) -
     true
 }
 
-/// Every open tab plus restore.
-pub fn tab_list_menu(titles: &[String], active: usize, can_restore: bool) -> MenuSpec {
+/// Closed entries arrive newest first. Keep the original tab ID, since two
+/// folders can have identical titles and the popup runs a nested message loop.
+pub fn tab_list_menu(titles: &[String], active: usize, closed: &[(u64, String)]) -> MenuSpec {
     let mut items: Vec<MenuItemSpec> = titles.iter().enumerate()
         .map(|(i, t)| entry(&t.replace('&', "&&"), &format!("tab-{i}"), true, i == active)).collect();
     items.push(MenuItemSpec::Separator);
-    items.push(entry(zsdesk_core::i18n::text("重新打开关闭的标签页\tCtrl+Shift+T"), "restore", can_restore, false));
+    let restore = zsdesk_core::i18n::text("重新打开关闭的标签页\tCtrl+Shift+T");
+    let (label, shortcut) = restore.split_once('\t').unwrap_or((restore, "Ctrl+Shift+T"));
+    items.push(if closed.is_empty() {
+        entry(restore, "restore", false, false)
+    } else {
+        submenu(label, closed.iter().enumerate().map(|(i, (id, name))| {
+            let mut title = name.replace(['\t', '\r', '\n'], " ").replace('&', "&&");
+            if i == 0 { title.push('\t'); title.push_str(shortcut); }
+            item(&title, &format!("restore-{id}"))
+        }).collect())
+    });
     menu(items)
 }
 
@@ -719,7 +788,7 @@ mod tests {
         };assert!(label=="简体中文"||!label.chars().any(|c|('\u{3400}'..='\u{9fff}').contains(&c)),"Untranslated menu: {label}");}}
         for spec in [view_menu(4,16,ShowState::default()),sort_menu(None,None),
             interface_settings_menu(&ExplorerUi::default()),more_menu(true,true),tab_menu(2,0,true,false)]{check(&spec);}
-        let spec=tab_list_menu(&["图片".into()],0,false);
+        let spec=tab_list_menu(&["图片".into()],0,&[]);
         assert!(matches!(&spec.items[0],MenuItemSpec::Command{label,..}if label=="图片"));
         assert_eq!(crate::chrome::CommandId::New.label(),Some("New"));
         assert_eq!(crate::chrome::CommandId::Cut.tooltip(),"Cut (Ctrl+X)");
@@ -758,8 +827,18 @@ mod tests {
     }
     #[test]
     fn tab_list_escapes_mnemonics() {
-        let spec = tab_list_menu(&["A&B".into()], 0, false);
+        let spec = tab_list_menu(&["A&B".into()], 0, &[]);
         match &spec.items[0] { MenuItemSpec::Command { label, .. } => assert_eq!(label, "A&&B"), _ => panic!() }
+        assert!(matches!(spec.items.last(),Some(MenuItemSpec::Command { enabled:false,.. })));
+    }
+
+    #[test]
+    fn restore_menu_keeps_order_ids_and_shortcut_on_the_latest_only() {
+        let spec = tab_list_menu(&["open".into()], 0, &[(27, "A&B".into()), (9, "A&B".into())]);
+        assert_eq!(nested_ids(&spec), ["tab-0", "restore-27", "restore-9"]);
+        let MenuItemSpec::Submenu { menu, .. } = spec.items.last().unwrap() else { panic!() };
+        assert!(matches!(&menu.items[0], MenuItemSpec::Command{label,..} if label=="A&&B\tCtrl+Shift+T"));
+        assert!(matches!(&menu.items[1], MenuItemSpec::Command{label,..} if label=="A&&B"));
     }
 
     fn nested_ids(spec: &MenuSpec) -> Vec<String> {
@@ -860,11 +939,38 @@ mod tests {
     }
 
     #[test]
+    fn file_list_layout_is_independent_of_tree_and_text_size() {
+        let mut ui = ExplorerUi::default();
+        let original = ui.clone();
+        let ids = nested_ids(&menu(vec![file_list_layout(&ui)]));
+        assert_eq!(ids.len(),8);
+        for id in ids {
+            assert!(apply_interface_setting(&mut ui, &id) && !interface_action(&id));
+        }
+        assert_eq!((ui.file_list_spacing,ui.file_area_margin),(FileListSpacing::Relaxed,12));
+        assert!(apply_interface_setting(&mut ui,"file-spacing-compact"));
+        assert_eq!(ui.file_list_spacing,FileListSpacing::Compact);
+        assert!(apply_interface_setting(&mut ui,"file-spacing-system"));
+        assert_eq!(ui.file_area_margin,12);
+        assert!(apply_interface_setting(&mut ui,"file-margin-0"));
+        assert!(!apply_interface_setting(&mut ui,"file-margin-255"));
+        assert_eq!(ui,original);
+    }
+    #[test]
     fn hover_preview_starts_disabled_and_does_not_change_space_preview() {
         let mut ui=ExplorerUi::default();
-        assert!(!ui.hover_preview);
+        assert!(!ui.hover_preview && !ui.hover_info);
+        let ids=nested_ids(&menu(vec![preview_settings(&ui)]));
+        assert!(ids.iter().any(|id|id=="hover-info") && ids.iter().any(|id|id=="hover-preview"));
         assert!(apply_interface_setting(&mut ui,"hover-preview"));
         assert!(ui.hover_preview && ui.space_preview);
+        assert!(apply_interface_setting(&mut ui,"hover-info"));
+        assert!(ui.hover_info && !ui.hover_preview && ui.space_preview);
+        assert!(apply_interface_setting(&mut ui,"hover-info"));
+        assert!(!ui.hover_info && !ui.hover_preview);
+        assert!(apply_interface_setting(&mut ui,"hover-info"));
+        assert!(apply_interface_setting(&mut ui,"hover-preview"));
+        assert!(ui.hover_preview && !ui.hover_info);
         assert!(apply_interface_setting(&mut ui,"hover-preview"));
         assert!(!ui.hover_preview && ui.space_preview);
     }
@@ -927,8 +1033,27 @@ mod tests {
     }
 
     #[test]
+    fn closed_tab_history_has_its_own_limit() {
+        let mut ui=ExplorerUi::default();
+        assert_eq!(ui.closed_tab_limit,10);
+        let commands=nested_ids(&interface_settings_menu(&ui));
+        assert!(commands.contains(&"closed-tab-limit-10".into()));
+        assert!(commands.contains(&"closed-tab-custom".into()));
+        assert!(apply_interface_setting(&mut ui,"closed-tab-limit-37"));
+        assert!(!apply_interface_setting(&mut ui,"closed-tab-limit-101"));
+        assert!(!apply_interface_setting(&mut ui,"closed-tab-limit-0"));
+        assert_eq!(ui.closed_tab_limit,37);
+        assert!(!ui.limit_folder_tabs);
+    }
+    #[test]
     fn folder_and_transfer_options_roundtrip_without_enabling_permanent_delete() {
         let mut ui=ExplorerUi::default();
+        assert!(nested_ids(&interface_settings_menu(&ui)).contains(&"fast-copy".to_owned()));
+        assert!(ui.fast_copy);
+        assert!(apply_interface_setting(&mut ui, "fast-copy"));
+        assert!(!ui.fast_copy && !ui.fast_move && !ui.fast_delete);
+        assert!(apply_interface_setting(&mut ui, "fast-copy"));
+        assert!(ui.fast_copy);
         assert!(ui.auto_name_width && ui.reuse_folder_tabs && !ui.limit_folder_tabs && !ui.fast_move && !ui.fast_delete);
         for command in ["auto-name-width","reuse-folder-tabs","limit-folder-tabs","fast-move","fast-delete"]{
             assert!(apply_interface_setting(&mut ui,command));
@@ -945,6 +1070,19 @@ mod tests {
         assert!(apply_interface_setting(&mut ui, "open-folders-new-tab"));
         assert!(ui.open_folders_in_new_tab);
         assert!(apply_interface_setting(&mut ui, "open-folders-new-tab"));
+        assert_eq!(ui, original);
+    }
+
+    #[test]
+    fn exit_after_last_window_is_opt_in_and_keeps_integration_preferences() {
+        let mut ui = ExplorerUi { explorer_tray: true, file_dialog_takeover: true, ..Default::default() };
+        let original = ui.clone();
+        let id = "exit-on-last-window";
+        assert!(!ui.exit_on_last_window);
+        assert!(nested_ids(&menu(vec![layout_settings(&ui)])).iter().any(|x| x == id));
+        assert!(apply_interface_setting(&mut ui, id));
+        assert!(ui.exit_on_last_window && ui.explorer_tray && ui.file_dialog_takeover);
+        assert!(apply_interface_setting(&mut ui, id));
         assert_eq!(ui, original);
     }
 
@@ -1021,7 +1159,7 @@ mod tests {
         let options = ContextMenuPreferences { mode: ContextMenuMode::Original, ..Default::default() };
         for id in nested_ids(&context_menu_settings_menu(&options)) {
             // These commands open management dialogs in the application window.
-            if matches!(id.as_str(), "manage-context-commands" | "manage-native-first-page") { continue; }
+            if matches!(id.as_str(), "manage-context-commands" | "manage-native-first-page" | "manage-quick-layout") { continue; }
             assert!(apply_context_menu_setting(&mut options.clone(), &id), "unhandled context setting {id}");
         }
         assert!(options.show_wps);
@@ -1052,6 +1190,8 @@ mod tests {
         let spec = context_menu_settings_menu(&options);
         let available = nested_ids(&spec);
         assert!(available.contains(&"context-action-delete".into()));
+        assert!(available.contains(&"manage-context-commands".into()));
+        assert!(available.contains(&"manage-quick-layout".into()));
         assert!(apply_context_menu_setting(&mut options, "context-action-delete"));
         assert!(!options.show_delete);
         assert_eq!(options.mode, ContextMenuMode::Windows11);
