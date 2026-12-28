@@ -21,7 +21,7 @@ use crate::api::{
     UiWidget, UiWindow, UiWindowCloseCallback, UiWindowKeyCallback, UiWindowMouseButtonCallback,
     UiWindowResizeCallback,
 };
-use crate::loader::CoreUi;
+pub use crate::loader::CoreUi;
 
 /// 页面句柄（非 0）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

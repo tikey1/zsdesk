@@ -211,7 +211,7 @@ mod tests {
         assert_eq!(model.visible_nodes().len(), 4);
         assert!(model.toggle_expand("this_pc"));
         assert_eq!(model.visible_nodes().len(), 6);
-        assert_eq!(model.hit_test(26.0).map(|n| n.id.as_str()), Some("drive_c"));
+        assert_eq!(model.hit_test(52.0).map(|n| n.id.as_str()), Some("drive_c"));
         assert!(model.toggle_expand("this_pc"));
         assert_eq!(model.visible_nodes().len(), 4);
     }
