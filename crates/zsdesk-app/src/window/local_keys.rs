@@ -36,18 +36,8 @@ pub(crate) fn help_with_bindings(body: &str, overrides: &BTreeMap<u16, String>) 
     let overrides: BTreeMap<_,_> = overrides.iter().map(|(&id,key)| {
         (id, if key.is_empty() {zsdesk_core::i18n::text("未绑定").to_string()} else {key.clone()})
     }).collect();
-    let mut file_window = true;
     body.lines()
         .map(|line| {
-            if line == "桌面格子"
-                || line == "Desktop fences"
-                || line == zsdesk_core::i18n::text("桌面格子")
-            {
-                file_window = false;
-            }
-            if !file_window {
-                return line.to_owned();
-            }
             line.split('　')
                 .map(|entry| {
                     if let Some(rest) = entry.strip_prefix("Ctrl+Tab / Ctrl+Shift+Tab ") {
@@ -385,16 +375,15 @@ pub(super) fn dispatch(slot: &Slot, owner: HWND, msg: &MSG, mods: keyboard::Modi
 mod tests {
     use super::*;
     #[test]
-    fn file_shortcut_help_follows_custom_keys_without_changing_fence_keys() {
+    fn file_shortcut_help_follows_custom_keys() {
         let overrides = [(RENAME, "Ctrl+F7".to_owned()), (2002, "Ctrl+F8".to_owned())]
             .into_iter()
             .collect();
         let help = help_with_bindings(
-            "文件管理器\nF2 重命名　Ctrl+W / Ctrl+F4 关闭标签\n桌面格子\nF2 重命名",
+            "文件管理器\nF2 重命名　Ctrl+W / Ctrl+F4 关闭标签",
             &overrides,
         );
         assert!(help.contains("Ctrl+F7 重命名") && help.contains("Ctrl+F8 关闭标签"));
-        assert!(help.ends_with("桌面格子\nF2 重命名"));
         assert!(!help.contains("Ctrl+F4"));
     }
     #[test]
@@ -424,8 +413,8 @@ mod tests {
         assert_eq!(plan.next[&2190], "Ctrl+D");
         assert_eq!(plan.next[&2010], "Del");
         assert!(!plan.next.contains_key(&2191));
-        let help = help_with_bindings("Ctrl+D 收藏　Del 删除　Shift+Del 永久删除\n桌面格子\nDel 删除", &plan.next);
-        assert_eq!(help, "Del 收藏　Ctrl+D 删除　Shift+Del 永久删除\n桌面格子\nDel 删除");
+        let help = help_with_bindings("Ctrl+D 收藏　Del 删除　Shift+Del 永久删除", &plan.next);
+        assert_eq!(help, "Del 收藏　Ctrl+D 删除　Shift+Del 永久删除");
         let mut stale = initial.clone();
         stale.insert(2115, "Ctrl+Alt+C".into());
         assert!(apply_if_current(&mut stale, &initial, plan.next.clone()).is_err());
