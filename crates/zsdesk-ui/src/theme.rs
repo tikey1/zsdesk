@@ -5,6 +5,9 @@
 
 pub use zsui::{Color, ColorRole, ZsIcon};
 
+/// M1-9：core-ui 通道的品牌色来源与 `:root` 注入自检（`ui_theme_set_accent_hex` 口径）。
+pub use crate::coreui::accent as coreui_accent;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode { Light, Dark }
 

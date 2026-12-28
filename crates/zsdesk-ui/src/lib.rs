@@ -2,5 +2,6 @@
 //! Fluent theme tokens (ZSUI semantic roles and icons) and menu definitions.
 #![forbid(unsafe_code)]
 pub mod chrome;
+pub mod coreui;
 pub mod menus;
 pub mod theme;

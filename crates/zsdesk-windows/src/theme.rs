@@ -137,6 +137,41 @@ pub fn system_accent(dark: bool) -> Option<[u8; 3]> {
     accent_shade(&palette[..(size as usize).min(palette.len())], dark)
 }
 
+/// D14：把 `HKCU\...\Explorer\AccentColor` 的 `AccentColor` DWORD（BGR 序）转成 `#RRGGBB`。
+/// 高 8 位是不透明度，忽略；低 24 位按 B、G、R 排列。
+pub fn bgr_dword_to_hex(value: u32) -> String {
+    let b = (value & 0xFF) as u8;
+    let g = ((value >> 8) & 0xFF) as u8;
+    let r = ((value >> 16) & 0xFF) as u8;
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// D14：系统强调色原始值（WinUI「个性化 → 颜色」），BGR 序 DWORD → `#RRGGBB`。
+/// 供 core-ui 的 `ui_theme_set_accent_hex()` 使用；读不到时回退 `themes.json` 的 `--app-accent`。
+pub fn accent_color_hex() -> Option<String> {
+    if high_contrast() { return None; }
+    let mut value = 0u32;
+    let mut size = 4u32;
+    let ok = unsafe { RegGetValueW(
+        HKEY_CURRENT_USER,
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\AccentColor"),
+        w!("AccentColor"),
+        RRF_RT_REG_DWORD,
+        None,
+        Some((&mut value as *mut u32).cast()),
+        Some(&mut size),
+    ) }.is_ok();
+    ok.then(|| bgr_dword_to_hex(value))
+}
+
+#[cfg(test)]
+#[test]
+fn accent_bgr_dword_converts_to_rgb_hex() {
+    // 0xFFEB6030 → B=0x30, G=0x60, R=0xEB → #EB6030
+    assert_eq!(bgr_dword_to_hex(0xFFEB6030), "#EB6030");
+    assert_eq!(bgr_dword_to_hex(0x00FFFFFF), "#FFFFFF");
+}
+
 /// `AccentPalette` holds eight RGBA entries: Light3, Light2, Light1, Accent, Dark1, Dark2, Dark3, …
 fn accent_shade(palette: &[u8], dark: bool) -> Option<[u8; 3]> {
     if palette.len() < 32 { return None; }

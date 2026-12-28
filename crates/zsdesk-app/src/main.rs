@@ -64,6 +64,14 @@ fn main() {
         }
     }
     language::initialize_environment();
+    // M1 开关化 core-ui 通道：仅显式 --core-ui 时启用，默认 Win32/ZSUI 路径不变。
+    if std::env::args_os().any(|arg| arg == "--core-ui") {
+        let dark = zsdesk_windows::theme::system_dark_mode();
+        match zsdesk_ui::coreui::host::run(dark) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => { eprintln!("{error:#}"); std::process::exit(1); }
+        }
+    }
     if let Some(result)=update_shutdown::run_if_requested(){if let Err(error)=result{eprintln!("{error:#}");std::process::exit(1);}return;}
     if let Some(result)=zsdesk_windows::shell::icons::maybe_handle_icon_worker(&std::env::args_os().skip(1).collect::<Vec<_>>()){
         if let Err(error)=result{eprintln!("{error}");std::process::exit(1);}return;

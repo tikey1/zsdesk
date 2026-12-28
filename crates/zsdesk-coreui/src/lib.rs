@@ -51,6 +51,8 @@
 pub mod api;
 #[path = "lib/loader.rs"]
 pub mod loader;
+#[path = "lib/safe.rs"]
+pub mod safe;
 #[path = "lib/theme.rs"]
 pub mod theme;
 #[path = "lib/ui_thread.rs"]

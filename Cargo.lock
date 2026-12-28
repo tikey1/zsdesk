@@ -1200,7 +1200,10 @@ dependencies = [
 name = "zsdesk-ui"
 version = "0.5.6"
 dependencies = [
+ "serde",
+ "serde_json",
  "zsdesk-core",
+ "zsdesk-coreui",
  "zsdesk-windows",
  "zsui",
 ]
