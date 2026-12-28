@@ -278,7 +278,7 @@ impl State {
         };
         set(self.status, tip);
         if self.overview() {
-            set(self.start, "选盘清理");
+            set(self.start, tr("选盘清理"));
         }
         self.toggle();
         // The list has an initial size of 10x10 when its parent page is

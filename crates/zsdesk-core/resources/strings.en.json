@@ -1754,5 +1754,6 @@
   ".NET 中间构建文件": ".NET intermediate build files",
   "CMake 构建缓存": "CMake build cache",
   "此页只统计占用。要勾选并清理文件，请点下方的“选盘清理”。": "Storage overview. To select and clean files, click \"Select drive to clean\" below.",
-  "JetBrains 旧版本缓存": "JetBrains old-version caches"
+  "JetBrains 旧版本缓存": "JetBrains old-version caches",
+  "选盘清理": "Select drive to clean"
 }
