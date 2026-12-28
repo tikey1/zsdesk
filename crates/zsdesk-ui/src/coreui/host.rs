@@ -58,14 +58,17 @@ fn draw_nav(state: &NavDrawState, core: &CoreUi, ctx: UiDrawCtx, rect: UiRect) {
 }
 
 /// core-ui 宿主实例；持有页面、32 句柄与自绘回调状态。
+///
+/// 不变式：`core` 必须在 `attach_draw` 注册后保持堆地址稳定；
+/// `draw_handles` 必须先于 `core` drop（避免 DLL 卸载后仍有回调状态）。
 #[derive(Debug)]
 pub struct CoreUiHost {
-    pub core: CoreUi,
+    draw_handles: Vec<CallbackHandle>,
     pub context: PageContext,
     pub list: FileListModel,
     pub nav: NavTreeModel,
     pub accent: String,
-    draw_handles: Vec<CallbackHandle>,
+    pub core: Box<CoreUi>,
 }
 
 impl CoreUiHost {
@@ -78,7 +81,7 @@ impl CoreUiHost {
         let preview_source = std::fs::read_to_string(&preview_path).map_err(|_| HostError::Asset(preview_path.clone()))?;
         let themes_json = std::fs::read_to_string(&themes_path).map_err(|_| HostError::Asset(themes_path.clone()))?;
 
-        let core = CoreUi::load_default().map_err(|e| HostError::Load(e.to_string()))?;
+        let core = Box::new(CoreUi::load_default().map_err(|e| HostError::Load(e.to_string()))?);
         let mode = if dark { Mode::Dark } else { Mode::Light };
         let ui_mode = if dark { UiThemeMode::Dark } else { UiThemeMode::Light };
         if !core.init_theme(ui_mode) {
