@@ -5,8 +5,11 @@
 > **Fork 说明**：本仓库是 [`qiu7824/zsdesk`](https://github.com/qiu7824/zsdesk) 的 fork（已同步至 v0.5.8），
 > 目标为把 UI 从 ZSUI 迁移到 [`ghboke/core-ui`](https://github.com/ghboke/core-ui)、将图片预览与
 > GuoheView强关联，并采用 Windows 10 / WinUI 3 / Fluent 风格；
-> 仅构建 x86-64、仅保留文件管理器。当前构建仍包含 ZSUI（MPL-2.0）依赖，
-> 全量业务功能（M1）尚未装配，详见 [README-FORK.md](README-FORK.md)。
+> 仅构建 x86-64、仅保留文件管理器（桌面格子功能已物理删除）。Core UI 通道的业务装配
+> （`--core-ui` 开关、32 句柄重建协议、D14 系统强调色注入、页面/文件列表/导航树/Shell 桥）
+> 已完成，`--app-*` 观感令牌扩展见 [README-FORK.md](README-FORK.md) 的「观感补强」小节。
+> 当前构建仍包含 ZSUI（MPL-2.0）依赖（M3 替换未完成）；本轮 CI 尚未运行，
+> 编译/测试/打包结论以 CI job/step conclusion 为准，详见 [README-FORK.md](README-FORK.md)。
 
 Windows 原生多标签文件管理器，使用 Rust、Win32/COM、Direct2D 和 DirectWrite。
 把项目目录收进同一个窗口，用双栏整理素材，用空格预览文件。文件列表沿用 Windows Shell，保留系统缩略图、拖放和右键扩展。
@@ -196,6 +199,6 @@ cargo build --release --locked -p zsdesk-app --no-default-features --features ne
 `Copyright (c) 2026 ZSDesk contributors`）。UI 层正从上游的 ZSUI（MPL-2.0）迁移到
 [`ghboke/core-ui`](https://github.com/ghboke/core-ui)（MIT，Copyright (c) 2026 Core UI contributors）；
 当前构建仍包含 ZSUI，因此其 MPL-2.0 义务对分发产物生效。MinHook 使用 BSD-2-Clause。
-完整第三方署名（含两上游代码引用、ZSUI、Explorer Column View、rust-pinyin 等；Everything 仅作可选后端、未随包分发）见
+完整第三方署名（含两上游代码引用、ZSUI、Explorer Column View、rust-pinyin 等；fluent-rust 仅作纯算法与工程纪律参照、零代码复制；Everything 仅作可选后端、未随包分发）见
 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) 与
 [packaging/licenses/NOTICE.txt](packaging/licenses/NOTICE.txt)。

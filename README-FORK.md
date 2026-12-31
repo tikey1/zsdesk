@@ -3,18 +3,24 @@
 这是 [`qiu7824/zsdesk`](https://github.com/qiu7824/zsdesk) 的 fork（建 fork 时基于 v0.3.11，
 2026-11-15 同步上游 v0.3.12 `cb465e8`，2026-11-30 同步上游 v0.4.5 `9fbb767`，
 2026-12-07 同步上游 **v0.4.6** `df610ab`，2026-12-12 同步上游 **v0.4.7** `498a75f`，
-2026-12-21 同步上游 **v0.5.1** `4b63704`），
+2026-12-21 同步上游 **v0.5.1** `4b63704`，2026-12-31 同步上游 **v0.5.8** `5f5ecbe`），
 用于把 UI 从 ZSUI 迁移到 Core UI、把图片预览与 GuoheView 强关联，并采用
 Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能，桌面格子（desktop fences）
 相关代码已按用户要求移除**（2026-11-30）。
 
-> **最新状态（2026-12-22，v0.5.1 同步，CI #34 全绿）**：同步上游 `4b63704`（v0.5.1，历次最大同步：145 文件 / +24,492-1,092，跨 v0.4.8–v0.5.1 四版本）。用户拍板三项：① 一次合并 + 彻底清理；② 纳入空间清理子系统并修复；③ 版本升 0.5.1。合并后 20 处内容冲突 + 5 个 modify/delete 已裁决，桌面引用重接 `folder_services`。**fork 三条契约保持**：桌面格子物理删除、Everything 不强制集成、动态 CRT（`/MD`，禁 `target-feature=+crt-static`，Gate S7 / REDIST 不变）；唯一 edition `full` features 仍为 `network`，版本升 0.5.1。`crates/zsdesk-coreui` 的 workspace member 与 lock 中 `zsdesk-coreui 0.1.0` 保持不动；Cargo.lock 整取上游并回填 coreui 块，`packaging/zsui-revision.txt` 更新为上游 `9631f077`。**CI #34**（run `50941630887`，commit `cbe2533`）三 job 逐 step 全 `success`、4 artifact 齐全，`ZSDesk-full-x64` 6,096,748 B ≈ 5.81 MiB；CI #33 的 `space_audit` 双测试失败由 `cbe2533` 的 TEMP/TMP fixture 隔离修复确认关闭。合并防复发清单见 `PROJECT_STATE.md`「上游合并防复发清单（M0–M5）」。
+> **最新状态（2026-12-31，v0.5.8 同步 + T04 观感补强，本地提交，CI 待运行）**：以 fork 为基线按「允许清单 + 显式 prune」合并上游 `qiu7824/zsdesk` `5f5ecbe`（v0.5.7 `450d9af` → v0.5.8 `1cc3375`/`5f5ecbe`，3 提交 / 233 文件差异），合并提交 `668102b`（双亲 `da2d76d` + `5f5ecbe`，97 文件 / +9,689-978）。可移植功能：大文件快速复制（fast_copy）、后台压缩（context_menu_zip / archive）、目录改名与空白返回、新 crate `zsdesk-search`、WebDAV 应用密码记忆、文件夹标记与标签拖出、selection_scroll / list_spacing 等；**36 个桌面字符串键与全部桌面代码拒绝进入**，架构复核发现的 `compact-full.nsi` 桌面恢复命令与 `exit_desktop_on_last_window` 残留已在 `8b8d447` 清除。版本随上游升 **0.5.8**（workspace / Cargo.lock / `zsdesk.rc`），core-ui pin `1840d689`、zsui pin `9631f077` 与 lock 中 `zsdesk-coreui 0.1.0` 块零漂移。英文目录 1787 键 missing=0，7 个静态门禁本地全 PASS；**本轮 CI 尚未运行，编译 / 单测 / 打包结论以 CI job/step conclusion 为准**。合并计划与门禁原始输出见 `docs/21-UPSTREAM-0.5.8-MERGE-PLAN.md`。
 >
-> **历史状态（2026-12-12，v0.4.7 同步，CI #32 全绿）**：同步上游 `498a75f`（v0.4.7，8 提交 / 62 文件 / +2,594-850）。
-> **用户拍板两项**：① `try_open_program` 采用**纯本地移植**（`ShellExecuteW`，不依赖已删除的桌面 Shell 视图）；② 版本号同步升 **0.4.7**。
-> **fork 三条契约保持**：桌面格子代码物理删除、Everything 不强制集成、动态 CRT（`/MD`，禁 `target-feature=+crt-static`，Gate S7 / REDIST 不变）。
-> 文件夹侧改动全量保留（explorer 转发、快捷方式解析、270 对话框与书签导入等）；`crates/zsdesk-coreui` 的 workspace member 与 lock 中 `zsdesk-coreui 0.1.0` 保持不动。
-> CI #31 的 E0308 由 `35f45c4` 修复，CI #32 全绿。
+> **M1 Core UI 业务装配已完成**：`--core-ui` 开关化通道（默认 Win32/ZSUI 路径不动）、D14 系统强调色注入（`ui_theme_set_mode → ui_theme_set_accent_hex → 注入 :root → load_page`）、页面 / 文件列表 / 导航树 / Shell 桥与 32 句柄（main 26 + preview 6）重建协议均已装配；观感补强（T04）见下文「观感补强」小节。
+>
+> **已知限制（如实披露）**：
+> ① 真机渲染 / 32 句柄 / U05~U12 探针**仍未验收** —— `docs/13-UIX-FIRST-RENDER-CHECKLIST.md` 清单尚未在真机执行；
+> ② **本轮 CI 尚未运行**（本机 `cargo_run=false`，缺 MSVC link.exe / Windows SDK）：编译、`cargo test --workspace --release --locked` 与打包结论以本轮 CI job/step conclusion 为准，静态门禁通过不等于编译/测试通过；
+> ③ ZSUI（MPL-2.0）仍是活跃 path 依赖（M3 替换未完成），其许可义务对分发产物继续生效；
+> ④ D13 无障碍（高对比度 / UIA）与窗口级材质（Mica/Acrylic）维持降级结论，不宣传；
+> ⑤ 目前只有 Actions artifact（默认 90 天过期），**尚无 Release 永久分发**；
+>    Inno Setup 安装包（`packaging/windows/zsdesk.iss`）也未接进 CI 编译。
+>
+> **历史状态（2026-12-12 / 2026-12-21，v0.4.7 / v0.5.1 同步，CI #32 / #34 全绿）**：v0.4.7 纯本地移植 `try_open_program`（`ShellExecuteW`）并升 0.4.7；v0.5.1 为历次最大同步（145 文件 / +24,492-1,092），纳入空间清理子系统并修复，版本升 0.5.1，`packaging/zsui-revision.txt` 更新为上游 `9631f077`。三次同步均保持 fork 三条契约（桌面格子物理删除、Everything 不强制集成、动态 CRT），详见 `PROJECT_STATE.md`。
 >
 > **历史状态（2026-12-07，v0.4.6 同步，CI #30 全绿）**：同步上游 v0.4.6（18 提交 / 85 文件），
 > **按用户拍板保留动态 CRT**（拒上游 `+crt-static`，保 Gate S7 与便携包 REDIST）、
@@ -45,16 +51,15 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 > `crates/zsdesk-coreui/`、`.uix` 资产与全部机械门禁。合并前的全绿基线 `9a3628b`
 > 由本地 tag / 备份分支 `pre-upstream-0.3.12` 固化；远端 `origin/main` 现为 `aa44acc`。
 >
-> **已知限制（如实披露）**：
-> ① Rust 侧目前是 FFI 绑定层 + 冒烟探针，**全量业务功能（M1）尚未装配**；
->    ZIP 里的 exe 跑通的是构建链路，不是功能完整的成品。
-> ② 界面**未在真机渲染验收** —— `docs/13-UIX-FIRST-RENDER-CHECKLIST.md` 清单尚未执行；
->    32 个句柄是否全部取到、`:root` 注入是否被 core-ui 先定义者吃掉，仍需人工核对。
-> ③ 目前只有 Actions artifact（默认 90 天过期），**尚无 Release 永久分发**；
->    Inno Setup 安装包（`packaging/windows/zsdesk.iss`）也未接进 CI 编译。
->
 > 完整现状、冲突清单与分阶段计划见 [`docs/10-FORK-ROADMAP-COREUI.md`](docs/10-FORK-ROADMAP-COREUI.md)；
 > 剩余工作快照见 `docs/15-REMAINING-WORK.md`。
+
+## 观感补强（T04，2026-12-31）
+
+- **令牌扩展**：`assets/themes.json` 的 `--app-*` 令牌扩至 light/dark 各 36 个（焦点环、hover/pressed 边框、divider-strong、elevation/shadow、卡片层次、语义状态色、disabled 色阶），键集对称，`--app-accent` 仍不进 `:root`（D14 回退源值口径不变）。
+- **消费点**：`main.uix` / `preview.uix` 在 core-ui 受支持 CSS 子集内消费新令牌；`crates/zsdesk-ui/src/coreui/theme.rs` 以纯函数实现色彩派生（`mix` / `on_accent` / `custom_pal` / `button_colors` / `accent_steps`）与约 1 秒 TTL 的系统动画偏好缓存；动效规范 83/167/250 ms + `fast_out_slow_in` 仅作 Rust 自绘口径，不伪造 CSS 动画。
+- **D13 边界不变**：不启用窗口级 Mica/Acrylic，Core UI 路径零 DWM 材质 API（`DWMWA_SYSTEMBACKDROP_TYPE` 等），`vendor/rust-glass`（GPU 框架，非 Mica 实现）未引入。
+- **借鉴来源**：`SnakyWarrior/fluent-rust`（MIT OR Apache-2.0）——只借鉴纯算法模式与工程纪律（E10~E14，见 [docs/16-ENGINEERING-DISCIPLINE.md](docs/16-ENGINEERING-DISCIPLINE.md)），零代码复制、零新增依赖；署名见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。
 
 ## 目录增补（相对上游）
 
@@ -73,8 +78,8 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 ## 上游基线
 
 - 建 fork 时的上游基线：`6aec0c2 Release ZSDesk 0.3.11 fixes`
-- **最新同步的上游 HEAD**：`4b63704`（v0.5.1，6 提交 / 145 文件，2026-12-21 以 `--no-ff` merge 合入为 `bf4c358`；CI #34 全绿）
-- 历史同步节点：`cb465e862b`（v0.3.12，2 提交 / 108 文件，2026-11-15 合入）；**merge commit `aa44acc`** 的第一父 `9a3628b` 提供远端回滚锚点
+- **最新同步的上游 HEAD**：`5f5ecbe`（v0.5.8，3 提交 / 233 文件差异，2026-12-31 以「允许清单 + 显式 prune」合并合入为 `668102b`；集成分支 `integrate/upstream-0.5.8`，本轮 CI 待运行）
+- 历史同步节点：`4b63704`（v0.5.1，145 文件，2026-12-21 以 `--no-ff` merge 合入为 `bf4c358`，CI #34 全绿）；`cb465e862b`（v0.3.12，2 提交 / 108 文件，2026-11-15 合入）；**merge commit `aa44acc`** 的第一父 `9a3628b` 提供远端回滚锚点
 - 合并前全绿锚点：本地 tag / 备份分支 `pre-upstream-0.3.12` = `9a3628b`（第 15 / 16 次 CI 全绿）；合并用 merge 而非 rebase，以保留 `docs/12` 的 `6ea629f` 等历史引用可解析
 - 语言：Rust 为主，少量 C++ / C / PowerShell / C#
 - 许可：MIT，`Copyright (c) 2026 ZSDesk contributors`；上游 `LICENSE` 与 `THIRD-PARTY-NOTICES.txt` 原样保留

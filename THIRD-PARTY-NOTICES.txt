@@ -20,32 +20,38 @@ The upstream qiu7824/zsdesk originally bundled its UI layer "ZSUI" under the
 Mozilla Public License 2.0. This fork's design intent is to REPLACE ZSUI with
 ghboke/core-ui (MIT). ZSUI is still an ACTIVE build/runtime dependency of this
 fork: it is referenced as a path dependency (e.g. ../../../zsui) from
-crates/zsdesk-app/Cargo.toml and crates/zsdesk-ui/Cargo.toml, pinned in
-Cargo.lock as zsui 0.3.0-alpha.2, and its types are still imported by
-crates/zsdesk-ui. (The zsui source directory is not vendored into this tree, but
-the dependency is live.) Therefore the MPL-2.0 obligation for those ZSUI files
-applies to the distributed product TODAY, and the notice
-(packaging/licenses/ZSUI-MPL-2.0.txt) remains in force. This fork becomes pure
-MIT only after the zsui dependency is removed from Cargo.toml and the source
-imports (crates/zsdesk-ui) — not merely by replacing the UI in crates/zsdesk-coreui.
+crates/zsdesk-app/Cargo.toml and crates/zsdesk-ui/Cargo.toml, pinned at
+revision 9631f077c83d8e4d7de2edefeeb16b4cc2afdbbf
+(packaging/zsui-revision.txt) and in Cargo.lock as zsui 0.3.0-alpha.2, and its
+types are still imported by crates/zsdesk-ui. (The zsui source directory is not
+vendored into this tree, but the dependency is live.) Therefore the MPL-2.0
+obligation for those ZSUI files applies to the distributed product TODAY, and
+the notice (packaging/licenses/ZSUI-MPL-2.0.txt) remains in force. This fork
+becomes pure MIT only after the zsui dependency is removed from Cargo.toml and
+the source imports (crates/zsdesk-ui) — not merely by replacing the UI in
+crates/zsdesk-coreui.
 
 ==============================================================================
 1. Upstream: qiu7824/zsdesk  —  MIT License
 ==============================================================================
-Project    : ZSDesk — Native Windows tabbed file manager and desktop fences.
+Project    : ZSDesk — Native Windows tabbed file manager.
 Repository : https://github.com/qiu7824/zsdesk
-Base version used: v0.3.12
+Base version used: v0.5.8
 License    : MIT License
 Copyright  : Copyright (c) 2026 ZSDesk contributors
 
 Code reused from this upstream (modified as needed for this fork):
   - The Rust workspace and crate layout:
         zsdesk-core, zsdesk-platform, zsdesk-app, zsdesk-ui,
-        zsdesk-windows, zsdesk-coreui
+        zsdesk-windows, zsdesk-search, zsdesk-coreui
   - File-management, integrated search, preview hosting, context-menu hosting,
-    desktop fences, and system-integration application logic.
+    large-file fast copy, background archive creation, folder rename /
+    blank-release navigation, WebDAV credential memory, and
+    system-integration application logic.
+    (The upstream "desktop fences" feature was NOT reused: it has been
+    physically removed from this fork since 2026-11-30 and remains removed.)
   - Build, test and packaging scripts (scripts/, packaging/, .github/workflows).
-  - The third-party attributions carried over and listed in section 3.
+  - The third-party attributions carried over and listed in section 4.
 
   MIT License
   Copyright (c) 2026 ZSDesk contributors
@@ -80,7 +86,9 @@ Code reused from this upstream (the UI layer of this fork):
   - The C ABI contract (UI_CORE_API.md) consumed by crates/zsdesk-coreui.
   - The .uix single-file-component model and its renderer.
   - The prebuilt Core UI runtime (core-ui.dll) integrated via crates/zsdesk-coreui.
-  - Corresponding source revision:
+  - Corresponding source revision (pinned in packaging/core-ui-revision.txt;
+    CI builds core-ui.dll from exactly this revision and ships it with the
+    package):
     https://github.com/ghboke/core-ui/tree/1840d689b51a32d392dbf06b8d594aef96696a80
 
   MIT License
@@ -105,7 +113,39 @@ Code reused from this upstream (the UI layer of this fork):
   SOFTWARE.
 
 ==============================================================================
-3. Other third-party components (carried from upstream / added by this fork)
+3. Design reference: SnakyWarrior/fluent-rust  —  MIT OR Apache-2.0
+==============================================================================
+Project    : fluent-rust — WinUI 11 / Fluent design system implementation in Rust.
+Repository : https://github.com/SnakyWarrior/fluent-rust
+License    : MIT OR Apache-2.0 (dual-licensed upstream)
+
+Use in this fork: DESIGN PATTERNS AND ENGINEERING DISCIPLINE ONLY.
+No code was copied, translated or vendored from fluent-rust. The fork
+re-implemented equivalent pure algorithms from scratch (see
+crates/zsdesk-ui/src/coreui/theme.rs and docs/16-ENGINEERING-DISCIPLINE.md,
+disciplines E10-E14), and no fluent-rust crate is a build dependency.
+Borrowed patterns and data points:
+  - palette role derivation (custom_pal / mix / on_accent) and the 7-role
+    structure (bg / line / hover / active / accent / text / dim);
+  - explicit button state colors (hover / held / disabled) and WCAG-based
+    foreground selection on accent surfaces;
+  - fixed opacity-mixing steps (SEE_THROUGH values mapped to opaque color
+    steps; no transparent windows are enabled);
+  - motion durations 83 / 167 / 250 ms and the fast_out_slow_in easing curve,
+    used as Rust self-drawing guidance only (no fake CSS animations);
+  - ~1-second cached SystemParametersInfo(SPI_GETCLIENTAREAANIMATION) probe
+    with explicit invalidation;
+  - engineering discipline from common/AGENTS.md and docs/agents/gotchas.md
+    (same-file pure-function tests, cache invalidation, DPI awareness,
+    text/icon vs. state color separation, docs-benchmark sync).
+
+Copyright (c) SnakyWarrior and fluent-rust contributors
+Dual license: MIT License and Apache License 2.0 (both applied upstream;
+this fork copies no code, so no license text is reproduced here — see the
+upstream repository for the full license texts).
+
+==============================================================================
+4. Other third-party components (carried from upstream / added by this fork)
 ==============================================================================
 
 Private context-menu interface declarations were adapted from Explorer Column
