@@ -188,33 +188,29 @@ pub struct AppearanceTokens {
 }
 
 impl AppearanceTokens {
-    /// 解析 `themes.json`；令牌缺失或非法时返回 `None`，调用方保留原配色。
+    /// 解析 `themes.json`；基础表走 [`parse_theme_table`] 共享入口（accent 回退链
+    /// `--app-accent` → `--app-focus-ring` → `#0067C0`），失败时返回 `None`，
+    /// 调用方静默保留原配色。
     pub fn from_themes(themes_json: &str, mode: Mode) -> Option<Self> {
-        use crate::coreui::accent::{fallback_accent, theme_vars};
-        use crate::coreui::theme::{button_colors, custom_pal, parse_hex};
+        use crate::coreui::accent::theme_vars;
+        use crate::coreui::theme::{button_colors, parse_hex, parse_theme_table};
 
         let rgb = |c: [u8; 3]| Color::rgb(c[0], c[1], c[2]);
         let vars = theme_vars(themes_json, mode).ok()?;
+        let table = parse_theme_table(themes_json, mode).ok()?;
+        let derived = table.derived;
         let get = |key: &str| -> Option<[u8; 3]> {
             vars.iter()
                 .find(|(k, _)| *k == key)
                 .and_then(|(_, v)| parse_hex(v))
         };
-        let bg = get("--app-bg")?;
-        let text = get("--app-text")?;
-        let derived = custom_pal(bg, text);
-        // `--app-accent` 是 D14 回退源值，仅用于 Rust 侧派生前景与状态色。
-        let accent = fallback_accent(themes_json, mode)
-            .as_deref()
-            .and_then(parse_hex)
-            .unwrap_or_else(|| get("--app-focus-ring").unwrap_or([0x00, 0x67, 0xC0]));
         let disabled_bg = get("--app-disabled-bg").unwrap_or(derived.hover);
-        let buttons = button_colors(accent, bg, disabled_bg);
+        let buttons = button_colors(table.accent, table.bg, disabled_bg);
         Some(Self {
-            card_bg: rgb(get("--app-card-bg").unwrap_or(bg)),
+            card_bg: rgb(get("--app-card-bg").unwrap_or(table.bg)),
             card_border: rgb(get("--app-card-border").unwrap_or(derived.line)),
             divider_strong: rgb(get("--app-divider-strong").unwrap_or(derived.line)),
-            focus_ring: rgb(get("--app-focus-ring").unwrap_or(accent)),
+            focus_ring: rgb(get("--app-focus-ring").unwrap_or(table.accent)),
             hover: rgb(get("--app-hover").unwrap_or(derived.hover)),
             pressed: rgb(get("--app-pressed").unwrap_or(derived.active)),
             selected_border: rgb(get("--app-selected-border").unwrap_or(derived.line)),

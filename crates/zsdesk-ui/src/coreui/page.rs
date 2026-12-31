@@ -11,7 +11,7 @@ use zsdesk_coreui::api::{UiThemeMode, UiWidget};
 use zsdesk_coreui::safe::{CoreUi, Page, Window};
 
 use crate::coreui::accent::{inject_page, theme_vars, InjectionError};
-use crate::coreui::theme::{button_colors, custom_pal, parse_hex};
+use crate::coreui::theme::{button_colors, parse_hex, parse_theme_table};
 use crate::theme::Mode;
 
 /// T04：从 `themes.json` 解析并派生的 Core UI 固定色阶（全不透明，无窗口材质）。
@@ -34,29 +34,29 @@ pub struct ResolvedPalette {
 
 impl ResolvedPalette {
     /// 显式 token 优先；缺失时按 `custom_pal()` / `button_colors()` 比例派生。
+    /// 基础表（bg / text / accent 回退链）走 [`parse_theme_table`] 共享入口；
+    /// 失败时 fail-fast（`InjectionError`），保证在 `handles.clear()` 之前保住旧页面。
     pub fn from_themes(themes_json: &str, mode: Mode) -> Result<Self, InjectionError> {
+        let table = parse_theme_table(themes_json, mode)
+            .map_err(InjectionError::BadContent)?;
         let vars = theme_vars(themes_json, mode)?;
         let get = |key: &str| -> Option<[u8; 3]> {
             vars.iter()
                 .find(|(k, _)| *k == key)
                 .and_then(|(_, v)| parse_hex(v))
         };
-        let bg = get("--app-bg").unwrap_or([0xF3, 0xF3, 0xF3]);
-        let text = get("--app-text").unwrap_or([0x1B, 0x1B, 0x1B]);
-        let derived = custom_pal(bg, text);
-        // `--app-accent` 是 D14 回退源值，只用于 Rust 派生，绝不进入 :root。
-        let accent = get("--app-accent").unwrap_or([0x00, 0x67, 0xC0]);
+        let derived = table.derived;
         let disabled_bg = get("--app-disabled-bg").unwrap_or(derived.hover);
-        let buttons = button_colors(accent, bg, disabled_bg);
+        let buttons = button_colors(table.accent, table.bg, disabled_bg);
         Ok(Self {
-            bg,
+            bg: table.bg,
             line: get("--app-line").unwrap_or(derived.line),
             hover: get("--app-hover").unwrap_or(derived.hover),
             active: get("--app-pressed").unwrap_or(derived.active),
-            accent,
-            text,
+            accent: table.accent,
+            text: table.text,
             dim: get("--app-text-secondary").unwrap_or(derived.dim),
-            focus_ring: get("--app-focus-ring").unwrap_or(accent),
+            focus_ring: get("--app-focus-ring").unwrap_or(table.accent),
             disabled_bg,
             disabled_fg: get("--app-disabled-fg").unwrap_or(derived.dim),
             on_accent: buttons.on_accent,
@@ -334,6 +334,7 @@ mod tests {
 
     #[test]
     fn resolved_palette_derives_when_tokens_are_missing_and_rebinds_effective_accent() {
+        use crate::coreui::theme::custom_pal;
         let minimal = r##"{"light":{"--app-bg":"#F3F3F3","--app-text":"#1B1B1B","--app-accent":"#0067C0"},"dark":{"--app-bg":"#202020","--app-text":"#F5F5F5","--app-accent":"#60CDFF"}}"##;
         let p = ResolvedPalette::from_themes(minimal, Mode::Light).unwrap();
         assert_eq!(p.line, custom_pal(p.bg, p.text).line);
@@ -341,6 +342,19 @@ mod tests {
         assert_eq!(p.active, custom_pal(p.bg, p.text).active);
         assert_eq!(p.focus_ring, p.accent);
         assert_eq!(p.on_accent, [255, 255, 255]);
+
+        // P2 统一回退链：--app-accent 缺失但 --app-focus-ring 存在 → accent 取 focus_ring。
+        let degraded = r##"{"light":{"--app-bg":"#F3F3F3","--app-text":"#1B1B1B","--app-focus-ring":"#60CDFF"}}"##;
+        let fallback = ResolvedPalette::from_themes(degraded, Mode::Light).unwrap();
+        assert_eq!(fallback.accent, [0x60, 0xCD, 0xFF]);
+        // 有 --app-accent 时回退链第一级生效，显式 --app-focus-ring 保持独立。
+        let explicit = ResolvedPalette::from_themes(
+            r##"{"light":{"--app-bg":"#F3F3F3","--app-text":"#1B1B1B","--app-accent":"#0067C0","--app-focus-ring":"#FF0000"}}"##,
+            Mode::Light,
+        )
+        .unwrap();
+        assert_eq!(explicit.accent, [0x00, 0x67, 0xC0]);
+        assert_eq!(explicit.focus_ring, [0xFF, 0x00, 0x00]);
 
         let rebound = p.with_effective_accent([0x60, 0xCD, 0xFF]);
         assert_eq!(rebound.accent, [0x60, 0xCD, 0xFF]);

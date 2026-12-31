@@ -11,6 +11,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::theme::Mode;
+
 /// `material.rs` 的 `SEE_THROUGH` 固定色阶权重（仅作不透明混色比例）。
 pub const SEE_THROUGH_STEPS: [f32; 2] = [0.32, 0.31];
 /// `fluent.rs` 的时长刻度（毫秒）。
@@ -39,6 +41,47 @@ pub fn parse_hex(hex: &str) -> Option<[u8; 3]> {
 /// 格式化为小写 `#RRGGBB`。
 pub fn to_hex([r, g, b]: [u8; 3]) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// P2：`themes.json` 单模式基础表——两侧派生入口（`ResolvedPalette` / `AppearanceTokens`）
+/// 共享的解析结果，消除重复的 accent 回退链。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeTable {
+    pub bg: [u8; 3],
+    pub text: [u8; 3],
+    pub accent: [u8; 3],
+    /// `custom_pal(bg, text)` 一次算好的 4 个派生角色（line / hover / active / dim）。
+    pub derived: DerivedPalette,
+}
+
+/// 共享解析入口：`--app-bg` / `--app-text` 必需；accent 回退链统一为
+/// `--app-accent`（D14 回退源值）→ `--app-focus-ring` → `#0067C0`。
+/// JSON 非法或调色板缺失时返回错误文本，由调用方映射各自的失败语义
+/// （`ResolvedPalette` fail-fast / `AppearanceTokens` 静默保原配色）。
+pub fn parse_theme_table(themes_json: &str, mode: Mode) -> Result<ThemeTable, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(themes_json).map_err(|e| e.to_string())?;
+    let key = match mode {
+        Mode::Light => "light",
+        Mode::Dark => "dark",
+    };
+    let table = value
+        .get(key)
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| format!("themes.json 缺少 {key} 调色板"))?;
+    let get = |name: &str| -> Option<[u8; 3]> {
+        table.get(name)?.as_str().and_then(parse_hex)
+    };
+    let bg = get("--app-bg").ok_or_else(|| "themes.json 缺少合法 --app-bg".to_string())?;
+    let text = get("--app-text").ok_or_else(|| "themes.json 缺少合法 --app-text".to_string())?;
+    Ok(ThemeTable {
+        bg,
+        text,
+        accent: get("--app-accent")
+            .or_else(|| get("--app-focus-ring"))
+            .unwrap_or([0x00, 0x67, 0xC0]),
+        derived: custom_pal(bg, text),
+    })
 }
 
 /// `palette.rs::mix()`：两色线性插值，`t` 夹在 `0..=1`。
@@ -302,6 +345,34 @@ mod tests {
         assert!(cache.checked_at.is_none());
         assert_eq!(cache.duration_ms(), 0);
         assert_eq!(SPI_GETCLIENTAREAANIMATION, 0x1042);
+    }
+
+    #[test]
+    fn parse_theme_table_unifies_accent_fallback_chain() {
+        // 真实资产：恒有 --app-accent，两侧入口对真实配置零行为差异。
+        let full = parse_theme_table(THEMES, Mode::Light).unwrap();
+        assert_eq!(full.accent, parse_hex(&theme_map("light")["--app-accent"]).unwrap());
+        assert_eq!(full.derived, custom_pal(full.bg, full.text));
+
+        // 退化分支①：--app-accent 缺失但 --app-focus-ring 存在 → 取 focus_ring。
+        let degraded = parse_theme_table(
+            r##"{"light":{"--app-bg":"#F3F3F3","--app-text":"#1B1B1B","--app-focus-ring":"#60CDFF"}}"##,
+            Mode::Light,
+        )
+        .unwrap();
+        assert_eq!(degraded.accent, [0x60, 0xCD, 0xFF]);
+
+        // 退化分支②：两者皆缺 → #0067C0。
+        let bare = parse_theme_table(
+            r##"{"light":{"--app-bg":"#F3F3F3","--app-text":"#1B1B1B"}}"##,
+            Mode::Light,
+        )
+        .unwrap();
+        assert_eq!(bare.accent, [0x00, 0x67, 0xC0]);
+
+        // 失败路径：非法 JSON / 缺 --app-bg，返回错误文本供调用方映射语义。
+        assert!(parse_theme_table("{bad", Mode::Light).is_err());
+        assert!(parse_theme_table(r##"{"light":{"--app-text":"#1B1B1B"}}"##, Mode::Light).is_err());
     }
 
     #[test]
