@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use zsdesk_coreui::api::{UiDrawCtx, UiRect, UiThemeMode};
+use zsdesk_coreui::api::{UiColor, UiDrawCtx, UiRect, UiThemeMode};
 use zsdesk_coreui::safe::{CallbackHandle, CoreUi};
 use zsdesk_coreui::theme::RootVars;
 
