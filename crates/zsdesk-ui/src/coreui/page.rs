@@ -11,7 +11,71 @@ use zsdesk_coreui::api::{UiThemeMode, UiWidget};
 use zsdesk_coreui::safe::{CoreUi, Page, Window};
 
 use crate::coreui::accent::{inject_page, theme_vars, InjectionError};
+use crate::coreui::theme::{button_colors, custom_pal, parse_hex};
 use crate::theme::Mode;
+
+/// T04：从 `themes.json` 解析并派生的 Core UI 固定色阶（全不透明，无窗口材质）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedPalette {
+    pub bg: [u8; 3],
+    pub line: [u8; 3],
+    pub hover: [u8; 3],
+    pub active: [u8; 3],
+    pub accent: [u8; 3],
+    pub text: [u8; 3],
+    pub dim: [u8; 3],
+    pub focus_ring: [u8; 3],
+    pub disabled_bg: [u8; 3],
+    pub disabled_fg: [u8; 3],
+    pub on_accent: [u8; 3],
+    pub over: [u8; 3],
+    pub held: [u8; 3],
+}
+
+impl ResolvedPalette {
+    /// 显式 token 优先；缺失时按 `custom_pal()` / `button_colors()` 比例派生。
+    pub fn from_themes(themes_json: &str, mode: Mode) -> Result<Self, InjectionError> {
+        let vars = theme_vars(themes_json, mode)?;
+        let get = |key: &str| -> Option<[u8; 3]> {
+            vars.iter()
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, v)| parse_hex(v))
+        };
+        let bg = get("--app-bg").unwrap_or([0xF3, 0xF3, 0xF3]);
+        let text = get("--app-text").unwrap_or([0x1B, 0x1B, 0x1B]);
+        let derived = custom_pal(bg, text);
+        // `--app-accent` 是 D14 回退源值，只用于 Rust 派生，绝不进入 :root。
+        let accent = get("--app-accent").unwrap_or([0x00, 0x67, 0xC0]);
+        let disabled_bg = get("--app-disabled-bg").unwrap_or(derived.hover);
+        let buttons = button_colors(accent, bg, disabled_bg);
+        Ok(Self {
+            bg,
+            line: get("--app-line").unwrap_or(derived.line),
+            hover: get("--app-hover").unwrap_or(derived.hover),
+            active: get("--app-pressed").unwrap_or(derived.active),
+            accent,
+            text,
+            dim: get("--app-text-secondary").unwrap_or(derived.dim),
+            focus_ring: get("--app-focus-ring").unwrap_or(accent),
+            disabled_bg,
+            disabled_fg: get("--app-disabled-fg").unwrap_or(derived.dim),
+            on_accent: buttons.on_accent,
+            over: buttons.over,
+            held: buttons.held,
+        })
+    }
+
+    /// 生效强调色（系统色或回退源值）确定后，重算按钮状态色与前景色。
+    /// 显式 `--app-focus-ring` 保持不变，避免系统高亮色破坏焦点环对比度。
+    pub fn with_effective_accent(mut self, accent: [u8; 3]) -> Self {
+        let buttons = button_colors(accent, self.bg, self.disabled_bg);
+        self.accent = accent;
+        self.on_accent = buttons.on_accent;
+        self.over = buttons.over;
+        self.held = buttons.held;
+        self
+    }
+}
 
 /// `assets/main.uix` 的 26 个控件 id（与资产逐字一致）。
 pub const MAIN_IDS: [&str; 26] = [
@@ -153,6 +217,8 @@ impl PageContext {
         preview_source: &str,
         attach: impl FnOnce(&CoreUi, &Self),
     ) -> Result<(), PageError> {
+        // ⓪ 重建前先验证主题令牌与派生色阶，失败时保留旧页面不破坏句柄表。
+        ResolvedPalette::from_themes(themes_json, mode).map_err(PageError::Injection)?;
         // ① 先摘全部 32 个句柄，再销毁旧页（docs/13 §0 P0：否则句柄表吊住旧控件子树）。
         self.handles.clear();
         self.preview_handles.clear();
@@ -247,5 +313,40 @@ mod tests {
     fn ui_mode_uses_library_codes() {
         assert_eq!(ui_mode(Mode::Dark) as i32, 0);
         assert_eq!(ui_mode(Mode::Light) as i32, 1);
+    }
+
+    #[test]
+    fn resolved_palette_reads_explicit_tokens_and_matches_opaque_contrast() {
+        use crate::coreui::theme::{contrast_ratio, parse_hex};
+        let themes = include_str!("../../../../assets/themes.json");
+        for mode in [Mode::Light, Mode::Dark] {
+            let p = ResolvedPalette::from_themes(themes, mode).unwrap();
+            assert_eq!(p.bg, parse_hex(&theme_vars(themes, mode).unwrap().iter()
+                .find(|(k, _)| *k == "--app-bg").unwrap().1).unwrap());
+            assert!(contrast_ratio(p.text, p.bg) >= 4.5);
+            assert!(contrast_ratio(p.dim, p.bg) >= 4.5);
+            assert!(contrast_ratio(p.on_accent, p.accent) >= 4.5);
+            assert_ne!(p.hover, p.active);
+            assert_ne!(p.over, p.held);
+            assert_ne!(p.disabled_bg, p.disabled_fg);
+        }
+    }
+
+    #[test]
+    fn resolved_palette_derives_when_tokens_are_missing_and_rebinds_effective_accent() {
+        let minimal = r##"{"light":{"--app-bg":"#F3F3F3","--app-text":"#1B1B1B","--app-accent":"#0067C0"},"dark":{"--app-bg":"#202020","--app-text":"#F5F5F5","--app-accent":"#60CDFF"}}"##;
+        let p = ResolvedPalette::from_themes(minimal, Mode::Light).unwrap();
+        assert_eq!(p.line, custom_pal(p.bg, p.text).line);
+        assert_eq!(p.hover, custom_pal(p.bg, p.text).hover);
+        assert_eq!(p.active, custom_pal(p.bg, p.text).active);
+        assert_eq!(p.focus_ring, p.accent);
+        assert_eq!(p.on_accent, [255, 255, 255]);
+
+        let rebound = p.with_effective_accent([0x60, 0xCD, 0xFF]);
+        assert_eq!(rebound.accent, [0x60, 0xCD, 0xFF]);
+        assert_eq!(rebound.on_accent, [0, 0, 0]);
+        assert_eq!(rebound.over, button_colors([0x60, 0xCD, 0xFF], p.bg, p.disabled_bg).over);
+        assert_eq!(rebound.focus_ring, p.focus_ring);
+        assert!(ResolvedPalette::from_themes("{bad json", Mode::Light).is_err());
     }
 }

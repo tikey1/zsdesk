@@ -70,17 +70,17 @@
   /* 根容器：原 window { ... } 规则（<window> 是 SFC 外壳，选择器不匹配控件）。
      font-family 只是设计记录 —— core-ui 只在 SVG 文本路径读该属性，普通
      LabelWidget 一律走 ui_theme_set_default_font 设的字体（见 docs/12 §1）。 */
-  .root { background: var(--app-sidebar-bg); color: var(--app-text); font-family: "Segoe UI Variable", "Segoe UI"; }
+  .root { background: var(--app-card-bg); color: var(--app-text); border-radius: 8px; font-family: "Segoe UI Variable", "Segoe UI"; }
 
   /* 预览工具条 32px */
-  .preview-toolbar { height: 32px; background: var(--app-toolbar-bg); flex-direction: row; align-items: center; }
+  .preview-toolbar { height: 32px; background: var(--app-elevation-1); border-color: var(--app-line); border-radius: 8px; flex-direction: row; align-items: center; }
   .preview-title { padding: 8px; font-size: 14px; color: var(--app-text); white-space: nowrap; }
 
   /* 预览正文区 */
-  .preview-body { flex: 1; padding: 8px; }
+  .preview-body { flex: 1; padding: 8px; background: var(--app-card-bg); border-radius: 4px; selected-background: var(--app-selection-bg); }
 
   /* 预览提示行 / 通道状态行：占满宽度、可换行（Rust 侧写入的通道名可能较长） */
-  .preview-hint { display: block; padding: 8px; color: var(--app-text-secondary); }
+  .preview-hint { display: block; padding: 8px; color: var(--app-text-secondary); selection-color: var(--app-text); }
   /* ⚠️ .preview-collapsed 当前是死规则（无元素引用）：core-ui 没有运行时设置
      class 的 C API，Rust 切不到这个类 —— 折叠态只能靠 Rust 直接改宽度
      （见 docs/12 §5 R10）。 */
@@ -91,7 +91,7 @@
      SeparatorWidget::OnDraw（controls.cpp:635-643）不调用 Widget::OnDraw，
      CSS background 永远不会被画出来，线条颜色写死 theme::kDivider()。
      上游 demo 同款做法：<div class="sep"/> + height:1 + background。 */
-  .divider { height: 1px; background: var(--app-divider); flex-shrink: 0; }
+  .divider { height: 1px; background: var(--app-divider-strong); flex-shrink: 0; }
 </style>
 <template>
   <div class="root">

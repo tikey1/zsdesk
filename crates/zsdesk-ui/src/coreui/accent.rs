@@ -138,6 +138,26 @@ pub fn resolve_accent(themes_json: &str, mode: Mode) -> Accent {
     }
 }
 
+/// T04：`on_accent()` 派生的强调色前景；非法 hex 返回 `None`。
+pub fn accent_foreground(hex: &str) -> Option<String> {
+    use crate::coreui::theme::{on_accent, parse_hex, to_hex};
+    Some(to_hex(on_accent(parse_hex(hex)?)))
+}
+
+/// T04：`button_colors()` 派生的强调色按钮显式状态色。
+pub fn accent_button_states(
+    accent_hex: &str,
+    bg_hex: &str,
+    disabled_bg_hex: &str,
+) -> Option<crate::coreui::theme::ButtonColors> {
+    use crate::coreui::theme::{button_colors, parse_hex};
+    Some(button_colors(
+        parse_hex(accent_hex)?,
+        parse_hex(bg_hex)?,
+        parse_hex(disabled_bg_hex)?,
+    ))
+}
+
 /// 注入前检查原始 `.uix`：不能有 BOM / 已有 `:root` / `<link>`。
 pub fn precheck_source(original: &str) -> Result<(), InjectionError> {
     if original.starts_with('\u{feff}') {
@@ -317,5 +337,65 @@ mod tests {
     #[test]
     fn bgr_dword_hex_helper() {
         assert_eq!(zsdesk_windows::theme::bgr_dword_to_hex(0xFFEB6030), "#EB6030");
+    }
+
+    #[test]
+    fn accent_foreground_keeps_contrast_on_winui11_and_extremes() {
+        use crate::coreui::theme::{contrast_ratio, parse_hex};
+        for (accent, expected) in [
+            ("#0067C0", "#ffffff"),
+            ("#60CDFF", "#000000"),
+            ("#000000", "#ffffff"),
+            ("#FFFFFF", "#000000"),
+        ] {
+            let fg = accent_foreground(accent).unwrap();
+            assert_eq!(fg, expected);
+            assert!(contrast_ratio(parse_hex(&fg).unwrap(), parse_hex(accent).unwrap()) >= 4.5);
+        }
+        assert_eq!(accent_foreground("not-a-hex"), None);
+    }
+
+    #[test]
+    fn accent_button_states_derive_explicit_hover_and_held() {
+        let states = accent_button_states("#0067C0", "#F3F3F3", "#EDEDED").unwrap();
+        assert_eq!(states.over, crate::coreui::theme::mix(states.accent, [0xF3, 0xF3, 0xF3], 0.16));
+        assert_eq!(states.held, crate::coreui::theme::mix(states.accent, [0xF3, 0xF3, 0xF3], 0.31));
+        assert_eq!(states.off, [0xED, 0xED, 0xED]);
+        assert_eq!(states.on_accent, [0xFF, 0xFF, 0xFF]);
+        assert!(accent_button_states("#0067C0", "#F3F3F3", "bad").is_none());
+    }
+
+    #[test]
+    fn extended_theme_vars_inject_without_breaking_four_assertions() {
+        let themes = include_str!("../../../../assets/themes.json");
+        let page = "<window><template><div class=\"root\"></div></template></window>";
+        for mode in [Mode::Light, Mode::Dark] {
+            let vars = theme_vars(themes, mode).unwrap();
+            for key in [
+                "--app-focus-ring",
+                "--app-hover-border",
+                "--app-pressed-border",
+                "--app-divider-strong",
+                "--app-elevation-1",
+                "--app-elevation-2",
+                "--app-shadow-1",
+                "--app-shadow-2",
+                "--app-card-bg",
+                "--app-card-border",
+                "--app-card-hover",
+                "--app-card-pressed",
+                "--app-selected-border",
+                "--app-soft-accent",
+                "--app-disabled-bg",
+                "--app-disabled-fg",
+                "--app-success-bg",
+                "--app-success-fg",
+            ] {
+                assert!(vars.iter().any(|(k, _)| k == key), "{mode:?} missing {key}");
+            }
+            let out = inject_page(page, &vars).unwrap();
+            assert_eq!(validate_injected(&out), Ok(()));
+            assert!(!out.contains("--app-accent"));
+        }
     }
 }

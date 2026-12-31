@@ -141,7 +141,9 @@ impl WindowState {
         if !self.search_panel.open || layout.card.is_empty() { return; }
         let defaults = SearchControls::default();
         let controls = self.search_panel.tabs.get(&self.session.active_tab().id).unwrap_or(&defaults);
-        let mut palette = SurfacePalette::new(if self.dark { Mode::Dark } else { Mode::Light }, 100);
+        let mode = if self.dark { Mode::Dark } else { Mode::Light };
+        let mut palette = SurfacePalette::new(mode, 100)
+            .with_appearance_from_themes(include_str!("../../../../assets/themes.json"), mode);
         if let Some(accent) = zsdesk_windows::theme::system_accent(self.dark) { palette = palette.with_accent(accent); }
         let text = color(palette.text);
         let secondary = color(palette.text_secondary);

@@ -52,6 +52,21 @@
 | D7 | 隐私与遥测零基线 | Arke + rustyfiles | 不采集遥测；联网行为清单与关闭方式写入用户文档 | 无未声明的网络请求 |
 | D8 | 反馈脱敏 | Arke | 反馈模板与日志导出剔除账户、机器名、服务器名、私人路径与文件名 | 导出样本人工复核一次 |
 | D9 | 许可与依赖红线 | 三者 | 保持 `--locked` 与第三方署名；**禁止引入 AGPL-3.0 代码**；ZSUI（MPL-2.0）在替换完成前如实披露 | 新增依赖先过许可核查 |
+| D10 | 纯函数与同文件单测 | fluent-rust | 色彩派生（`mix` / `on_accent` / `button_colors` / `custom_pal` / 固定色阶）写成无外部状态纯函数，测试与实现同文件，覆盖端点、极值与深浅对比度 | 新增纯函数必有同文件单测；极值/非法输入有明确返回 |
+| D11 | 缓存失效与 TTL | fluent-rust | 系统动画偏好等缓存必须有 TTL（约 1 秒）与显式 `invalidate()`；关闭动画时直接落终态，不伪造过渡 | 缓存失效路径有单测；不出现永不刷新的系统偏好 |
+| D12 | DPI 感知与缩放 | fluent-rust | 自绘尺寸、圆角、行高、命中区统一按 DPI 缩放，禁止把物理像素当逻辑像素硬编码 | 高 DPI 下命中测试与绘制尺寸同源 |
+| D13 | 文本/图标与状态分离 | fluent-rust | 文本前景色与状态色阶（hover/pressed/disabled/focus）分离派生，前景按 WCAG 对比度选黑/白，不把状态色直接当文字色 | 文字与状态色对比度 ≥4.5:1；状态色变化不改文字色 |
+| D14 | 文档与基准同步 | fluent-rust | token 表、Rust 派生实现、`.uix` 消费点、工程纪律与门禁同步更新；不引入新配置文件，不整库照搬参照项目 | 令牌增减在 `themes.json` / 门禁 / 测试三处一致 |
+
+### 4.1 T04：从 fluent-rust 提炼的观感工程纪律（边界先立）
+
+来源：`SnakyWarrior/fluent-rust`（MIT / Apache-2.0）`common/AGENTS.md`、`docs/agents/gotchas.md` 与 `common/src/style/{palette,winui,material,fluent}.rs`、`common/src/motion.rs`。**只借鉴工程纪律与纯算法模式，不整库照搬、不新增依赖、不改 pins。**
+
+1. **观感补强只在 Core UI 路径生效。** `assets/themes.json` 扩 `--app-*` 固定色阶，`crates/zsdesk-ui/src/coreui/theme.rs` 以纯函数实现 `mix()` / `on_accent()` / `custom_pal()` / `button_colors()` / `accent_steps()`；`material.rs` 的 `SEE_THROUGH` 只映射为不透明混色权重。
+2. **D13 降级结论不变。** 不启用窗口级 Mica/Acrylic，不出现 `DWMWA_SYSTEMBACKDROP_TYPE`、`DwmExtendFrameIntoClientArea`、`SetWindowCompositionAttribute`、`ACCENT_POLICY`；`vendor/rust-glass` 是 GPU Liquid Glass 框架（依赖 wgpu/winit），不是 Mica/Acrylic 实现，禁止引入。
+3. **D14 注入契约不变。** `:root` 必须是第一个且位于 `<style>` 内、只含 `--app-*` 自定义属性、键集排除 `--app-accent`；`--app-accent` 仅为回退源值，由 `ui_theme_set_accent_hex()` 写入库 token `--accent`；切主题按 `set_theme_mode → set_accent_hex → 注入 :root → load_page` 重建并重取 32 句柄。
+4. **不伪造动画。** core-ui 无运行时 CSS 变量替换与动画 API；`FASTER/FAST/NORMAL = 83/167/250ms` 与 `fast_out_slow_in()` 仅作 Rust 自绘规范，系统关闭动画时直接落终态。
+5. **门禁与诚实口径。** 扩展令牌后必须重跑 7 静态门禁、契约扫描与 `rustfmt` AST；本机 `cargo_run=false` 时不得把静态复核写成「编译/单测通过」，结论交 CI。
 
 ## 5. 建议落地次序
 
@@ -65,3 +80,4 @@
 - `https://github.com/gelenmedya/rustyfiles`（README、PRIVACY.md、代码签名策略）
 - `https://github.com/Koimsurai/Arke`（README、`docs/what-arke-wont-do.md`、`docs/system-changes.md`、`docs/benchmarks.md`、`docs/architecture.md`）
 - `tikey1/zsdesk`：`README-FORK.md`、`docs/10-FORK-ROADMAP-COREUI.md`、`docs/15-REMAINING-WORK.md`、`docs/user-guide.md`
+- `https://github.com/SnakyWarrior/fluent-rust`（`common/AGENTS.md`、`docs/agents/gotchas.md`、`common/src/style/{palette,winui,material,fluent}.rs`、`common/src/motion.rs`；T04 观感补强纯模式参照，2026-12-31 复核）

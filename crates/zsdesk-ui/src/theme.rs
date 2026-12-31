@@ -168,6 +168,64 @@ impl Palette {
     }
 }
 
+/// T04：从 `assets/themes.json` 的 `--app-*` 令牌派生的固定色阶（全不透明）。
+///
+/// 只用于校准层次/状态色；不改 `Palette` / `SurfacePalette::configured/new/with_accent`
+/// 的既有签名与行为，也不引入窗口级 Mica/Acrylic（D13 维持降级）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppearanceTokens {
+    pub card_bg: Color,
+    pub card_border: Color,
+    pub divider_strong: Color,
+    pub focus_ring: Color,
+    pub hover: Color,
+    pub pressed: Color,
+    pub selected_border: Color,
+    pub disabled_bg: Color,
+    pub disabled_fg: Color,
+    pub soft_accent: Color,
+    pub on_accent: Color,
+}
+
+impl AppearanceTokens {
+    /// 解析 `themes.json`；令牌缺失或非法时返回 `None`，调用方保留原配色。
+    pub fn from_themes(themes_json: &str, mode: Mode) -> Option<Self> {
+        use crate::coreui::accent::{fallback_accent, theme_vars};
+        use crate::coreui::theme::{button_colors, custom_pal, parse_hex};
+
+        let rgb = |c: [u8; 3]| Color::rgb(c[0], c[1], c[2]);
+        let vars = theme_vars(themes_json, mode).ok()?;
+        let get = |key: &str| -> Option<[u8; 3]> {
+            vars.iter()
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, v)| parse_hex(v))
+        };
+        let bg = get("--app-bg")?;
+        let text = get("--app-text")?;
+        let derived = custom_pal(bg, text);
+        // `--app-accent` 是 D14 回退源值，仅用于 Rust 侧派生前景与状态色。
+        let accent = fallback_accent(themes_json, mode)
+            .as_deref()
+            .and_then(parse_hex)
+            .unwrap_or_else(|| get("--app-focus-ring").unwrap_or([0x00, 0x67, 0xC0]));
+        let disabled_bg = get("--app-disabled-bg").unwrap_or(derived.hover);
+        let buttons = button_colors(accent, bg, disabled_bg);
+        Some(Self {
+            card_bg: rgb(get("--app-card-bg").unwrap_or(bg)),
+            card_border: rgb(get("--app-card-border").unwrap_or(derived.line)),
+            divider_strong: rgb(get("--app-divider-strong").unwrap_or(derived.line)),
+            focus_ring: rgb(get("--app-focus-ring").unwrap_or(accent)),
+            hover: rgb(get("--app-hover").unwrap_or(derived.hover)),
+            pressed: rgb(get("--app-pressed").unwrap_or(derived.active)),
+            selected_border: rgb(get("--app-selected-border").unwrap_or(derived.line)),
+            disabled_bg: rgb(disabled_bg),
+            disabled_fg: rgb(get("--app-disabled-fg").unwrap_or(derived.dim)),
+            soft_accent: rgb(get("--app-soft-accent").unwrap_or(buttons.over)),
+            on_accent: rgb(buttons.on_accent),
+        })
+    }
+}
+
 /// Translucent surface appearance used by the search panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfacePalette {
@@ -195,6 +253,28 @@ impl SurfacePalette {
     /// Drop targets use the application accent independently of item selection.
     pub fn with_accent(mut self, [r, g, b]: [u8; 3]) -> Self {
         self.accent = Color::rgb(r, g, b);
+        self
+    }
+
+    /// T04：用 `assets/themes.json` 的扩展令牌校准边框与 hover/pressed 状态色。
+    /// 背景透明度、文字与系统强调色保持不变；高对比度模式下直接跳过，保留系统色。
+    pub fn with_appearance_from_themes(self, themes_json: &str, mode: Mode) -> Self {
+        #[cfg(windows)]
+        if zsdesk_windows::theme::high_contrast_colors().is_some() {
+            return self;
+        }
+        let Some(tokens) = AppearanceTokens::from_themes(themes_json, mode) else {
+            return self;
+        };
+        self.with_appearance(&tokens)
+    }
+
+    /// T04：吸收已解析的固定色阶（不改变 `configured/new/with_accent` 签名）。
+    pub fn with_appearance(mut self, tokens: &AppearanceTokens) -> Self {
+        self.border = tokens.card_border;
+        self.hover = tokens.hover;
+        self.chip = tokens.pressed;
+        self.selected_border = tokens.selected_border;
         self
     }
 
@@ -364,5 +444,26 @@ mod tests {
             let c = g.chars().next().unwrap() as u32;
             assert!((0xE000..=0xF8FF).contains(&c));
         }
+    }
+
+    #[test]
+    fn appearance_tokens_calibrate_state_colors_without_changing_opacity_or_accent() {
+        let themes = include_str!("../../../assets/themes.json");
+        for mode in [Mode::Light, Mode::Dark] {
+            let tokens = AppearanceTokens::from_themes(themes, mode).unwrap();
+            assert_ne!(tokens.hover, tokens.pressed);
+            assert_ne!(tokens.card_border, tokens.divider_strong);
+            assert_eq!(tokens.on_accent, Color::rgb(0xFF, 0xFF, 0xFF));
+            let base = SurfacePalette::configured(mode, 75);
+            let calibrated = base.with_appearance(&tokens).with_accent([0xE7, 0x48, 0x56]);
+            assert_eq!(calibrated.background.a, base.background.a);
+            assert_eq!(calibrated.text, base.text);
+            assert_eq!(calibrated.accent, Color::rgb(0xE7, 0x48, 0x56));
+            assert_eq!(calibrated.border, tokens.card_border);
+            assert_eq!(calibrated.hover, tokens.hover);
+            assert_eq!(calibrated.chip, tokens.pressed);
+            assert_eq!(calibrated.selected_border, tokens.selected_border);
+        }
+        assert!(AppearanceTokens::from_themes("{}", Mode::Light).is_none());
     }
 }

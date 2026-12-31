@@ -1,6 +1,6 @@
 {
   "schema": "fluent2-theme-tokens/v1",
-  "note": "静态主题 token，编译期经 include_bytes! 内嵌；D-15：仅样式数据，无脚本、无事件。v2 界面设计新增 hover / pressed / selection / 语义背景色，见 docs/07-UI-DESIGN-WINUI3.md。",
+  "note": "静态主题 token，编译期经 include_bytes! 内嵌；D-15：仅样式数据，无脚本、无事件。v2 界面设计新增 hover / pressed / selection / 语义背景色，见 docs/07-UI-DESIGN-WINUI3.md；T04 按 fluent-rust 纯模式扩固定色阶与状态色（不启用透明窗口，不做窗口级 Mica/Acrylic）。",
   "revision": {
     "date": "2026-11-13",
     "reason": "core-ui 库自带 34 个 CSS 变量 token（含 --bg / --accent / --sidebar-bg），同名时用户 :root 值虽在首次加载优先，但 ui_theme_set_mode 切深浅色时库的 RebuildThemeVars 会把这 34 个键 erase 后重写，用户值被清空 → 界面颜色突变。",
@@ -18,7 +18,12 @@
       "注入晚于 ui_page_load_string → 同上，静默回落到库默认色"
     ],
     "switch": "深浅色切换时 --app-* 只能整体换一套：Rust 需按目标模式重新注入 :root 并重建页面（ui_page_load_string 返回新 page，旧的 32 个 ui_widget_find_by_id 句柄全部失效（main 26 + preview 6） → 必须 ui_page_destroy 旧 page + 重取全部句柄并重挂回调；ui_page_reload 会重放旧源码，改不了 palette，句柄同样失效）。库自绘控件另走 ui_theme_set_mode()。⚠️ 切主题时【必须重读系统 AccentColor 并重调 ui_theme_set_accent_hex()】—— accent override 跨 mode 保留的是【同一个基色】（theme.h:435-439 的 SetMode 用同一个 override 值重新派生 hover/press/text 变体，基色不变），不重调就会停在旧模式的基色上。⚠️ 自动回填只覆盖一半：ui_page_on_widget_mount 钩子在新 page 上会重新触发（自绘回调自动回填 ✅），但 Rust 自己持有的 find_by_id 句柄不会自动更新（❌）→ 必须主动重取。",
-    "detail": "docs/12-UIX-TAG-FIX.md §4"
+    "detail": "docs/12-UIX-TAG-FIX.md §4",
+    "appearance": {
+      "date": "2026-12-31",
+      "reason": "Core UI 路径缺少显式 hover/pressed/focus-ring/divider/elevation/shadow/卡片层次与 disabled 色阶，深浅主题状态表达不一致。",
+      "decision": "借鉴 SnakyWarrior/fluent-rust 的 palette.rs / winui.rs / material.rs / motion.rs 纯算法与 7 角色结构（mix / on_accent / button_colors / 固定色阶），全部落在 --app-* 命名空间且不引入依赖；material.rs 的 SEE_THROUGH 只映射为固定色阶，不启用透明窗口，不恢复窗口级 Mica/Acrylic（D13 维持降级）。"
+    }
   },
   "light": {
     "--app-bg": "#F3F3F3",
@@ -37,7 +42,26 @@
     "--app-danger-bg": "#FDECEC",
     "--app-info-fg": "#185FA5",
     "--app-warning-fg": "#854F0B",
-    "--app-danger-fg": "#A32D2D"
+    "--app-danger-fg": "#A32D2D",
+    "--app-line": "#E5E5E5",
+    "--app-focus-ring": "#0067C0",
+    "--app-hover-border": "#C8C8C8",
+    "--app-pressed-border": "#B0B0B0",
+    "--app-divider-strong": "#C8C8C8",
+    "--app-elevation-1": "#FAFAFA",
+    "--app-elevation-2": "#FFFFFF",
+    "--app-shadow-1": "#D6D6D6",
+    "--app-shadow-2": "#C4C4C4",
+    "--app-card-bg": "#FFFFFF",
+    "--app-card-border": "#E5E5E5",
+    "--app-card-hover": "#F3F3F3",
+    "--app-card-pressed": "#EBEBEB",
+    "--app-selected-border": "#99C7F2",
+    "--app-soft-accent": "#E6F1FB",
+    "--app-disabled-bg": "#EDEDED",
+    "--app-disabled-fg": "#8A8A8A",
+    "--app-success-bg": "#EAF5EA",
+    "--app-success-fg": "#1E7A3E"
   },
   "dark": {
     "--app-bg": "#202020",
@@ -56,6 +80,25 @@
     "--app-danger-bg": "#3A2020",
     "--app-info-fg": "#85B7EB",
     "--app-warning-fg": "#FAC775",
-    "--app-danger-fg": "#F09595"
+    "--app-danger-fg": "#F09595",
+    "--app-line": "#3B3B3B",
+    "--app-focus-ring": "#60CDFF",
+    "--app-hover-border": "#5A5A5A",
+    "--app-pressed-border": "#6B6B6B",
+    "--app-divider-strong": "#525252",
+    "--app-elevation-1": "#2E2E2E",
+    "--app-elevation-2": "#383838",
+    "--app-shadow-1": "#141414",
+    "--app-shadow-2": "#0D0D0D",
+    "--app-card-bg": "#323232",
+    "--app-card-border": "#484848",
+    "--app-card-hover": "#3B3B3B",
+    "--app-card-pressed": "#454545",
+    "--app-selected-border": "#4C8DC4",
+    "--app-soft-accent": "#1B3A5C",
+    "--app-disabled-bg": "#303030",
+    "--app-disabled-fg": "#8A8A8A",
+    "--app-success-bg": "#1F3320",
+    "--app-success-fg": "#8ED99C"
   }
 }

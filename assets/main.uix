@@ -128,12 +128,12 @@
   .root { background: var(--app-bg); color: var(--app-text); font-family: "Segoe UI Variable", "Segoe UI"; }
 
   /* 标题栏 32px */
-  .titlebar { height: 32px; background: var(--app-toolbar-bg); flex-direction: row; align-items: center; }
+  .titlebar { height: 32px; background: var(--app-toolbar-bg); border-color: var(--app-line); flex-direction: row; align-items: center; }
   .app-title { padding-left: 12px; font-size: 13px; color: var(--app-text-secondary); white-space: nowrap; }
-  .global-search { width: 280px; height: 26px; background: var(--app-content-bg); }
+  .global-search { width: 280px; height: 26px; background: var(--app-card-bg); border-color: var(--app-hover-border); border-radius: 4px; caret-color: var(--app-focus-ring); placeholder-color: var(--app-text-secondary); selection-background-color: var(--app-soft-accent); selection-color: var(--app-text); }
 
   /* 标签栏 36px */
-  .tabbar { height: 36px; background: var(--app-toolbar-bg); flex-direction: row; align-items: center; }
+  .tabbar { height: 36px; background: var(--app-toolbar-bg); border-color: var(--app-line); flex-direction: row; align-items: center; }
   .tab-placeholder { color: var(--app-text); white-space: nowrap; }
 
   /* ↓↓↓ 以下两条是「Rust 自绘参照规范」，当前没有任何元素引用它们 ↓↓↓
@@ -141,39 +141,39 @@
      class 的 C API，所以这两类不会由 .uix 渲染 —— 它们记录的是绘制尺寸口径，
      供 src/ui/tabbar.rs / toolbar.rs 实现时对齐。 */
   /* 命令栏 40px */
-  .commandbar { height: 40px; background: var(--app-toolbar-bg); flex-direction: row; align-items: center; }
+  .commandbar { height: 40px; background: var(--app-toolbar-bg); border-color: var(--app-line); flex-direction: row; align-items: center; }
   .cmd-button { width: 32px; height: 32px; }   /* Rust 自绘参照，见上 */
   .cmd-group { width: 8px; }                   /* Rust 自绘参照，见上 */
-  .nav-hint { color: var(--app-text-secondary); white-space: nowrap; }
+  .nav-hint { color: var(--app-text-secondary); white-space: nowrap; selection-color: var(--app-text); }
 
   /* 地址与搜索条 36px */
-  .addressbar { height: 36px; background: var(--app-content-bg); flex-direction: row; align-items: center; }
-  .breadcrumb { flex: 1; height: 26px; color: var(--app-text); }
-  .address { flex: 1; height: 26px; background: var(--app-content-bg); }
-  .search { width: 220px; height: 26px; background: var(--app-content-bg); }
+  .addressbar { height: 36px; background: var(--app-content-bg); border-color: var(--app-line); flex-direction: row; align-items: center; }
+  .breadcrumb { flex: 1; height: 26px; color: var(--app-text); selection-background-color: var(--app-soft-accent); selection-color: var(--app-text); }
+  .address { flex: 1; height: 26px; background: var(--app-card-bg); border-color: var(--app-hover-border); border-radius: 4px; caret-color: var(--app-focus-ring); placeholder-color: var(--app-text-secondary); }
+  .search { width: 220px; height: 26px; background: var(--app-card-bg); border-color: var(--app-hover-border); border-radius: 4px; caret-color: var(--app-focus-ring); placeholder-color: var(--app-text-secondary); }
 
   /* 工作区：导航 | 列表 | 预览 三栏 */
   .main-area { flex: 1; flex-direction: row; }
-  .nav-host { width: 220px; background: var(--app-sidebar-bg); }
-  .list-host { flex: 1; background: var(--app-content-bg); }
-  .preview-host { width: 320px; background: var(--app-sidebar-bg); }
+  .nav-host { width: 220px; background: var(--app-elevation-1); item-hover-background: var(--app-hover); selected-background: var(--app-selection-bg); selected-color: var(--app-text); }
+  .list-host { flex: 1; background: var(--app-card-bg); item-hover-background: var(--app-hover); selected-background: var(--app-selection-bg); selected-color: var(--app-text); }
+  .preview-host { width: 320px; background: var(--app-card-bg); border-color: var(--app-card-border); border-radius: 8px; box-shadow: 0 1px 2px var(--app-shadow-1); }
   /* 预览窗格：容器（div）+ 图片位（custom，Rust 在 draw 回调里 blit）
      + 预先声明的元信息行（label，Rust 用 ui_label_set_text 投影文本）。
      图片位高度 128px = docs/07 §3 的「图片 ≤128px」上限，缩放由 Rust 按 fit 算。 */
-  .preview-image { height: 128px; background: var(--app-content-bg); }
-  .preview-meta { display: block; padding: 4px 8px; color: var(--app-text-secondary); white-space: nowrap; }
+  .preview-image { height: 128px; background: var(--app-elevation-1); border-radius: 4px; }
+  .preview-meta { display: block; padding: 4px 8px; color: var(--app-text-secondary); white-space: nowrap; selection-color: var(--app-text); }
   /* 竖向分隔线：core-ui 的 <Separator> 只有水平形态，竖线用 1px 宽的 div */
-  .vsep { width: 1px; background: var(--app-divider); align-self: stretch; flex-shrink: 0; }
+  .vsep { width: 1px; background: var(--app-divider-strong); align-self: stretch; flex-shrink: 0; }
 
   /* 信息条 36px（默认收起）
      ⚠️ .infobar-visible 当前是死规则（无元素引用）：core-ui 没有运行时设置 class
      的 C API，Rust 切不到这个类 —— 展开态只能靠 Rust 直接改高度/可见性
      （见 docs/12 §5 R7 / R10）。 */
-  .infobar { height: 0px; background: var(--app-info-bg); flex-direction: row; }
-  .infobar-visible { height: 36px; background: var(--app-info-bg); color: var(--app-text); }
+  .infobar { height: 0px; background: var(--app-info-bg); border-color: var(--app-info-fg); flex-direction: row; }
+  .infobar-visible { height: 36px; background: var(--app-info-bg); color: var(--app-text); border-color: var(--app-info-fg); }
 
   /* 状态栏 28px */
-  .statusbar { height: 28px; background: var(--app-toolbar-bg); flex-direction: row; align-items: center; }
+  .statusbar { height: 28px; background: var(--app-elevation-1); border-color: var(--app-line); flex-direction: row; align-items: center; }
   .status-segment { padding-left: 12px; color: var(--app-text-secondary); white-space: nowrap; }
 
   /* 水平分隔线 1px：必须用 <div> 而不是 <separator> ——
