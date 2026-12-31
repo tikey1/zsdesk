@@ -449,7 +449,21 @@ mod tests {
             let tokens = AppearanceTokens::from_themes(themes, mode).unwrap();
             assert_ne!(tokens.hover, tokens.pressed);
             assert_ne!(tokens.card_border, tokens.divider_strong);
-            assert_eq!(tokens.on_accent, Color::rgb(0xFF, 0xFF, 0xFF));
+            // WinUI 规范：深色强调色（light 的 #2563EB）配白前景，浅色强调色
+            // （dark 的 #60A5FA）配黑前景 —— 期望按模式给死，不许双模式恒白。
+            let expected_fg = if mode == Mode::Light { [255u8, 255, 255] } else { [0u8, 0, 0] };
+            assert_eq!(tokens.on_accent, Color::rgb(expected_fg[0], expected_fg[1], expected_fg[2]));
+            // 语义锁：真实资产 accent 与派生前景的对比度必须 ≥4.5:1。
+            {
+                use crate::coreui::theme::contrast_ratio;
+                let accent_hex = crate::coreui::accent::fallback_accent(themes, mode).unwrap();
+                let accent_rgb = crate::coreui::theme::parse_hex(&accent_hex).unwrap();
+                let fg_rgb = [tokens.on_accent.r, tokens.on_accent.g, tokens.on_accent.b];
+                assert!(
+                    contrast_ratio(accent_rgb, fg_rgb) >= 4.5,
+                    "{mode:?} on_accent contrast below 4.5"
+                );
+            }
             let base = SurfacePalette::configured(mode, 75);
             let calibrated = base.with_appearance(&tokens).with_accent([0xE7, 0x48, 0x56]);
             assert_eq!(calibrated.background.a, base.background.a);
