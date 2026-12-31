@@ -4,6 +4,10 @@ use super::*;
 mod network_navigation;
 #[path="list_spacing_regression.rs"]
 mod list_spacing_regression;
+#[path="folder_rename_regression.rs"]
+mod folder_rename_regression;
+#[path="dark_folder_regression.rs"]
+mod dark_folder_regression;
 use anyhow::ensure;
 use std::{ffi::c_void, fs, path::Path, ptr, thread, time::{Duration, Instant}};
 use windows::Win32::System::SystemServices::{APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD};
@@ -575,6 +579,58 @@ fn isolated_navigation(name: &str, exercise: fn(&Path) -> Result<serde_json::Val
     let closed=unsafe { CloseDesktop(desktop) }!=0;let current=unsafe { GetForegroundWindow() };let mut pid=0;unsafe { GetWindowThreadProcessId(current,Some(&mut pid)); }
     let isolated=pid!=std::process::id();let report=serde_json::json!({"state":if checks.is_ok()&&closed&&isolated{"passed"}else{"failed"},"checks":checks.as_ref().map_err(|error|format!("{error:#}")),"desktop_closed":closed,"test_did_not_activate":isolated,"foreground_unchanged":foreground==current,"desktop_switched":false});
     fs::write(output.join("verification.current.json"),serde_json::to_vec_pretty(&report)?)?;println!("{report}");checks?;ensure!(closed&&isolated,"desktop cleanup/isolation failed");Ok(())
+}
+
+#[test]
+#[ignore="Owned About windows on an unswitched desktop with a locked test session"]
+fn native_about_reopens_after_menu_and_uses_live_preferences()->Result<()>{
+    use std::os::windows::fs::OpenOptionsExt;
+    isolated_navigation("about-reopen",|root|{
+        unsafe{OleInitialize(None)?;}
+        let _apartment=Apartment;
+        let runner=create(root)?;
+        let owner=runner.hwnd;
+        let config=root.join("profile/explorer-session.json");
+        {
+            let slot=runner.slot.borrow();
+            let state=slot.as_ref().context("owner")?;
+            ensure!(state.config_path==config);
+            storage::save(&config,&state.session)?;
+        }
+        // Selecting About must not depend on rereading the session file.
+        let lock=fs::OpenOptions::new().read(true).share_mode(0).open(&config)?;
+        ensure!(storage::load(&config).is_err());
+        let find=||unsafe{FindWindowExW(None,None,windows::core::w!("ZSDesk.UtilityPanel"),None)}.ok();
+        for cycle in 0..12 {
+            let automatic=cycle%2==0;
+            crate::update_check::set_automatic(&config,automatic)?;
+            {
+                let _menu=runner.slot.borrow_mut();
+                unsafe{SendMessageW(owner,WM_SHOW_ABOUT,None,None);}
+                ensure!(find().is_none(),"About ran inside the menu callback");
+            }
+            flush_deferred(owner,true);
+            pump(owner,35);
+            let panel=find().context("About did not open")?;
+            ensure!(unsafe{GetWindow(panel,GW_OWNER)}?==owner && unsafe{IsWindowVisible(panel)}.as_bool());
+            let action=unsafe{GetDlgItem(Some(panel),12)}?;
+            ensure!(unsafe{IsWindowEnabled(action)}.as_bool());
+            let check=unsafe{GetDlgItem(Some(panel),15)}?;
+            let deadline=Instant::now()+Duration::from_secs(2);
+            while !unsafe{IsWindowEnabled(check)}.as_bool(){
+                ensure!(Instant::now()<deadline,"preference was not delivered");
+                pump(owner,10);
+            }
+            ensure!((unsafe{SendMessageW(check,BM_GETCHECK,None,None)}.0!=0)==automatic);
+            unsafe{SendMessageW(owner,WM_SHOW_ABOUT,None,None);}
+            ensure!(find()==Some(panel),"duplicate About window");
+            unsafe{SendMessageW(panel,WM_CLOSE,None,None);}
+            pump(owner,10);
+            ensure!(find().is_none() && unsafe{IsWindow(Some(owner))}.as_bool());
+        }
+        drop(lock);
+        Ok(serde_json::json!({"cycles":12,"session_locked":true,"owner_survived":true}))
+    })
 }
 
 #[test]

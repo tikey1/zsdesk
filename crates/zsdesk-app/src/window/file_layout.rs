@@ -3,7 +3,9 @@
 use super::*;
 use std::path::{Component, Path, Prefix};
 use windows::Win32::{
-    Graphics::Gdi::{GetObjectW, SelectObject, LOGFONTW},
+    Graphics::Gdi::{
+        GetDC, GetObjectW, GetTextMetricsW, ReleaseDC, SelectObject, LOGFONTW, TEXTMETRICW,
+    },
     UI::Shell::GetWindowSubclass,
 };
 use zsdesk_core::model::explorer::{ExplorerUi, FileListSpacing as Spacing};
@@ -31,7 +33,7 @@ fn row_view(mode: i32) -> bool {
     matches!(mode, 2..=4) // FVM_SMALLICON, FVM_LIST, FVM_DETAILS
 }
 
-fn ordinary_folder(path: &Path) -> bool {
+pub(super) fn ordinary_folder(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Storage::FileSystem::*;
     let Some(Component::Prefix(prefix)) = path.components().next() else {
@@ -244,6 +246,7 @@ struct RowFont {
     metrics: HFONT,
     height: i32,
     mode: u32,
+    label_padding: i32,
 }
 impl Drop for RowFont {
     fn drop(&mut self) {
@@ -283,25 +286,109 @@ unsafe extern "system" fn notify(
     }
     let label = rows.label;
     let list_mode = rows.mode == LV_VIEW_LIST;
+    let padding = rows.label_padding;
     if header.code == NM_CUSTOMDRAW {
         let draw = unsafe { &*(l.0 as *const NMCUSTOMDRAW) };
         if draw.dwDrawStage == CDDS_PREPAINT {
             return LRESULT(result.0 | CDRF_NOTIFYITEMDRAW as isize);
         }
-        if list_mode && draw.dwDrawStage == CDDS_ITEMPOSTPAINT {
-            center_list_icon(header.hwndFrom, draw);
+        if draw.dwDrawStage == CDDS_ITEMPOSTPAINT {
+            if list_mode {
+                center_list_icon(header.hwndFrom, draw);
+            }
+            if padding > 0 {
+                space_file_label(header.hwndFrom, draw, padding);
+            }
         }
         if draw.dwDrawStage.0 & CDDS_ITEMPREPAINT.0 == CDDS_ITEMPREPAINT.0 {
             unsafe {
                 SelectObject(draw.hdc, label.into());
             }
-            let post = if list_mode { CDRF_NOTIFYPOSTPAINT } else { 0 };
+            let post = if list_mode || padding > 0 {
+                CDRF_NOTIFYPOSTPAINT
+            } else {
+                0
+            };
             return LRESULT(result.0 | (CDRF_NEWFONT | post) as isize);
         }
     } else if matches!(header.code, LVN_BEGINLABELEDITW | LVN_BEGINLABELEDITA) {
         set_child_font(header.hwndFrom, LVM_GETEDITCONTROL, label);
+    } else if matches!(header.code, LVN_GETINFOTIPW | LVN_GETINFOTIPA) {
+        // DefView can recreate the tooltip when the view or theme changes.
+        set_tip_font(header.hwndFrom, label);
     }
     result
+}
+
+// The classic list has a fixed two-pixel text inset even for larger fonts.
+// Use the scaled row metric for the extra inset. The native view and explicit
+// density choices keep their original geometry.
+fn label_padding(custom: bool, spacing: Spacing, dpi: u32) -> i32 {
+    if custom && spacing == Spacing::System {
+        scale(2, dpi).clamp(2, 8)
+    } else {
+        0
+    }
+}
+
+// Shift the rendered name only, inside its own column. Preserve the Shell's
+// shaping, colors, checkbox, overlays, rename control and hit rectangles.
+fn space_file_label(list: HWND, draw: &NMCUSTOMDRAW, gap: i32) {
+    use windows::Win32::Graphics::Gdi::{GetClipBox, StretchBlt};
+    let mut label = RECT {
+        left: LVIR_LABEL as i32,
+        ..Default::default()
+    };
+    unsafe {
+        if SendMessageW(
+            list,
+            LVM_GETITEMRECT,
+            Some(WPARAM(draw.dwItemSpec)),
+            Some(LPARAM(&mut label as *mut _ as isize)),
+        )
+        .0 == 0
+        {
+            return;
+        }
+        let mut clip = RECT::default();
+        let _ = GetClipBox(draw.hdc, &mut clip);
+        let left = label.left;
+        let right = label.right.min(clip.right) - 1;
+        let top = (label.top + 1).max(clip.top);
+        let height = (label.bottom - 1).min(clip.bottom) - top;
+        // A partial horizontal update must not copy stale pixels or pull
+        // text in from a neighbouring row or subitem.
+        if left < clip.left || right - left < gap + 16 || height <= 0 {
+            return;
+        }
+        if BitBlt(
+            draw.hdc,
+            left + gap,
+            top,
+            right - left - gap,
+            height,
+            Some(draw.hdc),
+            left,
+            top,
+            SRCCOPY,
+        )
+        .is_ok()
+        {
+            let _ = StretchBlt(
+                draw.hdc,
+                left,
+                top,
+                gap,
+                height,
+                Some(draw.hdc),
+                left + gap,
+                top,
+                1,
+                height,
+                SRCCOPY,
+            );
+        }
+    }
 }
 
 // In LV_VIEW_LIST only, ComCtl32 anchors the image at the top of a taller
@@ -342,6 +429,53 @@ fn center_list_icon(list: HWND, draw: &NMCUSTOMDRAW) {
         }
         let edge =
             i32::from(draw.uItemState.0 & (CDIS_SELECTED.0 | CDIS_HOT.0 | CDIS_FOCUS.0) != 0);
+        // List mode anchors the adjacent checkbox to the same top edge.
+        // Move both together without touching either Shell image list.
+        let checks = HIMAGELIST(
+            SendMessageW(
+                list,
+                LVM_GETIMAGELIST,
+                Some(WPARAM(LVSIL_STATE as usize)),
+                None,
+            )
+            .0,
+        );
+        let (mut cw, mut ch) = (0, 0);
+        if checks.0 != 0
+            && ImageList_GetIconSize(checks, Some(&mut cw), Some(&mut ch)).as_bool()
+            && ch > 0
+            && ch <= height
+            && cw > 0
+            && cw <= icon.left
+            && SendMessageW(
+                list,
+                LVM_GETITEMSTATE,
+                Some(WPARAM(draw.dwItemSpec)),
+                Some(LPARAM(LVIS_STATEIMAGEMASK.0 as isize)),
+            )
+            .0 != 0
+        {
+            // The themed check glyph can be 13px in a 16px state slot.
+            // Its left edge is the row origin, not icon.left - glyph_width.
+            let mut row = RECT {
+                left: LVIR_BOUNDS as i32,
+                ..Default::default()
+            };
+            if SendMessageW(
+                list,
+                LVM_GETITEMRECT,
+                Some(WPARAM(draw.dwItemSpec)),
+                Some(LPARAM(&mut row as *mut _ as isize)),
+            )
+            .0 != 0
+            {
+                let slot = icon.left - row.left;
+                if (cw..=cw + scale(8, GetDpiForWindow(list))).contains(&slot) {
+                    icon.left = row.left;
+                    width += slot;
+                }
+            }
+        }
         let offset = (icon.bottom - icon.top - height - 2 * edge) / 2;
         if offset <= 0 {
             return;
@@ -409,6 +543,90 @@ fn set_font(list: HWND, font: HFONT) {
     }
 }
 
+// The list forwards WM_SETFONT to its own popup, which isn't a child of
+// the view. A tall, narrow measuring font must never render file metadata.
+fn set_tip_font(list: HWND, label: HFONT) {
+    let tip = HWND(unsafe { SendMessageW(list, LVM_GETTOOLTIPS, None, None) }.0 as *mut _);
+    if !tip.is_invalid()
+        && unsafe { SendMessageW(tip, WM_GETFONT, None, None) }.0 != label.0 as isize
+    {
+        unsafe {
+            SendMessageW(tip, WM_SETFONT, Some(WPARAM(label.0 as usize)), None);
+        }
+    }
+}
+
+pub(super) fn refresh_view_icons(view: HWND) {
+    if view.is_invalid() {
+        return;
+    }
+    if let Some(list) = size_units::find_list(view) {
+        let mode = unsafe { SendMessageW(list, LVM_GETVIEW, None, None) }.0 as u32;
+        refresh_stale_icon_metrics(list, mode);
+    }
+}
+
+// Some versions of ComCtl32 retain the height of a former state image
+// after it is detached. Details and Small Icons then reuse that height for
+// the small icon, even though the actual Shell image is still square.
+// A tall LVIR_ICON rect alone is normal; never use it as a bitmap size.
+fn refresh_stale_icon_metrics(list: HWND, mode: u32) {
+    if !matches!(mode, LV_VIEW_DETAILS | LV_VIEW_SMALLICON) {
+        return;
+    }
+    unsafe {
+        let query = |msg, arg| SendMessageW(list, msg, Some(WPARAM(arg)), None).0;
+        if GetWindowLongW(list, GWL_STYLE) as u32 & LVS_OWNERDRAWFIXED != 0
+            || query(LVM_GETIMAGELIST, LVSIL_STATE as usize) != 0
+            || query(LVM_GETEXTENDEDLISTVIEWSTYLE, 0) as u32 & LVS_EX_CHECKBOXES != 0
+        {
+            return;
+        }
+        let images = HIMAGELIST(query(LVM_GETIMAGELIST, LVSIL_SMALL as usize));
+        let (mut width, mut height) = (0, 0);
+        if images.0 == 0
+            || !ImageList_GetIconSize(images, Some(&mut width), Some(&mut height)).as_bool()
+            || width <= 0
+            || width != height
+        {
+            return;
+        }
+        let row = ((query(LVM_GETITEMSPACING, 1) as u32) >> 16) as i32;
+        let padding = scale(4, GetDpiForWindow(list).max(96));
+        if row == 0xffff || row <= height + padding {
+            return;
+        }
+        // Exclude intentional spacing and accessibility font sizes. Measure
+        // only when applying layout, never in a per-item draw callback.
+        let font = HFONT(query(WM_GETFONT, 0) as *mut _);
+        let dc = GetDC(Some(list));
+        if dc.is_invalid() {
+            return;
+        }
+        let previous = (!font.is_invalid()).then(|| SelectObject(dc, font.into()));
+        let mut metrics = TEXTMETRICW::default();
+        let measured = GetTextMetricsW(dc, &mut metrics).as_bool();
+        if let Some(old) = previous {
+            SelectObject(dc, old);
+        }
+        let _ = ReleaseDC(Some(list), dc);
+        if !measured
+            || row <= metrics.tmHeight + padding
+            || query(LVM_GETIMAGELIST, LVSIL_SMALL as usize) != images.0
+        {
+            return;
+        }
+        // Re-read dimensions from the very same list. Do not replace,
+        // resize, draw over, or release any of the Shell's images.
+        SendMessageW(
+            list,
+            LVM_SETIMAGELIST,
+            Some(WPARAM(LVSIL_SMALL as usize)),
+            Some(LPARAM(images.0)),
+        );
+    }
+}
+
 fn height(mode: u32, spacing: Spacing, dpi: u32, custom_text: bool) -> Option<i32> {
     if !matches!(mode, LV_VIEW_DETAILS | LV_VIEW_SMALLICON | LV_VIEW_LIST) {
         return None;
@@ -432,7 +650,7 @@ fn height(mode: u32, spacing: Spacing, dpi: u32, custom_text: bool) -> Option<i3
 
 // A tall state image also stretches Shell icons on some common-controls
 // versions. Let the control measure a font instead. The original app font
-// is selected for all labels, column headers and the rename editor.
+// is selected for labels, column headers, the rename editor and file tips.
 pub(super) fn apply(
     view: HWND,
     font: HFONT,
@@ -449,23 +667,28 @@ pub(super) fn apply(
         return;
     };
     let mode = unsafe { SendMessageW(list, LVM_GETVIEW, None, None) }.0 as u32;
+    refresh_stale_icon_metrics(list, mode);
     let spacing = if policy.enabled {
         spacing
     } else {
         Spacing::System
     };
     let target = height(mode, spacing, dpi, custom);
+    let label_padding = label_padding(custom, spacing, dpi);
+    // Query the control before borrowing subclass data. A synchronous
+    // message may dispose of the old view and its font.
+    let current_font = unsafe { SendMessageW(list, WM_GETFONT, None, None) }.0;
     let mut data = 0;
     if unsafe { GetWindowSubclass(parent, Some(notify), ID, Some(&mut data)) }.as_bool() {
         let existing = unsafe { &*(data as *const RowFont) };
-        let active = existing.list == list
-            && unsafe { SendMessageW(list, WM_GETFONT, None, None) }.0
-                == existing.metrics.0 as isize;
+        let active = existing.list == list && current_font == existing.metrics.0 as isize;
         if active
             && existing.label == font
             && existing.mode == mode
+            && existing.label_padding == label_padding
             && target == Some(existing.height)
         {
+            set_tip_font(list, font);
             return;
         }
         if !unsafe { RemoveWindowSubclass(parent, Some(notify), ID) }.as_bool() {
@@ -480,6 +703,7 @@ pub(super) fn apply(
             };
             set_font(list, reset);
             set_child_font(list, LVM_GETHEADER, reset);
+            set_tip_font(list, reset);
         }
         drop(old);
     }
@@ -509,12 +733,14 @@ pub(super) fn apply(
             metrics,
             height,
             mode,
+            label_padding,
         }));
         if !SetWindowSubclass(parent, Some(notify), ID, data as usize).as_bool() {
             drop(Box::from_raw(data));
             return;
         }
         set_font(list, metrics);
+        set_tip_font(list, font);
         set_child_font(list, LVM_GETHEADER, font);
         set_child_font(list, LVM_GETEDITCONTROL, font);
     }
@@ -524,6 +750,17 @@ pub(super) fn apply(
 mod tests {
     use super::*;
 
+    #[test]
+    fn scaled_label_gap_respects_system_density_and_reset() {
+        for dpi in [96, 120, 144, 192, 240] {
+            assert_eq!(label_padding(false, Spacing::System, dpi), 0);
+            for s in [Spacing::Compact, Spacing::Normal, Spacing::Relaxed] {
+                assert_eq!(label_padding(true, s, dpi), 0);
+            }
+            let gaps = [115, 130, 150].map(|p| label_padding(true, Spacing::System, dpi * p / 100));
+            assert!(gaps[0] >= 2 && gaps[0] <= gaps[1] && gaps[1] <= gaps[2]);
+        }
+    }
     #[test]
     fn spacing_stays_out_of_other_views_and_locations() {
         let mut ui = ExplorerUi::default();

@@ -15,7 +15,8 @@ param(
     [string]$CompactPython = "python",
     [string]$ListaryBuildRoot,
     [switch]$SkipBuild,
-    [string]$BinaryPath
+    [string]$BinaryPath,
+    [string]$ZipCompiler
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -143,7 +144,68 @@ function Assert-Payload([string]$Directory,$Manifest) {
     }
 }
 
+function Find-ZipCompiler {
+    # Do not execute an arbitrary 7z.exe from the source tree or PATH.
+    # The .NET writer remains available on build machines without 7-Zip.
+    $paths = @()
+    try {
+        $registered = [Microsoft.Win32.Registry]::GetValue(
+            'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\7zFM.exe','',$null)
+        if ($registered -and [IO.Path]::IsPathFullyQualified($registered)) {
+            $paths += Join-Path (Split-Path -Parent $registered) '7z.exe'
+        }
+    } catch [System.Security.SecurityException] {} catch [System.UnauthorizedAccessException] {}
+    if ($env:ProgramFiles) { $paths += Join-Path $env:ProgramFiles '7-Zip\7z.exe' }
+    foreach ($path in $paths) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+    }
+}
+
+function New-PortableArchive([string]$Directory,[string]$Path,$Manifest,[string]$Compiler) {
+    if (Test-Path -LiteralPath $Path) { throw "Existing archive retained: $Path" }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $members = @($Manifest.files.Keys) + 'manifest.json'
+    if ($Compiler) {
+        # Deflate (method 8) remains readable by Explorer and the updater.
+        # An explicit list avoids directory entries and accidental additions.
+        Push-Location -LiteralPath $Directory
+        try {
+            & $Compiler a -tzip -mm=Deflate -mx=9 -mfb=258 -mpass=5 -mcu=on -mtc=off -mta=off -mmt=2 -bso0 -bsp0 $Path @members
+            if ($LASTEXITCODE) { throw "Portable ZIP compression failed ($LASTEXITCODE)" }
+        } finally { Pop-Location }
+    } else {
+        $compression=if([Enum]::IsDefined([IO.Compression.CompressionLevel],'SmallestSize')){
+            [IO.Compression.CompressionLevel]::SmallestSize
+        }else{[IO.Compression.CompressionLevel]::Optimal}
+        [IO.Compression.ZipFile]::CreateFromDirectory($Directory,$Path,$compression,$false)
+    }
+    # The installed payload must never contain the portable profile marker.
+    $archive=[IO.Compression.ZipFile]::Open($Path,[IO.Compression.ZipArchiveMode]::Update)
+    try {
+        if ($archive.GetEntry('portable.flag') -or (Test-Path -LiteralPath (Join-Path $Directory 'portable.flag'))) { throw 'Unexpected portable marker in the installer payload' }
+        [void]$archive.CreateEntry('portable.flag',[IO.Compression.CompressionLevel]::NoCompression)
+    } finally { $archive.Dispose() }
+    $archive=[IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $marker=$archive.GetEntry('portable.flag')
+        if (!$marker -or $marker.Length -ne 0 -or $archive.Entries.Count -ne $members.Count+1) { throw 'Invalid portable ZIP payload' }
+        foreach ($name in $members) {
+            $entry = $archive.GetEntry($name)
+            if (!$entry) { throw "Missing portable ZIP entry: $name" }
+            $stream = $entry.Open()
+            try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+            finally { $stream.Dispose() }
+            $expected = if ($name -eq 'manifest.json') {
+                (Get-FileHash -LiteralPath (Join-Path $Directory $name) -Algorithm SHA256).Hash
+            } else { $Manifest.files[$name].sha256 }
+            if ($actual -ne $expected) { throw "Portable ZIP hash mismatch: $name" }
+        }
+    } finally { $archive.Dispose() }
+}
+
 try {
+    if ($ZipCompiler) { $ZipCompiler = (Resolve-Path -LiteralPath $ZipCompiler).Path }
+    else { $ZipCompiler = Find-ZipCompiler }
     if ($Editions.Count) {
         if (-not $ListaryBuildRoot) { $ListaryBuildRoot=Join-Path $WorkDir 'listary-build' }
         $ListaryBuildRoot=[IO.Path]::GetFullPath($ListaryBuildRoot)
@@ -220,12 +282,12 @@ try {
             '点击搜索结果的名称、修改日期或大小列可切换升降序。重新排序会从全部匹配项的第一页开始显示。',
             '便携版如未看到旧版收藏和标签页，可在“≡ → 配置目录”从本机旧版或旧版文件夹导入。确认后完全退出再启动，原会话会备份到 data 下的 before-import-时间戳 目录。',
             '空间清理可从命令栏“…”或空间清理.exe 打开。“清理规则”中可开启扩展应用缓存和旧日志，重新扫描后手动勾选。',
-            '快速复制默认开启。复制本地或 NAS 小文件不生成系统撤销记录。如需系统复制，请在“≡ → 预览与操作 → 文件操作”关闭快速复制。快速移动和快速删除默认关闭。',
+            '快速复制默认开启。Rust 引擎支持大文件、文件夹和 NAS 共享，耗时较长时可查看进度并取消。快速复制不生成系统撤销记录。如需系统复制，请在“≡ → 预览与操作 → 文件操作”关闭快速复制。快速移动和快速删除默认关闭。',
             '最近关闭的标签页在重启后仍可恢复，包括关闭窗口时的文件夹。默认保留 10 条，在“≡ → 标签页 → 最近关闭的标签页”中可调整为 1 到 100 条。',
             '在“≡ → 预览与操作”中开启“悬停显示文件信息”，可查看本地文件属性和文件夹内容摘要。该选项与悬停预览文件二选一。',
             '在“查看 → 文件列表布局”中调整列表、小图标和详细信息的行距，文件区边距可单独设置。默认跟随系统，不增加边距。',
             '聊天附件在“强制保护”中按月查看，也可直接选聊天存储文件夹。附件、聊天数据库和 CAD 备份不参与回收。旧驱动和 Windows.old 请从“清理规则”打开 Windows 磁盘清理，清理旧安装后无法回退系统。',
-            '≡ → 布局 → 排序与文件夹标记，可开启缩略图下的文件夹大小、快捷排序、分辨率排序、文件夹置顶和颜色标记。',
+            '右键单个文件夹可直接置顶或设置颜色标签。在「≡ → 布局 → 排序与文件夹标记」可隐藏标记，或开启缩略图下的文件夹大小、快捷排序、分辨率排序。',
             '≡ → 标签页，可开启 Ctrl + 左键单击文件夹新建标签页。缩略图大小和 Ctrl 单击默认关闭。',
             '书签栏默认下拉。点分类或收藏文件夹的图标，再滑过相邻书签即可切换。点文件夹名称可直接打开。',
             '≡ → 布局 → 导航窗格选项，开启图钉后拖动固定项的图钉或按 Ctrl+↑ / ↓ 调整顺序。',
@@ -255,7 +317,7 @@ try {
             'Run ZSDesk.exe. Ctrl+F searches files; Alt+P toggles the preview pane; Space opens quick preview.',
             'System integration: Open folders, drives and This PC by default works independently of Use tabbed file selection dialogs. In Excel, use File > Open > Browse or Ctrl+F12. Use Back to Excel Open for read-only and repair options.',
             'Run ZSDesk.exe --cleanup. Additional app caches and logs are opt-in and require manual selection.',
-            'Fast copy for small local and NAS files is on by default and does not add a system undo entry. Turn it off under File operations to use Windows copy.',
+            'Fast copy is enabled by default for files and folders, including large files and NAS shares. Longer transfers show progress and can be cancelled. Windows handles name conflicts. Fast copy does not add a system undo entry. Turn it off under File operations to use Windows copy.',
             'Recently closed tabs persist across restarts. Under Tabs, choose a limit from 1 to 100 entries. The default is 10.',
             'Under Preview and actions, choose Show file info on hover to see local file properties and folder summaries. This turns off content previews on hover.',
             'Use View > File list layout to adjust row spacing and file area margins. The default uses Windows spacing with no added margin.',
@@ -286,24 +348,9 @@ try {
         $manifest.update_folder=$updateFolder
         Write-Json (Join-Path $stage 'manifest.json') $manifest
         Assert-Payload $stage $manifest
+        if(@($files.Keys | Where-Object { $_ -like 'engines/everything/*' -or [IO.Path]::GetFileName($_) -match '^Everything(32|64)?\.(exe|dll|lng)$' }).Count) {throw 'External search engine found in release payload'}
         $zip=Join-Path $WorkDir "$name.zip"
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $compression=if([Enum]::IsDefined([IO.Compression.CompressionLevel],'SmallestSize')){
-            [IO.Compression.CompressionLevel]::SmallestSize
-        }else{[IO.Compression.CompressionLevel]::Optimal}
-        [IO.Compression.ZipFile]::CreateFromDirectory($stage,$zip,$compression,$false)
-        # Only a ZIP is portable. The installer and offline MSI consume the
-        # unmodified staging tree and continue to use the installed profile.
-        $archive=[IO.Compression.ZipFile]::Open($zip,[IO.Compression.ZipArchiveMode]::Update)
-        try {
-            if ($archive.GetEntry('portable.flag') -or (Test-Path -LiteralPath (Join-Path $stage 'portable.flag'))) { throw 'Unexpected portable marker in the installer payload' }
-            [void]$archive.CreateEntry('portable.flag',[IO.Compression.CompressionLevel]::NoCompression)
-        } finally { $archive.Dispose() }
-        $archive=[IO.Compression.ZipFile]::OpenRead($zip)
-        try {
-            $marker=$archive.GetEntry('portable.flag')
-            if (!$marker -or $marker.Length -ne 0 -or $archive.Entries.Count -ne $files.Count+2) { throw 'Invalid portable ZIP payload' }
-        } finally { $archive.Dispose() }
+        New-PortableArchive $stage $zip $manifest $ZipCompiler
         if ($InnoCompiler) {
             $arguments=@('/Qp',"/DSourceDir=$stage","/DOutputDir=$WorkDir","/DMyAppVersion=$version","/DEdition=$edition","/DEditionName=$($definition.Name)","/DHasDesktop=$([int]$definition.Desktop)",(Join-Path $root 'packaging\windows\zsdesk.iss'))
             & $InnoCompiler @arguments 1>(Join-Path $WorkDir "installer.$edition.current.log")

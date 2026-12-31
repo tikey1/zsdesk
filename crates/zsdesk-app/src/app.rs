@@ -17,6 +17,7 @@ struct Options {
     classic: bool,
     target: Option<OsString>,
     window_location:Option<ShellLocation>,
+    detached_bounds:Option<zsdesk_core::model::explorer::WindowPlacement>,
     shell_open:bool,
     select: bool,
     mode: Mode,
@@ -35,6 +36,17 @@ fn parse(args: impl IntoIterator<Item=OsString>) -> Result<Options> {
     let mut opts = Options::default();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
+        if arg=="--detached-bounds" {
+            let raw=iter.next().context("缺少拖出窗口的坐标")?;
+            let raw=raw.to_str().filter(|s|s.len()<=64).context("无效的窗口坐标")?;
+            let [x,y,width,height]:[i32;4]=serde_json::from_str(raw).context("无效的窗口坐标")?;
+            if opts.detached_bounds.is_some() || !(480..=32767).contains(&width)
+                || !(320..=32767).contains(&height) || x.checked_add(width).is_none() || y.checked_add(height).is_none(){
+                bail!("无效的拖出窗口范围");
+            }
+            opts.detached_bounds=Some(zsdesk_core::model::explorer::WindowPlacement{x,y,width,height,maximized:false});
+            continue;
+        }
         if arg=="--window-location"{
             let value=iter.next().context("缺少窗口位置数据")?;
             let location=decode_window_location(&value)?;
@@ -76,6 +88,11 @@ fn parse(args: impl IntoIterator<Item=OsString>) -> Result<Options> {
         if arg == "--shell-open" {opts.shell_open=true; continue; }
         let target = if arg == "--this-pc" { OsString::from("shell:MyComputerFolder") } else { arg };
         if opts.target.replace(target).is_some() { bail!("只能指定一个文件或目录"); }
+    }
+    if opts.detached_bounds.is_some() && (!opts.new_window || opts.mode!=Mode::Explorer || opts.select || opts.shell_open
+        || opts.win_e || opts.focus_search || opts.integration_enable || opts.integration_refresh || opts.uninstall_integration
+        || opts.routing_apply || opts.diagnostics_main.is_some() || (opts.target.is_none() && opts.window_location.is_none())){
+        bail!("拖出窗口必须指定独立窗口和目录");
     }
     if opts.window_location.is_some()&&(!opts.new_window||opts.mode!=Mode::Explorer||opts.target.is_some()||opts.select||opts.shell_open
         ||opts.integration_enable||opts.integration_refresh||opts.uninstall_integration||opts.routing_apply||opts.win_e
@@ -196,6 +213,27 @@ pub(crate) fn runtime_profile(args:&[OsString])->Result<Option<PathBuf>>{
     if !managed(&options){return Ok(None);}
     Ok(Some(std::path::absolute(options.profile.map(|p|p.join("explorer-session.json")).unwrap_or_else(storage::config_path))?))
 }
+/// A plain Win+E only needs to activate the profile's existing window.
+pub(crate) fn direct_activation(args:&[OsString])->bool {
+    args.iter().any(|arg|arg=="--win-e") && parse(args.iter().cloned()).is_ok_and(|opts|
+        opts.win_e && !opts.new_window && !opts.focus_search && managed(&opts))
+}
+/// The host has already checked the target profile. Only explicit absolute
+/// file selections are unambiguous without a filesystem lookup.
+pub(crate) fn direct_selection(args:&[OsString])->Option<crate::instance::OpenRequest> {
+    let opts=parse(args.iter().cloned()).ok()?;
+    if !opts.select || opts.new_window || opts.focus_search || opts.mode!=Mode::Explorer || !managed(&opts) {
+        return None;
+    }
+    let target=PathBuf::from(opts.target?);
+    if !target.is_absolute(){return None;}
+    let path=std::path::absolute(target).ok()?;
+    Some(crate::instance::OpenRequest {
+        location:ShellLocation::Path(path.parent()?.to_owned()),
+        selection:Some(path.file_name()?.to_owned()),
+        selections:Vec::new(),
+    })
+}
 pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
     if args.first().is_some_and(|arg|arg=="--active-folder") {
         let profile=match &args[1..] {
@@ -265,17 +303,30 @@ pub(crate) fn run_arguments(args:Vec<OsString>,in_host:bool)->Result<()> {
         requested = Some(location);
     }
     if opts.focus_search&&crate::instance::focus_search(&config,opts.search_settings)?{return Ok(());}
+    // The host's window STA has initialized OLE. A launch can activate an
+    // existing window and return from enter() without creating a new HWND.
+    // Check for pins added since the last launch before either path.
+    if in_host && !cfg!(test) {
+        if let Ok(exe)=std::env::current_exe(){
+            match zsdesk_windows::taskbar::repair_taskbar_shortcuts(&exe,crate::edition::application_id()) {
+                Ok(0)=>{}
+                Ok(n)=>window::diagnostics::record("taskbar",&format!("pins-repaired count={n}"),None),
+                Err(e)=>window::diagnostics::record("taskbar","pin-repair-failed",Some(e.code().0)),
+            }
+        }
+    }
     // An explicit window is still independent, but when it is the first
     // window, reserve the profile during startup until its HWND is published.
     let instance = if opts.new_window { crate::instance::try_own_session(&config)? } else {
-        let Some(instance)=crate::instance::enter(&config, requested.as_ref(), selection.as_deref())? else {return Ok(());}; Some(instance)
+        let Some(instance)=crate::instance::enter(&config, requested.as_ref(), selection.as_deref(),&args)? else {return Ok(());}; Some(instance)
     };
     if !opts.new_window && !opts.focus_search && requested.is_none() && opts.profile.is_none() {
         storage::portable::offer_first_run(&config);
     }
     let loaded = if config.try_exists()? { Some(storage::load(&config)?) } else { None };
-    let session=prepare_window_session(loaded,requested,opts.new_window);
-    window::run(session, config, selection, !opts.classic,instance.is_none(),opts.focus_search.then_some(opts.search_settings))
+    let mut session=prepare_window_session(loaded,requested,opts.new_window);
+    if let Some(placement)=opts.detached_bounds {session.ui.window=Some(placement);}
+    window::run(session, config, selection, !opts.classic,instance.is_none(),opts.focus_search.then_some(opts.search_settings),opts.win_e)
 }
 
 fn prepare_window_session(saved:Option<ExplorerSession>,requested:Option<ShellLocation>,independent:bool)->ExplorerSession{
@@ -309,6 +360,19 @@ fn activate(session: &mut ExplorerSession, target: ShellLocation, fresh: bool) {
 mod tests {
     use super::*;
     #[test]
+    fn immediate_selection_only_accepts_explicit_unambiguous_requests() {
+        let item=r"C:\下载\定位, 1.txt";
+        for args in [vec!["--select",item],vec!["/select",item],vec![r"/select,C:\下载\定位, 1.txt"]] {
+            let request=direct_selection(&args.into_iter().map(OsString::from).collect::<Vec<_>>()).unwrap();
+            assert_eq!(request.location,ShellLocation::Path(r"C:\下载".into()));
+            assert_eq!(request.selection,Some(OsString::from("定位, 1.txt")));
+        }
+        for args in [vec!["--new-window","--select",item],vec!["--select","relative.txt"],
+            vec!["--shell-open",item],vec!["--select",r"C:\"],vec!["--focus-search","--select",item]] {
+            assert!(direct_selection(&args.into_iter().map(OsString::from).collect::<Vec<_>>()).is_none());
+        }
+    }
+    #[test]
     fn cold_reveal_and_live_packet_address_the_same_file() {
         let profile=std::path::Path::new(r"C:\profiles\测试\explorer-session.json");
         let folder=std::path::Path::new(r"D:\微信文件\2026-11");
@@ -324,6 +388,20 @@ mod tests {
         assert!(!plain.select);
         assert_eq!(plain.target.as_deref(),Some(folder.as_os_str()));
         assert!(crate::explorer_forwarder::launch_arguments(profile,folder,&[PathBuf::from(r"D:\other\wrong.pdf")],false).is_err());
+    }
+    #[test]
+    fn detached_bounds_are_local_to_an_explicit_new_window(){
+        let parse_bounds=|args:&[&str]|parse(args.iter().map(OsString::from));
+        let opts=parse_bounds(&["--new-window","--this-pc","--detached-bounds","[-1370,12,1050,700]"]).unwrap();
+        let b=opts.detached_bounds.unwrap();
+        assert_eq!((b.x,b.y,b.width,b.height,b.maximized),(-1370,12,1050,700,false));
+        for raw in ["[0,0,479,700]","[0,0,700,0]","[2147483647,0,700,600]","[1,2,3]","junk"] {
+            assert!(parse_bounds(&["--new-window","--this-pc","--detached-bounds",raw]).is_err());
+        }
+        for mode in ["--win-e","--select","--quick-search","--desktop"]{
+            assert!(parse_bounds(&["--new-window","--this-pc","--detached-bounds","[0,0,800,600]",mode]).is_err());
+        }
+        assert!(parse_bounds(&["--this-pc","--detached-bounds","[0,0,800,600]"]).is_err());
     }
     #[test]fn typed_window_location_preserves_namespace_identity(){
         let location=ShellLocation::Shell{parsing_name:String::new(),title:"设备存储 中文".into(),pidl:Some(vec![4,0,7,9,0,0])};
@@ -363,6 +441,10 @@ mod tests {
         let options=parse(["--win-e"].map(OsString::from)).unwrap();
         assert!(options.win_e && options.target.is_none() && options.mode==Mode::Explorer);
         for args in [["--win-e","--background"],["--win-e","--integration-refresh"]] {assert!(parse(args.map(OsString::from)).is_err());}
+        assert!(direct_activation(&["--win-e".into(),"--profile-dir".into(),r"C://test".into()]));
+        for args in [vec!["--new-window","--win-e"],vec!["--win-e",r"C://test"],vec!["--shell-open",r"C://test"]] {
+            assert!(!direct_activation(&args.into_iter().map(OsString::from).collect::<Vec<_>>()));
+        }
     }
     #[test]
     fn reveal_preserves_other_tabs_and_reuses_open_location() {

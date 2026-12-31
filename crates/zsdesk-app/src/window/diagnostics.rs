@@ -7,6 +7,9 @@ use windows::Win32::{Foundation::{CloseHandle,HANDLE,WAIT_OBJECT_0,WAIT_ABANDONE
     System::Threading::{CreateMutexW,ReleaseMutex,WaitForSingleObject}};
 
 const MAX_LOG_BYTES:u64=256*1024;
+// Keep a burst of events and the two-second search report refresh on one
+// writer, but release its thread, OS handle and queue when the app is idle.
+const WRITER_IDLE:Duration=Duration::from_secs(5);
 const CLASS:PCWSTR=windows::core::w!("ZSDesk.Diagnostics.Window");
 const TEXT_ID:usize=7100;
 const REFRESH_ID:usize=7101;
@@ -45,6 +48,47 @@ pub(crate) fn directory()->PathBuf {
         .unwrap_or_else(||dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join(crate::edition::profile_name()).join("diagnostics"))
 }
 
+const HOST_FAULT:&str="main-last-fault.json";
+const HOST_PANIC:&str="main-last-panic.json";
+
+pub(crate) fn install_host_reports() {
+    static INSTALLED:std::sync::Once=std::sync::Once::new();
+    INSTALLED.call_once(||{
+        let root=directory();
+        if fs::create_dir_all(&root).is_err(){return;}
+        if let Err(error)=zsdesk_windows::shell::menu::install_host_fault_report(&root.join(HOST_FAULT)){
+            record("host","fault-report-unavailable",Some(error.code().0));
+        }
+        // A panic crossing a window callback can abort before the asynchronous
+        // logger runs. Keep the source location, never the payload or user paths.
+        let path=root.join(HOST_PANIC);
+        let previous=std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info|{
+            if let Some(site)=info.location(){
+                let source=site.file().rsplit(['\\','/']).next().unwrap_or_default();
+                let value=serde_json::json!({
+                    "version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),
+                    "tid":unsafe{windows::Win32::System::Threading::GetCurrentThreadId()},
+                    "time_unix_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
+                    "source":source,"line":site.line(),"column":site.column()
+                });
+                let _=fs::write(&path,value.to_string());
+            }
+            previous(info);
+        }));
+    });
+}
+
+fn host_reports(root:&Path)->serde_json::Value {
+    use std::io::Read;
+    let read=|name:&str|->Option<serde_json::Value>{
+        let file=fs::File::open(root.join(name)).ok()?;
+        let value:serde_json::Value=serde_json::from_reader(file.take(4096)).ok()?;
+        value.is_object().then_some(value)
+    };
+    serde_json::json!({"last_unhandled_exception":read(HOST_FAULT),"last_panic_including_caught":read(HOST_PANIC)})
+}
+
 /// Covers check/rotate/append across app instances; acquired only by background I/O.
 struct LogFileGuard(HANDLE);
 impl Drop for LogFileGuard {fn drop(&mut self){let _=unsafe{ReleaseMutex(self.0)};let _=unsafe{CloseHandle(self.0)};}}
@@ -77,15 +121,36 @@ fn write_result(result:std::io::Result<()>) {
         Err(error)=>{state.io_failures=state.io_failures.saturating_add(1);state.last_io_error=Some(error.to_string());},
     }
 }
+impl Logger {
+    // All producers enqueue while holding the logger lock. A timeout alone
+    // cannot retire the writer: a producer may have sent since recv_timeout
+    // returned. Check the queue again under that same lock, then either
+    // process the message or detach this writer before accepting new work.
+    fn after_idle(&mut self,receiver:&mpsc::Receiver<LogMessage>)->Option<LogMessage> {
+        if let Ok(message)=receiver.try_recv(){return Some(message);}
+        self.sender=None;
+        self.thread=None;
+        None
+    }
+}
+fn next_message(receiver:&mpsc::Receiver<LogMessage>)->Option<LogMessage> {
+    match receiver.recv_timeout(WRITER_IDLE) {
+        Ok(message)=>Some(message),
+        Err(mpsc::RecvTimeoutError::Disconnected)=>None,
+        Err(mpsc::RecvTimeoutError::Timeout)=>logger().lock().unwrap_or_else(|e|e.into_inner()).after_idle(receiver),
+    }
+}
 pub(crate) fn initialize() {
-    let Some(mut state)=try_logger()else{return;};
+    if let Some(mut state)=try_logger(){start_writer(&mut state);}
+}
+fn start_writer(state:&mut Logger) {
     if state.thread.as_ref().is_some_and(|thread|!thread.is_finished()){return;}
     if state.retry_after.is_some_and(|deadline|Instant::now()<deadline){return;}
     state.sender=None;
     if let Some(thread)=state.thread.take(){let _=thread.join();}
     let (sender,receiver)=mpsc::sync_channel::<LogMessage>(128);let root=directory();
     match std::thread::Builder::new().name("zsdesk-diagnostics".into()).spawn(move||{
-        while let Ok(message)=receiver.recv(){match message{
+        while let Some(message)=next_message(&receiver){match message{
             LogMessage::Entry(line)=>write_result(append(&root,&line)),
             LogMessage::Flush(done)=>{let _=done.try_send(());},
             LogMessage::Snapshot{window,token,sequence,kind,result}=>{
@@ -102,25 +167,32 @@ pub(crate) fn initialize() {
         Err(error)=>{state.initialization_error=Some(error.to_string());state.retry_after=Some(Instant::now()+Duration::from_secs(2));},
     }
 }
-fn sender()->Option<mpsc::SyncSender<LogMessage>> {
-    initialize();try_logger().and_then(|state|state.sender.clone())
+fn enqueue(message:LogMessage)->bool {
+    let state=if matches!(&message,LogMessage::Flush(_)) {
+        // Shutdown may race the last update of the write counters. Take the
+        // lock only for enqueueing, and never restart a fully drained writer.
+        logger().lock().unwrap_or_else(|error|error.into_inner())
+    } else {
+        let Some(mut state)=try_logger()else{return false;};
+        start_writer(&mut state);
+        state
+    };
+    state.sender.as_ref().is_some_and(|sender|sender.try_send(message).is_ok())
 }
 /// Never enumerates files, acquires the file mutex or waits for another thread.
 pub(crate) fn record(component:&str,phase:&str,code:Option<i32>) {
-    let Some(sender)=sender()else{DROPPED.fetch_add(1,Ordering::Relaxed);return;};
     let millis=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
     let dropped=DROPPED.swap(0,Ordering::Relaxed);
     let value=serde_json::json!({"time_unix_ms":millis,"pid":std::process::id(),
         "version":env!("CARGO_PKG_VERSION"),"component":component.chars().take(64).collect::<String>(),
         "phase":phase.chars().take(512).collect::<String>(),"hresult":code.map(|v|format!("0x{:08X}",v as u32)),
         "dropped_events":dropped});
-    if sender.try_send(LogMessage::Entry(value.to_string())).is_err(){DROPPED.fetch_add(dropped.saturating_add(1),Ordering::Relaxed);}
+    if !enqueue(LogMessage::Entry(value.to_string())){DROPPED.fetch_add(dropped.saturating_add(1),Ordering::Relaxed);}
 }
 /// Call only after all visible components have finished, not from WM_CLOSE.
 pub(crate) fn flush_at_shutdown() {
-    let Some(sender)=try_logger().and_then(|state|state.sender.clone())else{return;};
     let (done,ready)=mpsc::sync_channel(1);
-    if sender.try_send(LogMessage::Flush(done)).is_ok(){let _=ready.recv_timeout(Duration::from_millis(300));}
+    if enqueue(LogMessage::Flush(done)){let _=ready.recv_timeout(Duration::from_millis(300));}
 }
 fn status_text()->String {
     let Some(state)=try_logger()else{return zsdesk_core::i18n::text("诊断状态正在更新").into();};
@@ -130,9 +202,13 @@ fn log_tail(path:&Path)->String {
     use std::io::{Read,Seek,SeekFrom};
     let Ok(mut file)=fs::File::open(path)else{return String::new();};
     let Ok(size)=file.metadata().map(|metadata|metadata.len())else{return String::new();};
-    if size>32768{let _=file.seek(SeekFrom::Start(size-32768));}
-    let mut bytes=Vec::new();let _=file.take(32768).read_to_end(&mut bytes);
-    String::from_utf8_lossy(&bytes).into_owned()
+    // Read one extra byte to distinguish an exact line boundary from the
+    // middle of a JSON record (possibly in the middle of a UTF-8 character).
+    const LIMIT:u64=32768;
+    if size>LIMIT && file.seek(SeekFrom::Start(size-LIMIT-1)).is_err(){return String::new();}
+    let mut bytes=Vec::new();let _=file.take(LIMIT+1).read_to_end(&mut bytes);
+    let start=if size>LIMIT{bytes.iter().position(|&b|b==b'\n').map_or(bytes.len(),|i|i+1)}else{0};
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
 }
 fn report(root:&Path)->String {
     let (current,previous)=match lock_files(root) {
@@ -141,7 +217,8 @@ fn report(root:&Path)->String {
     };
     let menu=crate::context_menu_process::read_recent_diagnostics();
     let body=serde_json::to_string_pretty(&menu).unwrap_or_default();
-    let text=zsdesk_core::tr_format!("ZSDesk {} {}\r\n本地诊断日志\r\n\r\n日志目录：{}\r\n\r\n记录状态\r\n{}\r\n\r\n右键菜单诊断\r\n{}\r\n\r\n最近事件\r\n{}\r\n\r\n上一代事件\r\n{}", env!("CARGO_PKG_VERSION"), crate::edition::name(), root.display(), status_text(), body, current, previous);
+    let host=serde_json::to_string_pretty(&host_reports(root)).unwrap_or_default();
+    let text=zsdesk_core::tr_format!("ZSDesk {} {}\r\n本地诊断日志\r\n\r\n日志目录：{}\r\n\r\n记录状态\r\n{}\r\n\r\n主程序异常记录\r\n{}\r\n\r\n右键菜单诊断\r\n{}\r\n\r\n最近事件\r\n{}\r\n\r\n上一代事件\r\n{}", env!("CARGO_PKG_VERSION"), crate::edition::name(), root.display(), status_text(), host, body, current, previous);
     let text=if text.chars().count()>200_000 {text.chars().take(200_000).chain(zsdesk_core::i18n::text("\r\n日志显示已截断，可在日志目录查看完整记录。").chars()).collect()}else{text};
     text.replace("\r\n","\n").replace('\n',"\r\n")
 }
@@ -157,7 +234,7 @@ fn request_report(hwnd:HWND,pointer:*mut DiagnosticWindow) {
     let(token,mailbox,kind)=unsafe{((*pointer).token,(*pointer).mailbox.clone(),(*pointer).kind.clone())};
     let sequence=mailbox.latest.fetch_add(1,Ordering::AcqRel).wrapping_add(1);
     mailbox.pending.store(true,Ordering::Release);
-    let queued=sender().is_some_and(|sender|sender.try_send(LogMessage::Snapshot{window:hwnd.0 as isize,token,sequence,kind,result:Arc::downgrade(&mailbox)}).is_ok());
+    let queued=enqueue(LogMessage::Snapshot{window:hwnd.0 as isize,token,sequence,kind,result:Arc::downgrade(&mailbox)});
     if !queued {
         mailbox.pending.store(false,Ordering::Release);
         *mailbox.reply.lock().unwrap_or_else(|error|error.into_inner())=Some((sequence,zsdesk_core::tr_format!("诊断报告暂不可用，请稍后刷新。\r\n\r\n{}", status_text())));
@@ -303,6 +380,112 @@ unsafe extern "system" fn procedure(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostic_tail_keeps_only_whole_lines()->std::io::Result<()> {
+        let path=std::env::temp_dir().join(format!("zsdesk-tail-{}.jsonl",std::process::id()));
+        for n in [32766,32767,32768]{
+            let entry=format!("{}\n","a".repeat(n));
+            fs::write(&path,format!("中文\n{entry}"))?;
+            assert_eq!(log_tail(&path),if n<32768{entry}else{String::new()});
+        }
+        fs::remove_file(path)
+    }
+    #[test]
+    #[ignore="Private child for the main application fault-report test"]
+    fn host_report_child_entry()->anyhow::Result<()> {
+        #[link(name="kernel32")]
+        unsafe extern "system"{
+            fn SetErrorMode(mode:u32)->u32;
+            fn RaiseException(code:u32,flags:u32,count:u32,arguments:*const usize);
+        }
+        let mode=std::env::var("ZSDESK_TEST_HOST_REPORT")?;
+        let root=PathBuf::from(std::env::var_os("ZSDESK_DIAGNOSTICS_ROOT").context("test root")?);
+        anyhow::ensure!(root.is_absolute() && root.file_name()==Some("host-report-fixture".as_ref()));
+        unsafe{SetErrorMode(0x0003);}
+        install_host_reports();
+        if mode=="fault"{
+            let _=std::panic::catch_unwind(||panic!("private-payload-must-not-appear"));
+            unsafe{RaiseException(0xe0425344,1,0,std::ptr::null());}
+            anyhow::bail!("test exception unexpectedly returned");
+        }
+        anyhow::ensure!(mode=="restart");
+        let text=report(&root);
+        anyhow::ensure!(text.contains("0xE0425344") && text.contains("diagnostics.rs"));
+        anyhow::ensure!(!text.contains("private-payload-must-not-appear"));
+        Ok(())
+    }
+    #[test]
+    #[ignore="Exercises the native exception filter only in a disposable subprocess"]
+    fn native_host_report_survives_restart()->anyhow::Result<()> {
+        use std::{os::windows::process::CommandExt,process::{Command,Stdio}};
+        let root=PathBuf::from(std::env::var_os("ZSDESK_NATIVE_TEST_OUTPUT").context("isolated output")?)
+            .join("host-report-fixture");
+        anyhow::ensure!(root.is_absolute() && !root.exists());
+        fs::create_dir_all(&root)?;
+        let run=|mode:&str|->anyhow::Result<_>{
+            let mut child=Command::new(std::env::current_exe()?)
+                .args(["window::diagnostics::tests::host_report_child_entry","--ignored","--exact","--nocapture"])
+                .env("ZSDESK_TEST_HOST_REPORT",mode).env("ZSDESK_DIAGNOSTICS_ROOT",&root)
+                .env("ZSDESK_MENU_ROOT",root.join("menus")).creation_flags(0x08000000)
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            Ok((child.id(),child.wait()?))
+        };
+        let (pid,exit)=run("fault")?;
+        assert_eq!(exit.code().map(|v|v as u32),Some(0xe0425344));
+        let before=host_reports(&root);
+        let fault=&before["last_unhandled_exception"];
+        assert_eq!(fault["pid"],pid);
+        assert_eq!(fault["exception_code"],"0xE0425344");
+        assert!(fault["module_known"]==true && fault["time_unix_ms"].is_u64());
+        assert_eq!(before["last_panic_including_caught"]["source"],"diagnostics.rs");
+        anyhow::ensure!(run("restart")?.1.success());
+        assert_eq!(before,host_reports(&root));
+        Ok(())
+    }
+    #[test]
+    fn diagnostics_timeout_drains_late_entry_and_flush_before_retiring() {
+        let (sender,receiver)=mpsc::sync_channel(2);
+        let mut state=Logger{sender:Some(sender),..Logger::default()};
+        assert!(matches!(receiver.recv_timeout(Duration::ZERO),Err(mpsc::RecvTimeoutError::Timeout)));
+        // Both sends win the lock between the timeout and the idle check.
+        let (done,ready)=mpsc::sync_channel(1);
+        let tx=state.sender.as_ref().unwrap();
+        assert!(tx.try_send(LogMessage::Entry("late".into())).is_ok());
+        assert!(tx.try_send(LogMessage::Flush(done)).is_ok());
+        assert!(matches!(state.after_idle(&receiver),Some(LogMessage::Entry(text)) if text=="late"));
+        assert!(state.sender.is_some());
+        let Some(LogMessage::Flush(done))=state.after_idle(&receiver)else{panic!("flush was lost")};
+        done.try_send(()).unwrap();
+        assert_eq!(ready.try_recv(),Ok(()));
+        assert!(state.after_idle(&receiver).is_none());
+        assert!(state.sender.is_none() && state.thread.is_none());
+        assert!(matches!(receiver.try_recv(),Err(mpsc::TryRecvError::Disconnected)));
+    }
+    #[test]
+    #[ignore="Run alone with a private ZSDESK_DIAGNOSTICS_ROOT"]
+    fn native_diagnostics_writer_restarts_after_idle()->anyhow::Result<()> {
+        use anyhow::{Context,ensure};
+        let root=PathBuf::from(std::env::var_os("ZSDESK_DIAGNOSTICS_ROOT").context("isolated diagnostics")?);
+        ensure!(root.is_absolute());
+        let tag=format!("writer-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos());
+        let write=|round:usize|->anyhow::Result<()> {
+            record(&tag,&format!("round-{round}"),None);
+            flush_at_shutdown();
+            let records=fs::read_to_string(root.join("events.current.jsonl"))?;
+            ensure!(records.lines().filter(|line|line.contains(&tag)).count()==round);
+            Ok(())
+        };
+        write(1)?;
+        let deadline=Instant::now()+WRITER_IDLE+Duration::from_secs(4);
+        while logger().lock().unwrap().thread.is_some(){
+            ensure!(Instant::now()<deadline,"idle writer was not retired");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        flush_at_shutdown();
+        ensure!(logger().lock().unwrap().sender.is_none(),"flush revived an idle writer");
+        write(2)?;
+        Ok(())
+    }
     #[test]
     fn diagnostics_rotation_keeps_two_bounded_generations()->std::io::Result<()> {
         let root=std::env::temp_dir().join(format!("zsdesk-logs-{}",SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));

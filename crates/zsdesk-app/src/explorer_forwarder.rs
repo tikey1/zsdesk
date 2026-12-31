@@ -152,14 +152,14 @@ pub fn owns_integration(profile:&Path)->bool{
 /// the resident listener even when the last file window closes.
 pub(crate) fn permanent_enabled(profile:&Path)->bool{
     !crate::edition::desktop_only() && owns_integration(profile)
-        && crate::storage::load(profile).is_ok_and(|session|session.ui.forward_unhandled_windows)
+        && crate::storage::background_options(profile).permanent
 }
 fn forwarding_policy(registered:bool,window_open:bool,permanent:bool,temporary:bool)->bool{
     if registered{permanent}else{window_open&&temporary}
 }
-pub(crate) fn enabled(profile:&Path)->bool{
-    !crate::edition::desktop_only()&&crate::storage::load(profile).is_ok_and(|session|
-        forwarding_policy(owns_integration(profile),find_target(profile).is_some(),session.ui.forward_unhandled_windows,session.ui.forward_while_running))
+pub(crate) fn enabled_for(profile:&Path,owned:bool,options:crate::storage::BackgroundOptions)->bool{
+    !crate::edition::desktop_only()&&forwarding_policy(owned,!owned && options.temporary && find_target(profile).is_some(),
+        options.permanent,options.temporary)
 }
 struct Apartment;
 impl Drop for Apartment{fn drop(&mut self){unsafe{CoUninitialize();}}}
@@ -200,7 +200,7 @@ fn read_snapshot(browser:&IWebBrowser2,window:HWND,pid:u32)->windows::core::Resu
     snapshot_for_handoff(browser,window,pid,None)
 }
 #[derive(Clone,Copy)]
-struct Observation { origin: Origin, awaiting_display: bool }
+struct Observation { origin: Origin }
 fn snapshot_for_handoff(browser:&IWebBrowser2,window:HWND,pid:u32,observing:Option<Observation>)->windows::core::Result<Snapshot>{
     let busy=unsafe{browser.Busy()}.is_ok_and(|busy|busy.as_bool());
     if busy && observing.is_none(){return Err(E_PENDING.into());}
@@ -208,8 +208,7 @@ fn snapshot_for_handoff(browser:&IWebBrowser2,window:HWND,pid:u32,observing:Opti
     // already has the /select target. Prefer the live view and fall back to
     // Automation on providers that do not expose IShellBrowser.
     let (folder,selected)=match native_folder_location(browser,window) {
-        Ok((folder,selected)) if folder.is_absolute() && selected.is_empty()
-            && !observing.is_some_and(|o| o.awaiting_display && o.origin == Origin::Codex)=>{
+        Ok((folder,selected)) if folder.is_absolute() && selected.is_empty()=>{
             // During startup the two interfaces may publish in either order.
             // Only supplement a selection for the very same physical folder.
             let items=automation_location(browser).ok()
@@ -279,7 +278,10 @@ fn snapshots(shell:&IShellWindows)->Result<Snapshots>{
 fn snapshots_for(shell:&IShellWindows,requested:Option<&HashMap<isize,Observation>>)->Result<Snapshots>{
     let mut result=Vec::new();let mut counts=HashMap::new();
     let explorer=PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(||r"C:\Windows".into())).join("explorer.exe");
-    for index in 0..unsafe{shell.Count()?}.clamp(0,128){
+    // The newest Explorer registration is usually at the end. Limiting a
+    // long-running session to the first 128 entries lost every later open.
+    let count=unsafe{shell.Count()?}.max(0);
+    for index in (count.saturating_sub(512).max(0)..count).rev(){
         let Ok(dispatch)=(unsafe{shell.Item(&VARIANT::from(index))})else{continue;};
         let Ok(browser)=dispatch.cast::<IWebBrowser2>()else{continue;};
         let Ok(handle)=(unsafe{browser.HWND()})else{continue;};
@@ -628,9 +630,12 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
     let mut status=ForwardingStatus::default();
     let mut reconnect_error=None;
     let mut refresh=Instant::now()-Duration::from_secs(3);let mut heartbeat=Instant::now();let mut forwarded=0u64;
+    let mut temporary=false;
+    let mut reconnect_once=true;
     while signal.pulse(){
         if refresh.elapsed()>=Duration::from_secs(2){
-            enabled=self::enabled(&profile);
+            temporary=!owns_integration(&profile);
+            enabled=enabled_for(&profile,!temporary,crate::storage::background_options(&profile));
             if signal.stopped(){break;}
             refresh=Instant::now();
             if !enabled{guard.take();shell=None;candidates.clear();status.publish(&profile,false,forwarded,None,None);}
@@ -642,7 +647,7 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
             }
         }
         // A temporary session must not reopen ZSDesk after its last window closes.
-        if enabled&&find_target(&profile).is_none()&&!owns_integration(&profile){
+        if enabled&&temporary&&find_target(&profile).is_none(){
             enabled=false;guard.take();shell=None;candidates.clear();status.publish(&profile,false,forwarded,None,None);
         }
         if enabled{
@@ -652,11 +657,21 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                 let reason="窗口可见性守护已断开，正在重新连接";
                 status.publish(&profile,false,forwarded,Some(reason),None);
                 crate::window::diagnostics::record("explorer-forwarding","guard-disconnected",None);
-                // Keep the two-second retry cadence if startup itself fails.
+                // Reconnect a previously healthy helper promptly. A failing
+                // startup keeps the normal two-second backoff.
+                if reconnect_once {
+                    reconnect_once=false;
+                    refresh=Instant::now()-Duration::from_secs(3);
+                    continue;
+                }
             }
             if let Some(guard)=&guard{
-                if beat{heartbeat=Instant::now();}
+                if beat{heartbeat=Instant::now();reconnect_once=true;}
                 for event in guard.events(){match event{
+                    Event::Skipped{origin,reason}=>{
+                        crate::window::diagnostics::record("explorer-forwarding",
+                            &format!("source-skipped origin={origin:?} reason={reason}"),None);
+                    },
                     Event::Prepared(lease)=>{candidates.insert(lease.id,Candidate::new(lease));},
                     Event::Hidden(lease)=>{if let Some(candidate)=candidates.get_mut(&lease.id){candidate.lease=lease;candidate.hidden=true;}},
                     Event::Closed{lease}=>{
@@ -676,9 +691,9 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                     Event::Restored{lease,reason}=>{
                         let Some(candidate)=candidates.remove(&lease) else { continue; };
                         if !candidate.hidden {
-                            if reason=="lease-expired-or-interrupted"||reason=="preparation-expired"{
+                            if reason!="source-closed"{
                                 crate::window::diagnostics::record("explorer-forwarding",&format!(
-                                    "source-not-ready-or-interrupted origin={:?} elapsed_ms={}", candidate.lease.origin, visibility_guard::now().saturating_sub(candidate.prepared_at)),None);
+                                    "source-not-ready-or-interrupted reason={reason} origin={:?} elapsed_ms={}", candidate.lease.origin, visibility_guard::now().saturating_sub(candidate.prepared_at)),None);
                             }
                             continue;
                         }
@@ -704,7 +719,7 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
                 if !candidates.is_empty(){
                     if shell.is_none(){shell=unsafe{CoCreateInstance::<_,IShellWindows>(&ShellWindows,None,CLSCTX_LOCAL_SERVER)}.ok();}
                     let requested:HashMap<_,_>=candidates.values().filter(|c|!c.committed && guard.active(&c.lease))
-                        .map(|c|(c.lease.identity.window,Observation{origin:c.lease.origin,awaiting_display:c.displayed_at.is_none()})).collect();
+                        .map(|c|(c.lease.identity.window,Observation{origin:c.lease.origin})).collect();
                     if let Some(value)=shell.as_ref().filter(|_|!requested.is_empty()){match snapshots_for(value,Some(&requested)){
                         Ok(mut batch)=>{
                             reconnect_error=None;
@@ -758,7 +773,9 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
         if candidates.is_empty() { shell=None;dispatch = Dispatch::default();reconnect_error=None; }
         // Each pass crosses process boundaries. Once a folder is
         // confirmed we only need to catch a late /select, not poll at 200 Hz.
-        let interval = if candidates.is_empty() { 25 }
+        // The pipe reader unparks on every event. Idle polling only has to
+        // maintain the heartbeat, not rediscover windows every 25 ms.
+        let interval = if candidates.is_empty() { if temporary {100} else {250} }
             else if candidates.values().any(|c| !c.hidden && visibility_guard::now().saturating_sub(c.prepared_at)<c.lease.paint_budget()) { 15 }
             else if candidates.values().all(|c| !c.hidden && visibility_guard::now().saturating_sub(c.lease.started)>1000) { 250 }
             else if candidates.values().all(|c| !c.hidden || c.confirmed || c.committed) { 80 }
@@ -772,11 +789,14 @@ fn run_forwarder(profile:PathBuf,signal:Arc<supervisor::Progress>){
 // One writer per worker. A restarted worker publishes its initial state even
 // when the previous worker stopped with identical counters.
 #[derive(Default)]
-struct ForwardingStatus {
+pub(crate) struct ForwardingStatus {
     last: Option<(bool, u64, Option<String>, Option<u32>)>,
     retry_after: Option<Instant>,
 }
 impl ForwardingStatus {
+    pub(crate) fn disabled(&mut self,profile:&Path){
+        self.publish(profile,false,0,None,None);
+    }
     fn publish(&mut self, profile:&Path,active:bool,forwarded:u64,error:Option<&str>,guard_pid:Option<u32>){
         let state = (active, forwarded, error.map(str::to_owned), guard_pid);
         if self.last.as_ref() == Some(&state) && self.retry_after.is_none_or(|at| Instant::now() < at) {

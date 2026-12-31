@@ -2,7 +2,7 @@
 
 # ZSDesk
 
-> **Fork 说明**：本仓库是 [`qiu7824/zsdesk`](https://github.com/qiu7824/zsdesk) 的 fork（已同步至 v0.5.6），
+> **Fork 说明**：本仓库是 [`qiu7824/zsdesk`](https://github.com/qiu7824/zsdesk) 的 fork（已同步至 v0.5.8），
 > 目标为把 UI 从 ZSUI 迁移到 [`ghboke/core-ui`](https://github.com/ghboke/core-ui)、将图片预览与
 > GuoheView强关联，并采用 Windows 10 / WinUI 3 / Fluent 风格；
 > 仅构建 x86-64、仅保留文件管理器。当前构建仍包含 ZSUI（MPL-2.0）依赖，

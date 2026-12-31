@@ -13,6 +13,7 @@ use zsdesk_core::model::explorer::ShellViewState;
 #[path="context_menu_background.rs"]mod background_view;
 #[path="context_menu_child.rs"]mod child;
 #[path="context_menu_common.rs"]mod common;
+#[path="context_menu_zip.rs"]mod zip_task;
 #[path="context_menu_prewarm.rs"]pub(crate) mod prewarm;
 use child::OwnedChild as Child;
 
@@ -310,6 +311,7 @@ pub fn failure_code(error:&anyhow::Error)->windows::core::HRESULT{
 }
 pub fn failure_message(error:&anyhow::Error)->String{
     if let Some(failure)=error.downcast_ref::<MenuFailure>(){
+        if failure.phase=="worker-exit"{return failure.detail.clone();}
         let action=if failure.invoked{"右键菜单命令执行失败"}else{match failure.phase.as_str(){
             "binding"=>"无法获取当前位置的系统菜单","populating"=>"系统菜单项目加载失败","tracking"=>"系统菜单显示失败",_=>"系统菜单未完成",
         }};
@@ -569,6 +571,7 @@ impl Client{
         let value=serde_json::json!({"schema":"ZSDesk.MenuDiagnostics.v1","timestamp_unix_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|time|time.as_millis()as u64),
             "parent_pid":std::process::id(),"worker_pid":self.pid(),"worker_created":self.child_created,"owner_class":self.owner_class,"mode":self.mode,"selection_count":self.item_count,
             "phase":self.last_status.as_ref().map(|status|status.phase.as_str()).unwrap_or("launch"),"worker_exit_code":exit,
+            "outcome":self.last_status.as_ref().and_then(|status|status.outcome),
             "error_phase":self.last_status.as_ref().and_then(|status|status.error_phase.as_deref()),"error_hresult":self.last_status.as_ref().and_then(|status|status.error_hresult).map(|code|format!("0x{:08X}",code as u32)),
             "worker_exit_hex":exit.map(|code|format!("0x{:08X}",code as u32)),"committed":self.committed,
             "bind_microseconds":self.last_status.as_ref().map(|status|status.bind_microseconds),"populate_microseconds":self.last_status.as_ref().map(|status|status.populate_microseconds),
@@ -612,13 +615,14 @@ impl Client{
             if !exit.success(){
                 let code=exit.code();
                 let detail=match code{
-                    Some(c) if c as u32==0xc0000005=>"右键菜单进程发生内存访问冲突（0xC0000005）".to_owned(),
-                    Some(c)=>format!("右键菜单进程异常退出（0x{:08X}）",c as u32),
-                    None=>"右键菜单进程异常退出".to_owned(),
+                    Some(c) if c as u32==0xc0000005=>zsdesk_core::i18n::text("内存访问冲突 0xC0000005").to_owned(),
+                    Some(c)=>format!("0x{:08X}",c as u32),
+                    None=>zsdesk_core::i18n::text("无退出码").to_owned(),
                 };
+                let detail=zsdesk_core::tr_format!("系统扩展菜单异常退出（{}），文件管理窗口可继续使用。",detail);
                 let saved=self.record(code,Some(&detail));
-                let detail=if saved{format!("{detail}；已保存本次故障记录")}else{detail};
-                return Some(Err(MenuFailure{phase:self.last_status.as_ref().map(|s|s.phase.clone()).unwrap_or_else(||"launch".into()),
+                let detail=if saved{format!("{detail}{}",zsdesk_core::i18n::text("已保存本次故障记录。"))}else{detail};
+                return Some(Err(MenuFailure{phase:"worker-exit".into(),
                     code,detail,invoked:self.committed}.into()));
             }
             let error=if let Some(status)=self.last_status.as_ref().filter(|status|matches!(status.phase.as_str(),"done"|"idle")){status.error.clone()}
@@ -831,8 +835,8 @@ impl Worker<'_>{
         })();result.map_err(|error|windows::core::Error::new(windows::core::HRESULT(0x80004004u32 as i32),error.to_string()))
     }
 }
-/// A desktop fence is a child of Explorer's view. Keep the temporary menu
-/// independent of the Shell desktop when the source has a foreign root.
+/// Keep the temporary menu owner aligned with the source window's root rather
+/// than the Shell desktop when the source has a foreign root.
 fn popup_owner(source: HWND) -> Option<HWND> {
     let root = unsafe { GetAncestor(source, GA_ROOT) };
     let (mut source_pid, mut root_pid) = (0, 0);
@@ -979,12 +983,12 @@ unsafe extern "system" fn procedure(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRES
             }
             #[cfg(test)]if matches!(state.request.probe.as_deref(),Some("modern-owner-copy"|"modern-expand-copy"|"modern-owner-new-folder"|"modern-owner-static-probe"|"modern-owner-properties"|"modern-owner-extension"))&&state.menu_open.get(){
                 if let Some(command)=state.command.take(){
-                    if state.request.probe.as_deref()==Some("modern-owner-copy") && zsdesk_windows::shell::menu::drawn_menu_open() {
-                        if isolation_tests::click_drawn_copy(command).is_some() {
+                    if matches!(state.request.probe.as_deref(),Some("modern-owner-copy"|"modern-owner-new-folder")) && zsdesk_windows::shell::menu::drawn_menu_open() {
+                        if isolation_tests::click_drawn_command(command).is_some() {
                             state.classic_commands.set(state.classic_commands.get()+1);
                         } else {
                             let snap=zsdesk_windows::shell::menu::drawn_menu_snapshot();
-                            eprintln!("Missing copy target: id={command} root={:?} toolbar={:?}",isolation_tests::private_drawn_window(),
+                            eprintln!("Missing drawn command: id={command} root={:?} toolbar={:?}",isolation_tests::private_drawn_window(),
                                 snap["levels"][0]["toolbar"].as_array().map(|buttons|buttons.iter().map(|b| (&b["id"], &b["enabled"])).collect::<Vec<_>>()));
                             let _=zsdesk_windows::shell::menu::dismiss_active_menu(hwnd);
                         }
@@ -1065,6 +1069,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
     zsdesk_windows::theme::set_dark_frame(window, dark);
     state.status.window=window.0 as isize;unsafe{SetTimer(Some(window),1,15,None);}
     state.status.timing.worker_setup_microseconds=micros(setup.elapsed());
+    let mut zip_inputs=None;
     let result=(||->Result<MenuOutcome>{
         let mut request=state.request.clone();
         if request.options.filee && !common::filee_targets(&request) {
@@ -1280,7 +1285,15 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         }
         #[cfg(test)]if request.probe.as_deref()==Some("modern-owner-new-folder"){
             ensure!(request.options.modern,"modern creation probe requires the native presenter");
-            watch.command.set(Some(isolation_tests::new_item_command(&menu,false)?));
+            // The drawn menu has a top-level shortcut. Its command ID differs
+            // from the item inside the native ShellNew submenu.
+            let command=if effective_options.drawn{
+                (0..unsafe{GetMenuItemCount(Some(menu.hmenu()))})
+                    .map(|index|unsafe{GetMenuItemID(menu.hmenu(),index)})
+                    .find(|&id|id!=u32::MAX && menu.verb(id).is_some_and(|verb|verb.eq_ignore_ascii_case("newfolder")))
+                    .context("top-level New Folder command missing")?
+            }else{isolation_tests::new_item_command(&menu,false)?};
+            watch.command.set(Some(command));
         }
         #[cfg(test)]if request.probe.as_deref()==Some("modern-owner-properties"){
             let command=(0..unsafe{GetMenuItemCount(Some(menu.hmenu()))})
@@ -1296,7 +1309,10 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         unsafe{let _=ShowWindow(window,SW_SHOWNOACTIVATE);let _=SetForegroundWindow(window);}
         state.status.timing.foreground_microseconds=micros(foreground_started.elapsed());
         let point=POINT{x:request.point[0],y:request.point[1]};
-        #[cfg(test)]let probe_outcome=if matches!(request.probe.as_deref(),Some("new-folder"|"new-text")){
+        #[cfg(test)]let probe_outcome=if request.probe.as_deref()==Some("compress-zip"){
+            Some(menu.fixture_zip_action(window,MenuInterceptions{file_actions:request.file_actions,..Default::default()})
+                .context("system ZIP command not available in the compact menu")?)
+        }else if matches!(request.probe.as_deref(),Some("new-folder"|"new-text")){
             let command=isolation_tests::new_item_command(&menu,request.probe.as_deref()==Some("new-text"))?;
             state.allow(true)?;menu.invoke(window,command,None,false,false)?;Some(MenuOutcome::ShellInvoked)
         }else if request.probe.as_deref()==Some("background-static-probe"){
@@ -1308,12 +1324,13 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         }else{None};
         #[cfg(not(test))]let probe_outcome:Option<MenuOutcome>=None;
         watch.tracking_started.set(monotonic_us());
+        let mut file_paths=None;
         let file_actions=if is_background {
             state.status.timing.selection_type=Some("background".into());
             request.file_actions
         } else if request.file_actions {
             match zsdesk_windows::shell::file_transfer::paths_from_pidls(&request.pidls) {
-                Ok(paths)=>{state.status.timing.selection_type=Some(selection_type(&paths).into());true}
+                Ok(paths)=>{state.status.timing.selection_type=Some(selection_type(&paths).into());file_paths=Some(paths);true}
                 Err(_)=>false,
             }
         } else { false };
@@ -1334,11 +1351,11 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
             return Ok(MenuOutcome::RevealResult);
         }
         if outcome == MenuOutcome::CompressZip {
+            let paths=file_paths.filter(|items|!items.is_empty() && items.len()==request.pidls.len())
+                .context("请选择要压缩的文件或文件夹")?;
             state.allow(true)?;
-            let paths = zsdesk_windows::shell::file_transfer::paths_from_pidls(&request.pidls)?;
-            let path = zsdesk_windows::archive::compress_zip(&paths)?;
-            state.status.created.push(zsdesk_windows::shell::new_menu::CreatedItem { path, rename:false });
-            return Ok(MenuOutcome::ShellInvoked);
+            zip_inputs=Some(paths);
+            return Ok(outcome);
         }
         if matches!(outcome,MenuOutcome::ShellInvoked|MenuOutcome::NativeHandled){
             pump(150);
@@ -1355,6 +1372,25 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
         Ok(outcome)
     })();
 
+    // The popup is owned by the file window. End that relationship and drop
+    // the Shell menu before doing any potentially long-running file I/O.
+    // The worker's existing commit protects the job even if the user closes
+    // the menu, navigates away or opens another menu during compression.
+    let mut owned_window=Some(owned_window);
+    let compressing=zip_inputs.is_some();
+    let result=if let Some(paths)=zip_inputs {
+        drop(owned_window.take());
+        state.status.window=0;
+        state.state("compressing")?;
+        zip_task::run(paths).map(|output|match output {
+            Some(path)=>{
+                state.status.created.push(zsdesk_windows::shell::new_menu::CreatedItem{path,rename:false});
+                MenuOutcome::ShellInvoked
+            }
+            None=>MenuOutcome::Dismissed,
+        })
+    }else{result};
+    let window=owned_window.as_ref().map(|window|window.0).unwrap_or_default();
     #[cfg(test)]let _retirement_dialog=if state.request.probe.as_deref()==Some("retirement-dialog")&&result.is_ok(){
         unsafe extern "system" fn dialog_proc(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->LRESULT{unsafe{DefWindowProcW(hwnd,message,wp,lp)}}
         // Match the normal tracking path's first-show handoff before creating
@@ -1389,7 +1425,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
     };
     let host_action=matches!(state.status.outcome,Some(MenuOutcome::QuickCommand(_)|MenuOutcome::Filee|MenuOutcome::ToggleFolderPin|MenuOutcome::MarkColor|MenuOutcome::NewTabHere|MenuOutcome::NewWindowHere|MenuOutcome::PinTaskbar|MenuOutcome::PinInExplorer|MenuOutcome::Application(_)|MenuOutcome::Rename|MenuOutcome::Open|
         MenuOutcome::Explore|MenuOutcome::RevealResult|MenuOutcome::NewFolder|MenuOutcome::Copy|MenuOutcome::Cut|MenuOutcome::Paste|MenuOutcome::Delete{..}));
-    if state.status.before_invoke&&!host_action{
+    if state.status.before_invoke&&!host_action&&!compressing{
         // Property sheets and similar command UI appear asynchronously; let
         // them become visible before deciding whether this process is idle.
         pump(150);
@@ -1399,7 +1435,7 @@ fn run_request(path:&Path,request:Request,events:&EventSet,com_us:u64,fault_repo
     let public_renderer=zsdesk_windows::theme::windows10_shell(zsdesk_windows::theme::os_build())
         || (zsdesk_windows::shell::menu::presentation_name()=="public-windows11"
             && zsdesk_windows::shell::menu_diagnostics().runtime_initializations==0);
-    let reusable=can_park_menu(state.request.mode.prewarm(),state.request.options.drawn,public_renderer,
+    let reusable=!compressing&&can_park_menu(state.request.mode.prewarm(),state.request.options.drawn,public_renderer,
         zsdesk_windows::shell::menu::drawn_renderer_ready())&&state.status.error.is_none()&&state.request.ordinal<MAX_SESSION_REQUESTS
         &&persisted&&!owns_clipboard()&&!process_visible_windows(std::process::id(),window)&&!EventSet::signaled(events.cancel);
     if reusable{
