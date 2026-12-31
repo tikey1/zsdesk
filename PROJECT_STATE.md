@@ -164,6 +164,7 @@
 | **M3 新测试环境假设预审** | 新增测试涉及 `env::temp_dir()`、递归扫描目录、`AppData`、文件时间/排序时，纸面推演 CI runner 的 `TEMP`/`TMP`、工作目录、保护目录白名单、`RUST_TEST_THREADS` | 与保护目录冲突时，**在合并提交内一并带上 CI 隔离步骤**，不留到 CI 红后补 |
 | **M4 新眼睛 QA 必查 CI/packaging diff** | 复核报告除 Rust 代码外，显式核对「逐 hunk 裁决表」「上游纯 CI / 测试卫生修复已并入」「`Cargo.lock --locked` 一致性」「i18n 键全集」「CRT 四组行号 + Everything 守卫」 | 上述五项缺一即 No-Go |
 | **M5 提交边界检查** | commit 前固定跑 `git status --short && git log --oneline -3 && git rev-parse HEAD origin/main`；会话恢复后第一步先核对 `git log` | 防重复 commit / `nothing to commit`；CI 失败时一次修复只对应一个根因 |
+| **M6 新增单测以 CI 实跑为准（2026-12-31 QA 复盘立）** | 本机 rustfmt/rustc AST 只覆盖语法层，跨文件符号缺失（如 host.rs E0433）与运行时断言错误（如 on_accent 双模式恒值）均不可见；新增单测在 CI 测试 job 真正执行过一次之前，报告与文档一律不写「测试通过」 | 「测试通过」仅指 CI 测试 job 的 step conclusion；此前一律写「静态 AST 通过、待 CI」（对应 docs/16 E15） |
 
 ## 协作纪律（已立）
 - **【现行，2026-11-14 用户裁定】每天代码编写前必须先通过「成员互查」**：成员交叉复核他人产出/交付物并给出明确 Go / No-Go；未过闸门不写码、不 commit、不 push。本轮上游同步已严格过闸（架构 Go / QA Go / 运维补齐前置即 Go）；第 17 次 CI 判读与台账回写另经两路交叉复核，**最终口径：两路均曾 No-Go（有条件），在 6 条条件补齐 + 复核最终 diff 后同转 Go（有条件）**，方才 commit / push（见 `DECISIONS.md` 第二十一轮）。
