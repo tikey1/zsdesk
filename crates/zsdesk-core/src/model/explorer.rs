@@ -639,8 +639,6 @@ pub struct ExplorerUi {
     pub explorer_tray: bool,
     /// End the local tray, hotkey and dialog listeners after the last file window closes.
     pub exit_on_last_window: bool,
-    /// Also close this profile's desktop host, restoring Explorer's icons.
-    pub exit_desktop_on_last_window: bool,
     pub show_preview: bool,
     pub preview_width: Option<i32>,
     /// Independent of the document preview. Stored in logical pixels.
@@ -740,7 +738,7 @@ impl Default for ExplorerUi {
             navigation_spacing:NavigationSpacing::System, navigation_style:NavigationStyle::System, file_size_unit:FileSizeUnit::System, mouse_gestures:true, everything_folder_sizes:false,
             file_list_spacing:FileListSpacing::System, file_area_margin:0,
             confirm_close_tab:false, confirm_close_window:false,
-            close_window_on_last_tab:true,exit_on_last_window:false,exit_desktop_on_last_window:false,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
+            close_window_on_last_tab:true,exit_on_last_window:false,double_click_blank_up:true,single_click_blank_up:false,show_tab_count:true,show_tab_list:true,tab_selection_emphasis:false,tab_style:TabStyle::default(),
             show_tree: true, tree_width: 220, show_bookmarks: true, bookmarks_on_right:false,navigation_divider:NavigationDivider::default(),interface_text_percent:100, bookmarks_width:210, explorer_tray:false, show_preview: false, preview_width: None, details_width: None, system_details_pane: false, local_shortcuts: Default::default(), file_colors:Default::default(), hide_file_colors:false, show_details: false, columns: ColumnPreferences::default(),
             command_bar: CommandBarPreferences::default(), context_menu: ContextMenuPreferences::default(),
             search_all_files: true, search_switch_scope: false, search_applications: false, search_backend: SearchBackendPreference::NativeNtfs, space_preview: true,

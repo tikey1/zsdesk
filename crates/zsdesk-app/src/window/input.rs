@@ -1012,7 +1012,6 @@ impl WindowState {
         if let Some(saved)=saved{menu_ui.language=saved.language;menu_ui.file_dialog_takeover=saved.file_dialog_takeover;
             menu_ui.save_dialog_takeover=saved.save_dialog_takeover;
             menu_ui.exit_on_last_window=saved.exit_on_last_window;
-            menu_ui.exit_desktop_on_last_window=saved.exit_desktop_on_last_window;
             menu_ui.explorer_tray=saved.explorer_tray;
             menu_ui.filee_enabled=saved.filee_enabled;
             menu_ui.filee_executable=saved.filee_executable.clone();}
@@ -1296,7 +1295,6 @@ impl WindowState {
         old.navigation_style = ui.navigation_style;
         old.close_window_on_last_tab = ui.close_window_on_last_tab;
         old.exit_on_last_window = ui.exit_on_last_window;
-        old.exit_desktop_on_last_window = ui.exit_desktop_on_last_window;
         if refresh {self.native_theme_dark=None;self.other_pane.native_theme_dark=None;self.rebuild_color_scheme_views();}
         if density_changed { self.sync_file_spacing(); }
         if margin_changed && !changed { self.relayout();self.position_children(); }

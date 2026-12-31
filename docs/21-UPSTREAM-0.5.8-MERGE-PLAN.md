@@ -131,7 +131,7 @@
 - `ui_id_manifest_check.py --root .` —— **PASS**，32 个唯一 id / 3 页；
 - `coreui_export_gate.py` —— 需 `--dll`/`--source-dir`（CI `core-ui` job 的 S7' 门禁），本机无编译产物，未执行；
 - AST 语法检查：`rustc 1.100.1` / `rustfmt 1.11.0-stable` 对全部 82 个新增/修改 `.rs` 做 `--emit stdout` 解析，**0 parse error**；
-- 契约扫描：桌面目录/文件不存在、代码与配置无 `+crt-static`、Core UI 路径零 DWM 材质 API、payload 无 `Everything*.exe/dll/lng`、pin 与 lock 块未变、无 `rust-glass`/`wgpu`/`winit`。
+- 契约扫描（覆盖 `packaging/windows/compact-full.nsi`、`zsdesk.iss`、`package.ps1` 与全部源码）：桌面目录/文件不存在、安装包脚本无 `--desktop`/`--report-desktop`/`ResumeFences`/`FencesChoice`、源码与安装包脚本无桌面宿主退出偏好字段（`exit_desktop_on_last_window`，仅本契约说明中提及，代码零命中）、代码与配置无 `+crt-static`、Core UI 路径零 DWM 材质 API、payload 无 `Everything*.exe/dll/lng`、pin 与 lock 块未变、无 `rust-glass`/`wgpu`/`winit`。
 
 ## 11. CI 判读口径
 

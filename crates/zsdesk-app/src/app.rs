@@ -398,7 +398,7 @@ mod tests {
         for raw in ["[0,0,479,700]","[0,0,700,0]","[2147483647,0,700,600]","[1,2,3]","junk"] {
             assert!(parse_bounds(&["--new-window","--this-pc","--detached-bounds",raw]).is_err());
         }
-        for mode in ["--win-e","--select","--quick-search","--desktop"]{
+        for mode in ["--win-e","--select","--quick-search"]{
             assert!(parse_bounds(&["--new-window","--this-pc","--detached-bounds","[0,0,800,600]",mode]).is_err());
         }
         assert!(parse_bounds(&["--this-pc","--detached-bounds","[0,0,800,600]"]).is_err());

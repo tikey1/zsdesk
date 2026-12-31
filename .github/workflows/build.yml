@@ -179,7 +179,7 @@ jobs:
           }
           Write-Host 'All S13 mechanical gates passed.'
 
-      # D05：唯一交付形态 = full edition（features network + desktop = default）
+      # D05：唯一交付形态 = full edition（features network）
       - name: Build the full edition (x64)
         working-directory: app
         shell: pwsh
