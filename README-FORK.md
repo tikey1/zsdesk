@@ -8,13 +8,13 @@
 Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能，桌面格子（desktop fences）
 相关代码已按用户要求移除**（2026-11-30）。
 
-> **最新状态（2026-12-31，v0.5.8 同步 + T04 观感补强，本地提交，CI 待运行）**：以 fork 为基线按「允许清单 + 显式 prune」合并上游 `qiu7824/zsdesk` `5f5ecbe`（v0.5.7 `450d9af` → v0.5.8 `1cc3375`/`5f5ecbe`，3 提交 / 233 文件差异），合并提交 `668102b`（双亲 `da2d76d` + `5f5ecbe`，97 文件 / +9,689-978）。可移植功能：大文件快速复制（fast_copy）、后台压缩（context_menu_zip / archive）、目录改名与空白返回、新 crate `zsdesk-search`、WebDAV 应用密码记忆、文件夹标记与标签拖出、selection_scroll / list_spacing 等；**36 个桌面字符串键与全部桌面代码拒绝进入**，架构复核发现的 `compact-full.nsi` 桌面恢复命令与 `exit_desktop_on_last_window` 残留已在 `8b8d447` 清除。版本随上游升 **0.5.8**（workspace / Cargo.lock / `zsdesk.rc`），core-ui pin `1840d689`、zsui pin `9631f077` 与 lock 中 `zsdesk-coreui 0.1.0` 块零漂移。英文目录 1787 键 missing=0，7 个静态门禁本地全 PASS；**本轮 CI 尚未运行，编译 / 单测 / 打包结论以 CI job/step conclusion 为准**。合并计划与门禁原始输出见 `docs/21-UPSTREAM-0.5.8-MERGE-PLAN.md`。
+> **最新状态（2026-12-31，v0.5.8 同步 + T04 观感补强，CI #46 全绿）**：以 fork 为基线按「允许清单 + 显式 prune」合并上游 `qiu7824/zsdesk` `5f5ecbe`（v0.5.7 `450d9af` → v0.5.8 `1cc3375`/`5f5ecbe`，3 提交 / 233 文件差异），合并提交 `668102b`（双亲 `da2d76d` + `5f5ecbe`，97 文件 / +9,689-978）。可移植功能：大文件快速复制（fast_copy）、后台压缩（context_menu_zip / archive）、目录改名与空白返回、新 crate `zsdesk-search`、WebDAV 应用密码记忆、文件夹标记与标签拖出、selection_scroll / list_spacing 等；**36 个桌面字符串键与全部桌面代码拒绝进入**，架构复核发现的 `compact-full.nsi` 桌面恢复命令与 `exit_desktop_on_last_window` 残留已在 `8b8d447` 清除。版本随上游升 **0.5.8**（workspace / Cargo.lock / `zsdesk.rc`），core-ui pin `1840d689`、zsui pin `9631f077` 与 lock 中 `zsdesk-coreui 0.1.0` 块零漂移。英文目录 1787 键 missing=0，7 个静态门禁本地全 PASS；**承载本轮全部改动的 CI（run `52929583744`，#46，commit `0768d27`）三 job（rust / core-ui / package）逐 job conclusion 全 `success`**，4 个 artifact 齐全：`ZSDesk-full-x64` **6,196,814 B ≈ 5.91 MiB**（未触 10 MB 红线）、`zsdesk-app-full-x64` 3,575,189 B、`core-ui-x64` 1,977,278 B、`core-ui-build-log` 46,209 B；编译 / 单测 / 打包结论以各轮 CI job/step conclusion 为准。合并计划与门禁原始输出见 `docs/21-UPSTREAM-0.5.8-MERGE-PLAN.md`。
 >
 > **M1 Core UI 业务装配已完成**：`--core-ui` 开关化通道（默认 Win32/ZSUI 路径不动）、D14 系统强调色注入（`ui_theme_set_mode → ui_theme_set_accent_hex → 注入 :root → load_page`）、页面 / 文件列表 / 导航树 / Shell 桥与 32 句柄（main 26 + preview 6）重建协议均已装配；观感补强（T04）见下文「观感补强」小节。
 >
 > **已知限制（如实披露）**：
 > ① 真机渲染 / 32 句柄 / U05~U12 探针**仍未验收** —— `docs/13-UIX-FIRST-RENDER-CHECKLIST.md` 清单尚未在真机执行；
-> ② **本轮 CI 尚未运行**（本机 `cargo_run=false`，缺 MSVC link.exe / Windows SDK）：编译、`cargo test --workspace --release --locked` 与打包结论以本轮 CI job/step conclusion 为准，静态门禁通过不等于编译/测试通过；
+> ② **本机 `cargo_run=false`（缺 MSVC link.exe / Windows SDK）**：编译、`cargo test --workspace --release --locked` 与打包结论以各轮 CI job/step conclusion 为准，静态门禁通过不等于编译/测试通过（本合并轮次已由 CI #46 run `52929583744` 全绿收口）；
 > ③ ZSUI（MPL-2.0）仍是活跃 path 依赖（M3 替换未完成），其许可义务对分发产物继续生效；
 > ④ D13 无障碍（高对比度 / UIA）与窗口级材质（Mica/Acrylic）维持降级结论，不宣传；
 > ⑤ 目前只有 Actions artifact（默认 90 天过期），**尚无 Release 永久分发**；
