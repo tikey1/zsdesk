@@ -125,10 +125,18 @@ fn draw_badge(state: &ArkePalette, core: &CoreUi, ctx: UiDrawCtx, rect: UiRect) 
     core.draw_text(ctx, "\u{E7F4}", rect, UiColor::rgb(1.0, 1.0, 1.0), 10.0);
 }
 
-/// 把鼠标回调收到的控件内坐标与真实控件矩形交给命中函数（E12：绘制与命中同源）。
-fn local_rect(core: &CoreUi, widget: UiWidget) -> UiRect {
-    let r = core.widget_rect(widget);
-    UiRect { left: 0.0, top: 0.0, right: r.width().max(0.0), bottom: r.height().max(0.0) }
+/// 鼠标回调与 draw 回调共用**窗口 DIP 绝对坐标系**（`ui_core.h` L1404-1408），
+/// 命中判定直接用控件的真实窗口矩形（E12：绘制与命中同源）。
+fn window_rect(core: &CoreUi, widget: UiWidget) -> UiRect {
+    core.widget_rect(widget)
+}
+
+/// 自绘回调的 `button` 语义：**1 = 左键按下、0 = 未按左键**（`MouseEvent::leftBtn`，
+/// 不是按键编号）；`mouse_up` 恒为 0。按「0 号键 = 左键」的直觉判 `button == 0`
+/// 会把所有左键操作全挡掉且无报错 —— U06 探针已实证该坑。
+#[inline]
+fn left_pressed(button: i32) -> bool {
+    button == 1
 }
 
 fn top_mouse(
@@ -140,9 +148,9 @@ fn top_mouse(
     phase: MousePhase,
 ) -> i32 {
     let Ok(mut guard) = state.model.lock() else { return 0 };
-    let hit = guard.hit_test(local_rect(core, state.widget), x, y);
+    let hit = guard.hit_test(window_rect(core, state.widget), x, y);
     guard.set_hover(Some(hit));
-    if phase == MousePhase::Down && button == 0 {
+    if phase == MousePhase::Down && left_pressed(button) {
         match hit {
             TopHit::Tab(i) => guard.active = i,
             TopHit::NewTab => {
@@ -171,9 +179,9 @@ fn nav_mouse(
     phase: MousePhase,
 ) -> i32 {
     let Ok(mut guard) = state.model.lock() else { return 0 };
-    let hit = guard.hit_test(local_rect(core, state.widget), x, y);
+    let hit = guard.hit_test(window_rect(core, state.widget), x, y);
     guard.hover = hit;
-    if phase == MousePhase::Down {
+    if phase == MousePhase::Down && left_pressed(button) {
         if let Some(i) = hit {
             if let Some(item) = guard.items.get(i) {
                 if item.kind != crate::coreui::sidebar::ItemKind::Section {
@@ -194,7 +202,7 @@ fn tiles_mouse(
     _phase: MousePhase,
 ) -> i32 {
     let Ok(mut guard) = state.model.lock() else { return 0 };
-    let hit = guard.hit_test(local_rect(core, state.widget), x, y);
+    let hit = guard.hit_test(window_rect(core, state.widget), x, y);
     guard.set_hover(hit);
     1
 }
@@ -207,8 +215,9 @@ fn splitter_mouse(
     button: i32,
     phase: MousePhase,
 ) -> i32 {
-    // 三枚 C 回调各自独立注册：按钮编号与事件阶段分开判读。
-    if phase == MousePhase::Down && button == 0 {
+    // 三枚 C 回调各自独立注册：`button` 只表示「1 = 左键按下」（不是按键编号），
+    // 事件阶段由 `MousePhase` 区分；右键不经本回调（`ui_window_on_right_click`）。
+    if phase == MousePhase::Down && left_pressed(button) {
         if let Ok(mut guard) = state.model.lock() {
             let width = state.sidebar_width.lock().map(|w| *w).unwrap_or(crate::coreui::sidebar::NAV_DEFAULT_W);
             guard.hover = true;
@@ -295,6 +304,15 @@ impl CoreUiHost {
         let vars = theme_vars(&themes_json, mode).map_err(HostError::Injection)?;
         let accent = resolve_accent(&themes_json, mode);
         eprintln!("{}", accent.log_line());
+
+        // 字体：调用系统默认字体（NONCLIENTMETRICS.iMessageFont，随系统区域设置，
+        // 中文系统为 "Microsoft YaHei UI"、英文系统为 "Segoe UI"）。读不到时
+        // 不覆盖，保持库默认 "Segoe UI"。拉丁文走默认字体，CJK 范围显式映射到
+        // 系统消息字体；两步都必须先于 load_page（spec/ffi-core-ui.md 契约 2）。
+        if let Some(font) = zsdesk_coreui::safe::system_message_font() {
+            core.set_default_font(Some(&font));
+            core.set_cjk_font(None, Some(&font));
+        }
 
         // D14：set_mode 必须先于 set_accent_hex；两者都在 load_page 之前（零改动）。
         core.set_theme_mode(ui_mode);

@@ -12,10 +12,10 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 >
 > **M1 Core UI 业务装配已完成**：`--core-ui` 开关化通道（默认 Win32/ZSUI 路径不动）、D14 系统强调色注入（`ui_theme_set_mode → ui_theme_set_accent_hex → 注入 :root → load_page`）、页面 / 文件列表 / 导航树 / Shell 桥与 29 句柄（main 23 + preview 6）重建协议均已装配；观感补强（T04）见下文「观感补强」小节。
 >
-> **v3 Arke 布局（2027-01-01，CI run `53089814818` 三 job 全绿）**：标签页置顶（48px 单层 `top_strip`）、侧边栏 6px 分隔条连续拖拽调宽（180–420 DIP，内容区保底 380 DIP）、收藏夹 4 卡与驱动器 2 列卡片。布局 / 溢出几何 / 容量条 / 平滑插值算法直接移植自 `SnakyWarrior/fluent-rust`（MIT，`Copyright (c) 2026 Lemxy`），逐文件头与 `THIRD-PARTY-NOTICES.txt` §3 署名；Arke 仅作布局参照，零代码/素材复制。静态资产 `assets/main.uix` v3（模板体 30 元素）与 `assets/ui-ids.json` v4（29 唯一 id）及四方门禁、Rust `MAIN_IDS` 已同步。预览图：`output/arke-layout-preview.png`（设计图，非真机渲染）与 `output/arke-layout-real.png`（CI 产物真机截图）；U06 拖拽真机探针待确认，详见 `docs/24-ARKE-LAYOUT-V3.md`。
+> **v3 Arke 布局（2027-01-01，CI run `53089814818` 三 job 全绿；U06 根因已修，待复跑探针）**：标签页置顶（48px 单层 `top_strip`）、侧边栏 6px 分隔条连续拖拽调宽（180–420 DIP，内容区保底 380 DIP）、收藏夹 4 卡与驱动器 2 列卡片。布局 / 溢出几何 / 容量条 / 平滑插值算法直接移植自 `SnakyWarrior/fluent-rust`（MIT，`Copyright (c) 2026 Lemxy`），逐文件头与 `THIRD-PARTY-NOTICES.txt` §3 署名；Arke 仅作布局参照，零代码/素材复制。静态资产 `assets/main.uix` v3（模板体 30 元素）与 `assets/ui-ids.json` v4（29 唯一 id）及四方门禁、Rust `MAIN_IDS` 已同步。预览图：`output/arke-layout-preview.png`（设计图，非真机渲染）与 `output/arke-layout-real.png`（CI 产物真机截图）。**字体改为调用系统默认字体**（`NONCLIENTMETRICS.iMessageFont` → `ui_theme_set_default_font`，随系统区域自动跟随）。**U06 拖拽失败根因已定位并修复**：custom 鼠标回调 `btn` 是「1=左键按下/0=未按左键」而非按键编号，命中矩形改用窗口绝对坐标（详见 `docs/24-ARKE-LAYOUT-V3.md` §8）。
 >
 > **已知限制（如实披露）**：
-> ① 真机渲染 / 29 句柄 / U05~U12 探针**仍未验收** —— `docs/13-UIX-FIRST-RENDER-CHECKLIST.md` 清单尚未在真机执行；v3 Arke 布局的 `ui_custom_on_mouse_*` 坐标原点与 `ui_widget_set_size` 生效语义亦待真机探针确认；
+> ① 真机渲染 / 29 句柄 / U05~U12 探针**仍未验收** —— `docs/13-UIX-FIRST-RENDER-CHECKLIST.md` 清单尚未在真机执行；v3 Arke 布局 U06 拖拽的根因（`btn` 语义）已修并随本轮 CI 重建，复跑探针见 `docs/24` §8.3；
 > ② **本机 `cargo_run=false`（缺 MSVC link.exe / Windows SDK）**：编译、`cargo test --workspace --release --locked` 与打包结论以各轮 CI job/step conclusion 为准，静态门禁通过不等于编译/测试通过（本合并轮次已由 CI #46 run `52929583744` 全绿收口）；
 > ③ ZSUI（MPL-2.0）仍是活跃 path 依赖（M3 替换未完成），其许可义务对分发产物继续生效；
 > ④ D13 无障碍（高对比度 / UIA）与窗口级材质（Mica/Acrylic）维持降级结论，不宣传；

@@ -1030,6 +1030,12 @@ ui_theme_set_text_locale / ui_theme_set_text_render_mode
 0. 读系统 AccentColor（读不到 → 取 assets/themes.json 当前模式的 --app-accent）   ← D14 新增
 1. ui_theme_set_default_font(L"Segoe UI Variable")
    ui_theme_set_cjk_font(L"Segoe UI", L"Microsoft YaHei UI")
+   ⚠️ 2027-01-01 起本 fork 的实参改为**系统默认字体**：读
+   NONCLIENTMETRICS.iMessageFont（随系统区域，中文系统即 Microsoft YaHei UI），
+   `set_default_font(Some(消息字体))` + `set_cjk_font(None, Some(消息字体))`；
+   读不到不覆盖（库默认 "Segoe UI"）。上方 L"Segoe UI Variable" 仅为库的
+   原始示例实参，不再是本 fork 的取值（见 assets/themes.json
+   revision.system_default_font 与 docs/24 §8.4）。
 2. ui_theme_set_mode(UiThemeMode::Light /* 或 Dark */)
 3. ui_theme_set_accent_hex("<第 0 步算出的 #RRGGBB>")   // system 优先，回退用 themes.json
 4. 拼 ":root { --app-bg: …; … }" → 追加为源码末尾的一个完整 <style> 块 → ui_page_load_string(...)
@@ -1371,8 +1377,13 @@ WIC 会在 `CopyPixels` 时直接做预乘 → **零额外转换**，像素可�
 
 #### 右键菜单的具体流程（因为 declarative 菜单有坑）
 
-1. Rust 在 `ui_custom_on_mouse_down` 里检测 `btn == 2`（右键），
+1. Rust 在 `ui_custom_on_mouse_down` 里检测右键，
    由 widget-local 坐标算出**命中的行号**，存进 `pending_ctx_row`。
+   ⚠️ **`btn` 不是按键编号**（钉住版 `ui_core.h` L1404-1408）：
+   down/move 回调的 `btn` 只有 **`1` = 左键按下 / `0` = 未按左键** 两种取值
+   （来自 `MouseEvent::leftBtn`），`mouse_up` 恒为 `0` —— 按「0 号键 = 左键」
+   或「2 = 右键」的直觉判读会把左键操作全挡掉且无报错（U06 探针已实证）。
+   右键检测请走 `ui_window_on_right_click`，不要依赖 `btn` 值。
 2. Rust 把该行的上下文（选中项、是否多选、是否可粘贴、是否在回收站…）
    组装成 JSON，`ui_page_set_json(page, "ctxCommands", json)`。
 3. `.uix` 的 `<menu trigger="#list_host" event="rclick">` 弹出 ——

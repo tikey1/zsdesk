@@ -28,6 +28,10 @@
       "date": "2027-01-01",
       "reason": "按 Arke 布局参照改造为单层 48px 置顶综合栏、可调侧边栏与收藏夹/驱动器卡片，提升 WinUI 3 / Fluent 质感。",
       "decision": "标签条溢出几何、侧栏宽度夹取与平滑插值、驱动器容量条算法移植自 SnakyWarrior/fluent-rust（MIT，Copyright (c) 2026 Lemxy），文件头与 THIRD-PARTY-NOTICES.txt 逐项署名；Arke 仅作布局参照，零代码/零素材复制。新增 --app-drive-bar 状态色（不承载文字），D13/D14 与 pins 不变。"
+    },
+    "system_default_font": {
+      "date": "2027-01-01",
+      "decision": "字体改为调用系统默认字体：Rust 读 NONCLIENTMETRICS.iMessageFont（随系统区域，中文=Microsoft YaHei UI / 英文=Segoe UI），load_page 之前 ui_theme_set_default_font(Some(font)) + ui_theme_set_cjk_font(None, Some(font))；读不到不覆盖（库默认 Segoe UI）。.uix font-family 仍只是设计记录。U06 结论：custom 鼠标回调 btn 语义为 1=左键按下/0=未按左键（非按键编号），坐标为窗口 DIP 绝对坐标；左键判定与命中矩形已修正。"
     }
   },
   "light": {

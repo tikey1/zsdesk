@@ -109,3 +109,49 @@ Gate S13/S14/S7/S7'/S12 与 smoke-probe 全部通过，4 个 artifact 齐全，
 2. 模拟鼠标拖拽分隔条未触发 `ui_widget_set_size` 宽度变化，
    `ui_custom_on_mouse_*` 的坐标原点、`button` 语义与 `ui_widget_set_size`
    在 flex 布局中的生效条件仍需真机探针核实；侧栏宽度夹取与平滑插值纯逻辑单测已通过。
+
+## 8. U06 拖拽探针专项与系统默认字体（2027-01-01 第二轮）
+
+### 8.1 拖拽失败根因（源码级核实，非猜测）
+
+对钉住版 core-ui（`1840d689`）源码与头文件的逐行核对结论：
+
+| # | 事实 | 出处 |
+|---|------|------|
+| 1 | `UiCustomMouseCallback` 的 `btn` **不是按键编号**：**`1` = 左键按下、`0` = 未按左键**（`MouseEvent::leftBtn`），`mouse_up` 恒为 `0` | `include/ui_core.h` L1404-1408（头文件原文明确警告「按 0 号键=左键的直觉写会把所有左键操作全挡掉」） |
+| 2 | `x`/`y` 为**窗口 DIP 绝对坐标**，与 draw 回调 rect 同一坐标系 | 同上 |
+| 3 | 按下后 `pressedWidget_` 生效，move/up 按 pointer-capture 语义继续送达该控件（拖出控件范围也收得到）；模拟按下（`pressFromSim_`）不 `SetCapture` 也不被「松开丢失」兜底取消 | `src/ui/ui_window.cpp` OnMouseMove / OnMouseDown / OnMouseUp |
+| 4 | 布局引擎优先采用 `fixedW > 0`；CSS `width: 240px` 在页装载时也写入 `fixedW`（非 `percentW`），故 `ui_widget_set_size` 拖宽**有效且不被 CSS 覆盖** | `src/ui/widget.cpp`、`src/ui/page/widget_factory.cpp ApplyCommonStyle` |
+
+v1 首轮真机探针失败的根因 = 事实 1：`splitter_mouse` 以 `button == 0` 判左键按下，
+而左键按下时回调收到的 `button == 1` → `begin_drag` 从未触发 → 拖拽状态机未启动。
+fork 的 `spec/ffi-core-ui.md` L1374 `btn == 2`（右键）同属过期表述，已一并修正
+（右键检测应走 `ui_window_on_right_click`）。
+
+### 8.2 修复内容
+
+- `host.rs`：命中矩形由「局部 (0,0,w,h)」改为控件真实窗口矩形（`window_rect`）；
+  `top_mouse` / `nav_mouse` / `splitter_mouse` 的左键判定改为 `button == 1`（`left_pressed`）；
+- `safe.rs`：`attach_mouse` 文档按头文件原文重写 button / 坐标语义；
+- 命中与绘制同源（E12）：draw rect 与 mouse 坐标系一致后，hover / 点击 / 拖拽共用一套几何。
+
+### 8.3 真机探针协议（复跑用）
+
+1. 部署 CI 便携包，运行 `ZSDesk.exe --core-ui`；
+2. 以 `PostMessageW` 投递真实消息队列事件（`wParam |= 0x4000` 模拟输入标记，
+   对齐库内 `ui_debug_post_*`；坐标 = DIP × DPI 缩放的物理像素）：
+   `WM_MOUSEMOVE`（悬停分隔条中心）→ `WM_LBUTTONDOWN`（`MK_LBUTTON|0x4000`）→
+   多步 `WM_MOUSEMOVE`（横移，保持 `MK_LBUTTON`）→ `WM_LBUTTONUP`；
+3. 抓图比对分隔条 / 侧栏位置是否随拖移变化，验证 `ui_widget_set_size` 生效。
+
+### 8.4 字体：调用系统默认字体
+
+- `zsdesk-coreui/safe.rs` 新增 `set_default_font` / `set_cjk_font` / `default_font`
+  绑定（必需符号表，两份已知 DLL 均导出）与 `system_message_font()`（Win32
+  `SystemParametersInfoW(SPI_GETNONCLIENTMETRICS)` 读 `iMessageFont`）；
+- `host.rs` 在 `load_page` 之前：读系统消息字体 → `set_default_font(Some(font))` +
+  `set_cjk_font(None, Some(font))`；读不到不覆盖（库默认 `"Segoe UI"`）。
+  中文系统生效字体即 "Microsoft YaHei UI"，英文系统 "Segoe UI"，随系统区域自动跟随；
+- `.uix` 的 `font-family` 仅是设计记录（普通 LabelWidget 不读），不变；
+- 图标 PUA 字形（E7xx）无独立字体 API（`ui_draw_text_ex` 仅 align/bold），
+  依赖默认字体的 DirectWrite 回退链，缺图标字体的机器仍可能显示方框 —— 如实记录。

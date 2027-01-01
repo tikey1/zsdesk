@@ -81,6 +81,42 @@ impl CoreUi {
         unsafe { (self.api.init_with_theme)(mode) == 0 }
     }
 
+    /// 全局默认字体族（控件与自绘 `draw_text` 共用；`.uix` 的 `font-family` 对
+    /// 普通 LabelWidget 不生效，字体由本调用决定）。**必须先于** `load_page`。
+    /// `None` 恢复库默认 `"Segoe UI"`（`SetDefaultFontFamily(NULL)` 回退）。
+    pub fn set_default_font(&self, family: Option<&str>) {
+        let wide = family.map(crate::to_utf16);
+        let ptr = wide.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
+        unsafe { (self.api.theme_set_default_font)(ptr) }
+    }
+
+    /// 中英分离字体（`ui_theme_set_cjk_font`）：`latin` / `cjk` 任一 `None`
+    /// 表示不覆盖该范围（由 default_font 或系统 fallback 处理）。
+    /// **必须先于** `load_page`。
+    pub fn set_cjk_font(&self, latin: Option<&str>, cjk: Option<&str>) {
+        let l = latin.map(crate::to_utf16);
+        let c = cjk.map(crate::to_utf16);
+        let lp = l.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
+        let cp = c.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
+        unsafe { (self.api.theme_set_cjk_font)(lp, cp) }
+    }
+
+    /// 当前全局默认字体族（`ui_theme_get_default_font`，借用）。
+    pub fn default_font(&self) -> String {
+        // SAFETY: 返回指针指向库内静态文本设置，进程生命周期内有效。
+        unsafe {
+            let p = (self.api.theme_get_default_font)();
+            if p.is_null() {
+                return String::new();
+            }
+            let mut len = 0usize;
+            while *p.add(len) != 0 {
+                len += 1;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+        }
+    }
+
     /// 设置库主题模式。**必须先于** `set_accent_hex`（`themes.json` revision.accent_source.order）。
     pub fn set_theme_mode(&self, mode: UiThemeMode) {
         unsafe { (self.api.theme_set_mode)(mode) }
@@ -317,11 +353,17 @@ impl MousePhase {
 impl CoreUi {
     /// 以 safe 回调注册自绘控件的 mouse down / move / up。
     ///
-    /// `UiCustomMouseCallback` 携带 `(widget, x, y, button, ud) -> i32`，
-    /// 其中 `button` 是按键编号（0 左键、2 右键），事件阶段由三枚独立回调区分；
-    /// 本封装把阶段作为 `MousePhase` 一并交给 `callback`。三枚句柄由返回的
-    /// `Vec<CallbackHandle>` 持有，必须早于 `widget` / `CoreUi` 销毁。
-    /// 回调内禁止调用 `attach_callbacks`，且不得在 draw 回调中改控件尺寸。
+    /// `UiCustomMouseCallback` 携带 `(widget, x, y, button, ud) -> i32`。
+    ///
+    /// **`button` 不是按键编号**（钉住版 `ui_core.h` L1404-1408 原文）：
+    /// **`1` = 左键按下、`0` = 未按左键**（来自 `MouseEvent::leftBtn`），
+    /// `mouse_up` 回调的 `button` 恒为 `0`。按「0 号键 = 左键」的直觉判
+    /// `button == 0` 会把所有左键操作全挡掉，表现为控件完全不响应鼠标且无报错。
+    /// `x`/`y` 是**窗口 DIP 绝对坐标**，与 draw 回调拿到的 rect 同一坐标系。
+    /// 事件阶段由三枚独立回调区分，本封装把阶段作为 `MousePhase` 一并交给
+    /// `callback`。三枚句柄由返回的 `Vec<CallbackHandle>` 持有，必须早于
+    /// `widget` / `CoreUi` 销毁。回调内禁止调用 `attach_callbacks`，且不得在
+    /// draw 回调中改控件尺寸。
     pub fn attach_mouse<T: Clone + 'static>(
         &self,
         widget: UiWidget,
@@ -495,5 +537,133 @@ impl CoreUi {
     /// 请求退出事件循环。
     pub fn quit(&self, code: i32) {
         unsafe { (self.api.quit)(code) }
+    }
+}
+
+/// 读取系统默认 UI 字体（Win32 `NONCLIENTMETRICS.iMessageFont`，即
+/// `SystemParametersInfoW(SPI_GETNONCLIENTMETRICS)` 的消息字体）。
+///
+/// 这是 Windows 对「系统默认字体」的权威定义：随系统区域设置变化
+/// （中文系统返回 `"Microsoft YaHei UI"`，英文系统返回 `"Segoe UI"`），
+/// 深浅色 / 主题切换不影响它。读不到（参数失败 / 空字体名）返回 `None`，
+/// 调用方应保持库默认字体（`"Segoe UI"`）不动，不得自行猜测字体名。
+///
+/// `NONCLIENTMETRICSW` 按 Vista+ 布局（含 `iPaddedBorderWidth`，位于
+/// `iMenuHeight` 与 `lfMenuFont` 之间），与 `winuser.h` 的声明逐字段对齐。
+#[cfg(windows)]
+pub fn system_message_font() -> Option<String> {
+    const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct LogFontW {
+        lf_height: i32,
+        lf_width: i32,
+        lf_escapement: i32,
+        lf_orientation: i32,
+        lf_weight: i32,
+        lf_italic: u8,
+        lf_underline: u8,
+        lf_strike_out: u8,
+        lf_charset: u8,
+        lf_out_precision: u8,
+        lf_clip_precision: u8,
+        lf_quality: u8,
+        lf_pitch_and_family: u8,
+        lf_face_name: [u16; 32],
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct NonClientMetricsW {
+        cb_size: u32,
+        i_border_width: i32,
+        i_scroll_width: i32,
+        i_scroll_height: i32,
+        i_caption_width: i32,
+        i_caption_height: i32,
+        lf_caption_font: LogFontW,
+        i_sm_caption_width: i32,
+        i_sm_caption_height: i32,
+        lf_sm_caption_font: LogFontW,
+        i_menu_width: i32,
+        i_menu_height: i32,
+        i_padded_border_width: i32,
+        lf_menu_font: LogFontW,
+        lf_status_font: LogFontW,
+        lf_message_font: LogFontW,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, ui_param: u32, pv_param: *mut c_void, win_ini: u32) -> i32;
+    }
+
+    let mut metrics = NonClientMetricsW {
+        cb_size: std::mem::size_of::<NonClientMetricsW>() as u32,
+        i_border_width: 0,
+        i_scroll_width: 0,
+        i_scroll_height: 0,
+        i_caption_width: 0,
+        i_caption_height: 0,
+        lf_caption_font: zero_logfont(),
+        i_sm_caption_width: 0,
+        i_sm_caption_height: 0,
+        lf_sm_caption_font: zero_logfont(),
+        i_menu_width: 0,
+        i_menu_height: 0,
+        i_padded_border_width: 0,
+        lf_menu_font: zero_logfont(),
+        lf_status_font: zero_logfont(),
+        lf_message_font: zero_logfont(),
+    };
+
+    // SAFETY: pv_param 指向调用方分配的 NONCLIENTMETRICSW，cbSize 已填，
+    // SPI_GETNONCLIENTMETRICS 按 ui_param=0 语义写入该结构。
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, 0, &mut metrics as *mut _ as *mut c_void, 0)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let name = crate::from_utf16(&metrics.lf_message_font.lf_face_name);
+    let name = name.trim_end_matches('\0').trim().to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+#[cfg(windows)]
+fn zero_logfont() -> LogFontW {
+    LogFontW {
+        lf_height: 0,
+        lf_width: 0,
+        lf_escapement: 0,
+        lf_orientation: 0,
+        lf_weight: 0,
+        lf_italic: 0,
+        lf_underline: 0,
+        lf_strike_out: 0,
+        lf_charset: 0,
+        lf_out_precision: 0,
+        lf_clip_precision: 0,
+        lf_quality: 0,
+        lf_pitch_and_family: 0,
+        lf_face_name: [0; 32],
+    }
+}
+
+#[cfg(all(windows, test))]
+mod font_probe_tests {
+    use super::system_message_font;
+
+    /// 系统消息字体在 Windows 上必须可读且非空（windows-latest CI 实跑）。
+    #[test]
+    fn system_message_font_returns_non_empty() {
+        let font = system_message_font().expect("SPI_GETNONCLIENTMETRICS 应成功");
+        assert!(!font.is_empty());
+        assert!(font.chars().all(|c| c != '\0'));
     }
 }
