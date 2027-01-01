@@ -599,6 +599,25 @@ pub fn system_message_font() -> Option<String> {
         fn SystemParametersInfoW(action: u32, ui_param: u32, pv_param: *mut c_void, win_ini: u32) -> i32;
     }
 
+    fn zero_logfont() -> LogFontW {
+        LogFontW {
+            lf_height: 0,
+            lf_width: 0,
+            lf_escapement: 0,
+            lf_orientation: 0,
+            lf_weight: 0,
+            lf_italic: 0,
+            lf_underline: 0,
+            lf_strike_out: 0,
+            lf_charset: 0,
+            lf_out_precision: 0,
+            lf_clip_precision: 0,
+            lf_quality: 0,
+            lf_pitch_and_family: 0,
+            lf_face_name: [0; 32],
+        }
+    }
+
     let mut metrics = NonClientMetricsW {
         cb_size: std::mem::size_of::<NonClientMetricsW>() as u32,
         i_border_width: 0,
@@ -632,26 +651,6 @@ pub fn system_message_font() -> Option<String> {
         None
     } else {
         Some(name)
-    }
-}
-
-#[cfg(windows)]
-fn zero_logfont() -> LogFontW {
-    LogFontW {
-        lf_height: 0,
-        lf_width: 0,
-        lf_escapement: 0,
-        lf_orientation: 0,
-        lf_weight: 0,
-        lf_italic: 0,
-        lf_underline: 0,
-        lf_strike_out: 0,
-        lf_charset: 0,
-        lf_out_precision: 0,
-        lf_clip_precision: 0,
-        lf_quality: 0,
-        lf_pitch_and_family: 0,
-        lf_face_name: [0; 32],
     }
 }
 
