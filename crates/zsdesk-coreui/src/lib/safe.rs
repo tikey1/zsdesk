@@ -219,6 +219,17 @@ impl CoreUi {
         unsafe { (self.api.window_show)(win.raw()) }
     }
 
+    /// 启动库级命名管道 debug server（`ui_debug_server_start`）。
+    ///
+    /// 供自动化诊断使用：外部进程连 `\\.\pipe\<name>` 后可发 `tree` /
+    /// `widget <id>` / `mouse_down` / `drag_to` 等命令（协议见 core-ui
+    /// `src/ui/ui_debug_server.cpp` 与其 `docs/debug-simulation.md`）。
+    /// 返回 0 = 成功。仅诊断构建调用（`ZSDESK_UI_PROBE=1` 门控）。
+    pub fn start_debug_server(&self, win: Window, pipe_name: &str) -> i32 {
+        let name = std::ffi::CString::new(pipe_name).unwrap_or_default();
+        unsafe { (self.api.debug_server_start)(win.raw(), name.as_ptr()) }
+    }
+
     /// 设置窗口标题（UTF-16）。
     pub fn set_window_title(&self, win: Window, title: &str) {
         let t = crate::to_utf16(title);

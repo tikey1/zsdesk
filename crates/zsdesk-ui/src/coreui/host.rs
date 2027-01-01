@@ -57,9 +57,14 @@ fn lock_clone<T: Clone>(shared: &Shared<T>) -> T {
 
 /// U06 真机探针日志：设 `ZSDESK_UI_PROBE=1` 时输出到 stderr，默认零开销。
 fn ui_probe(args: std::fmt::Arguments<'_>) {
-    if std::env::var_os("ZSDESK_UI_PROBE").is_some_and(|v| v == "1") {
+    if ui_probe_enabled() {
         eprintln!("[ui-probe] {args}");
     }
+}
+
+fn ui_probe_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ZSDESK_UI_PROBE").is_some_and(|v| v == "1"))
 }
 
 struct TopState {
@@ -358,6 +363,13 @@ impl CoreUiHost {
         };
         host.attach_callbacks(&palette);
         host.core.show_window(window);
+        // U06 真机诊断通道：core-ui 命名管道 debug server（`tree` / `widget` /
+        // `mouse_down` / `drag_to` ...），仅在探针模式下开启。
+        if ui_probe_enabled() {
+            // server 内部自加 `\\.\pipe\` 前缀，这里只传短名。
+            let rc = host.core.start_debug_server(window, "zsdesk-ui-debug");
+            ui_probe(format_args!("debug_server rc={rc} pipe=\\\\.\\pipe\\zsdesk-ui-debug"));
+        }
         Ok(host)
     }
 
