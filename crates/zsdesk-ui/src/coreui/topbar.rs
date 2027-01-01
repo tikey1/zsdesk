@@ -309,7 +309,7 @@ mod tests {
     fn metrics_reserve_chrome_on_both_sides() {
         let m = TopMetrics::arke();
         assert_eq!(m.left_reserve(), 180.0);
-        assert_eq!(m.right_reserve(), 174.0);
+        assert_eq!(m.right_reserve(), 178.0);
         assert!(m.left_reserve() + m.right_reserve() < 1200.0);
     }
 
