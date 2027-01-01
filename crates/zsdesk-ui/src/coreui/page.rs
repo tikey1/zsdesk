@@ -273,19 +273,19 @@ mod tests {
 
     #[test]
     fn handle_ids_match_asset_contract() {
-        assert_eq!(MAIN_IDS.len(), 17);
+        assert_eq!(MAIN_IDS.len(), 16);
         assert_eq!(PREVIEW_IDS.len(), 6);
         assert_eq!(MAIN_IDS.len() + PREVIEW_IDS.len(), TOTAL_HANDLES);
         let main: BTreeSet<_> = MAIN_IDS.iter().copied().collect();
         let preview: BTreeSet<_> = PREVIEW_IDS.iter().copied().collect();
-        assert_eq!(main.len(), 17);
+        assert_eq!(main.len(), 16);
         assert_eq!(preview.len(), 6);
         assert!(main.is_disjoint(&preview));
 
         // QA C5：MAIN_IDS ↔ assets/ui-ids.json 强校验，防「全绿却白屏」的静默漏挂。
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../../../../assets/ui-ids.json")).unwrap();
-        assert_eq!(manifest["version"], 5);
+        assert_eq!(manifest["version"], 6);
         assert_eq!(manifest["total"], TOTAL_HANDLES);
         assert_eq!(manifest["pages"]["main"]["count"], MAIN_IDS.len());
         assert_eq!(manifest["pages"]["preview"]["count"], PREVIEW_IDS.len());
