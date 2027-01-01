@@ -1,15 +1,14 @@
 {
-  "_comment": "Rust 侧 ui_widget_find_by_id 的期望 id 清单（单一事实源）。每个 id 必须在本页的 .uix 里存在，且 Rust 侧必须能取到。docs/13 的 H1 检查项与 scripts/gates/ui_id_manifest_check.py 都以本文件为准。新增/删除 id 时四处必须同步：① 本文件 ② 对应 .uix ③ crates/zsdesk-ui/src/coreui/page.rs 的 MAIN_IDS / TOTAL_HANDLES（有单测强校验） ④ docs/24 的句柄统计。v5 = 取消右侧预览窗格（仅保留左边栏）：main 17 / total 23（preview 页 6 保留）。",
-  "version": 5,
-  "total": 23,
+  "_comment": "Rust 侧 ui_widget_find_by_id 的期望 id 清单（单一事实源）。每个 id 必须在本页的 .uix 里存在，且 Rust 侧必须能取到。docs/13 的 H1 检查项与 scripts/gates/ui_id_manifest_check.py 都以本文件为准。新增/删除 id 时四处必须同步：① 本文件 ② 对应 .uix ③ crates/zsdesk-ui/src/coreui/page.rs 的 MAIN_IDS / TOTAL_HANDLES（有单测强校验） ④ docs/24 的句柄统计。v6 = 删除 infobar_host（height:0 被撑成 ~36px，在顶部主页与收藏夹间压出空白）：main 16 / total 22。",
+  "version": 6,
+  "total": 22,
   "pages": {
     "main": {
       "file": "main.uix",
-      "count": 17,
+      "count": 16,
       "ids": [
         "address_host",
         "breadcrumb",
-        "infobar_host",
         "list_host",
         "nav_host",
         "search",

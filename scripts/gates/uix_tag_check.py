@@ -97,7 +97,7 @@ _REF_RE = re.compile(r"var\(\s*(--[A-Za-z0-9_-]+)")
 # 修正前后必须一致的**模板体**元素数（docs/12 §0；不含 <window>/<style>/<template>
 # 三个 SFC 外壳 —— 那是文件外壳，不是界面元素）
 EXPECTED_ELEMENT_COUNT = {
-    "assets/main.uix": 24,
+    "assets/main.uix": 23,
     "assets/preview.uix": 9,
     "assets/about.uix": 16,
 }
@@ -106,7 +106,7 @@ EXPECTED_IDS = {
     "assets/main.uix": {
         "topbar_host", "top_strip", "nav_host", "splitter",
         "address_host", "breadcrumb", "search_badge", "search",
-        "infobar_host", "list_host",
+        "list_host",
         "status_host", "status_item_count", "status_selected", "status_text",
         "status_progress", "status_thumb_cache", "status_image_channel",
     },

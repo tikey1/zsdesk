@@ -77,11 +77,10 @@ impl ResolvedPalette {
     }
 }
 
-/// `assets/main.uix` 的 17 个控件 id（与资产逐字一致；v5 Arke 布局，右侧预览窗格已取消）。
-pub const MAIN_IDS: [&str; 17] = [
+/// `assets/main.uix` 的 16 个控件 id（与资产逐字一致；v6 Arke 布局，infobar 已移除）。
+pub const MAIN_IDS: [&str; 16] = [
     "address_host",
     "breadcrumb",
-    "infobar_host",
     "list_host",
     "nav_host",
     "search",
@@ -108,8 +107,8 @@ pub const PREVIEW_IDS: [&str; 6] = [
     "preview_title",
 ];
 
-/// 页面上下文持有的句柄总数（main 17 + preview 6）。
-pub const TOTAL_HANDLES: usize = 23;
+/// 页面上下文持有的句柄总数（main 16 + preview 6）。
+pub const TOTAL_HANDLES: usize = 22;
 
 #[derive(Debug)]
 pub enum PageError {

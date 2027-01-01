@@ -27,7 +27,7 @@
        删除 preview_host 容器 + preview_image + 4 个 preview_host_* 元信息 label；
        句柄协议 23 = main 17 + preview 6（preview.uix 独立页保留）。
 
-    模板体元素数 24；D-15 零事件属性；G13 间距刻度 {0,4,8,12,16,24,32,48}；
+    模板体元素数 23；D-15 零事件属性；G13 间距刻度 {0,4,8,12,16,24,32,48}；
     :root 块 0（由 Rust 在加载前注入首个 :root，键集排除 --app-accent）。
 -->
 <window title="tabbed_files" width="1200" height="800" />
@@ -61,8 +61,8 @@
   .search-badge { width: 16px; height: 16px; background: var(--app-card-bg); }
   .search { flex: 1; height: 24px; background: var(--app-card-bg); caret-color: var(--app-focus-ring); placeholder-color: var(--app-text-secondary); }
 
-  /* 信息条 0px（默认收起）与自绘卡片区 */
-  .infobar { height: 0px; background: var(--app-info-bg); border-color: var(--app-info-fg); flex-direction: row; }
+  /* 自绘卡片区（信息条已移除：height:0 在 core-ui 被最小高度撑成 ~36px，
+     在顶部「主页」面包屑与「收藏夹」标题之间压出一条空白带，v6 契约删除） */
   .list-host { flex: 1; background: var(--app-content-bg); }
 
 
@@ -91,7 +91,6 @@
           </div>
         </div>
         <div class="divider" />
-        <div id="infobar_host" class="infobar" />
         <custom id="list_host" class="list-host" />
       </div>
     </div>

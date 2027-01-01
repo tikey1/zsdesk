@@ -365,3 +365,20 @@ click_at 96 435         → widget nav_host → rect [0,57,240,763] fixedW 240  
 - `crates/zsdesk-ui/src/coreui/host.rs`：`attach_callbacks` 每次挂载（含页面重建
   后的重挂）按 `sidebar_width` 写入当前宽度；`splitter_mouse` 拖拽改走
   `set_widget_width`（探针日志字段相应改为 `set_widget_width width=…`）。
+
+### 12.3 第六轮：取消顶部「主页 ↔ 收藏夹」之间的空隙（2027-01-01）
+
+用户要求去掉主区顶部「主页」面包屑与「收藏夹」标题之间的空隙。探针实测
+`list_host top = 138 DIP`，而地址栏底 + 分隔线只到 ~102 DIP —— 中间 ~36px 是
+`infobar`（CSS 声明 `height: 0px`，但 core-ui 对空 `<div>` 按最小内容高度撑成
+~36px，和 preview_host 的 `width:0 → SizeHint 100` 同类问题），加上「收藏夹」
+标题盒自身还有 12px 顶部 padding，两段合计在顶部压出 ~48px 空白带。修复：
+
+- `assets/main.uix`：删除 `<div id="infobar_host" class="infobar" />` 与
+  `.infobar` CSS（Rust 侧从未使用该句柄）；模板体 24 → 23 元素；
+- 契约升级 **v6**：`assets/ui-ids.json` version=6 / total=22 / main=16；
+  `page.rs` MAIN_IDS `[&str; 16]`（移除 `infobar_host`）、TOTAL_HANDLES=22；
+  `uix_tag_check.py` / `qa_uix_verify.py` 期望同步（元素 23、id 集移除 infobar_host）；
+- `tiles.rs` `card_layout`：收藏夹标题盒顶格 `list_host` 顶部（去掉纵向
+  CARD_PAD，仅保留左右水平内边距），卡片紧随 32px 标题盒之后；
+- 新增单测 `tiles::tests::fav_header_has_no_top_gap`（标题盒顶格 + 卡片紧随）。

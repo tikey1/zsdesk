@@ -102,7 +102,7 @@ EXPECTED_IDS = {
     "assets/main.uix": {
         "topbar_host", "top_strip", "nav_host", "splitter",
         "address_host", "breadcrumb", "search_badge", "search",
-        "infobar_host", "list_host",
+        "list_host",
         "status_host", "status_item_count", "status_selected", "status_text",
         "status_progress", "status_thumb_cache", "status_image_channel",
     },
@@ -115,7 +115,7 @@ EXPECTED_IDS = {
 
 # 模板体元素数（不含 window/style/template 三个 SFC 外壳标签）
 EXPECTED_TEMPLATE_ELEMENTS = {
-    "assets/main.uix": 24,
+    "assets/main.uix": 23,
     "assets/preview.uix": 9,
     "assets/about.uix": 16,
 }

@@ -122,7 +122,9 @@ pub fn card_layout(rect: UiRect) -> (Vec<UiRect>, Vec<UiRect>, f32, f32) {
     let fav_w = ((w - 3.0 * CARD_GAP) / 4.0).max(0.0);
     let drive_w = ((w - CARD_GAP) / 2.0).max(0.0);
     let header_h = 32.0;
-    let fav_y = rect.top + CARD_PAD + header_h;
+    // 顶部不加纵向 padding：收藏夹标题紧贴地址栏分隔线（用户要求取消「主页↔收藏夹」空隙），
+    // CARD_PAD 仅作左右水平内边距。
+    let fav_y = rect.top + header_h;
     let fav_h = 112.0;
     let drive_y = fav_y + fav_h + SECTION_GAP + header_h;
     let drive_h = 88.0;
@@ -142,7 +144,7 @@ pub fn card_layout(rect: UiRect) -> (Vec<UiRect>, Vec<UiRect>, f32, f32) {
             UiRect { left, top, right: left + drive_w, bottom: top + drive_h }
         })
         .collect();
-    (favs, drives, rect.top + CARD_PAD, drive_y - SECTION_GAP - header_h)
+    (favs, drives, rect.top, drive_y - SECTION_GAP - header_h)
 }
 
 fn contains(r: UiRect, x: f32, y: f32) -> bool {
@@ -262,6 +264,15 @@ mod tests {
     fn free_text_uses_whole_gigabytes() {
         assert_eq!(free_text(DriveCap { free_bytes: 52 << 30, total_bytes: 200 << 30 }), "52 GB 可用，共 200 GB");
         assert_eq!(free_text(DriveCap { free_bytes: 0, total_bytes: 200 << 30 }), "0 GB 可用，共 200 GB");
+    }
+
+    #[test]
+    fn fav_header_has_no_top_gap() {
+        let rect = UiRect { left: 0.0, top: 0.0, right: 1200.0, bottom: 700.0 };
+        let (favs, _, fav_header_y, _) = card_layout(rect);
+        // 收藏夹标题盒顶格 list_host 顶部（无 12px 顶部留白），卡片紧随其后
+        assert_eq!(fav_header_y, rect.top);
+        assert!((favs[0].top - (fav_header_y + 32.0)).abs() < 0.01);
     }
 
     #[test]
