@@ -55,6 +55,13 @@ fn lock_clone<T: Clone>(shared: &Shared<T>) -> T {
     shared.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// U06 真机探针日志：设 `ZSDESK_UI_PROBE=1` 时输出到 stderr，默认零开销。
+fn ui_probe(args: std::fmt::Arguments<'_>) {
+    if std::env::var_os("ZSDESK_UI_PROBE").is_some_and(|v| v == "1") {
+        eprintln!("[ui-probe] {args}");
+    }
+}
+
 struct TopState {
     model: Shared<TopBarModel>,
     palette: ArkePalette,
@@ -217,6 +224,7 @@ fn splitter_mouse(
 ) -> i32 {
     // 三枚 C 回调各自独立注册：`button` 只表示「1 = 左键按下」（不是按键编号），
     // 事件阶段由 `MousePhase` 区分；右键不经本回调（`ui_window_on_right_click`）。
+    ui_probe(format_args!("splitter_mouse phase={phase:?} button={button} x={x}"));
     if phase == MousePhase::Down && left_pressed(button) {
         if let Ok(mut guard) = state.model.lock() {
             let width = state.sidebar_width.lock().map(|w| *w).unwrap_or(crate::coreui::sidebar::NAV_DEFAULT_W);
@@ -257,6 +265,7 @@ fn splitter_mouse(
                 nav.set_width(width);
             }
             let rect = core.widget_rect(state.nav_widget);
+            ui_probe(format_args!("set_widget_size width={width} nav_rect={rect:?}"));
             core.set_widget_size(state.nav_widget, width, rect.height());
             core.invalidate_window(state.window);
         }
@@ -359,6 +368,17 @@ impl CoreUiHost {
         let window = self.context.window;
         let nav_widget = self.context.get("nav_host");
         let root_widget = self.core.page_root(self.context.page);
+        ui_probe(format_args!(
+            "attach: nav={nav_widget:?} splitter={:?} root={root_widget:?} window={window:?}",
+            self.context.get("splitter"),
+        ));
+        for id in ["top_strip", "nav_host", "splitter", "list_host", "search_badge"] {
+            if let Some(w) = self.context.get(id) {
+                ui_probe(format_args!("rect {id} = {:?}", self.core.widget_rect(w)));
+            } else {
+                ui_probe(format_args!("rect {id} = MISSING"));
+            }
+        }
 
         if let Some(w) = self.context.get("top_strip") {
             self.draw_handles.push(self.core.attach_draw(w, TopState { model: self.top.clone(), palette: *palette }, draw_top));
