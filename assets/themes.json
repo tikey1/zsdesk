@@ -17,12 +17,17 @@
       "完全没注入 → 静默：所有 var(--app-*) 解析为空串（cascade.cpp:79-81 → ParseColor(\"\") 失败），界面能出来但全是库默认色 —— 窗口底 = 库 windowBg 纯白 #FFFFFF / 文字 = 库 kBtnText() #242424（controls.cpp:61-68）/ 【分隔线直接消失】（分隔线已是 <div class=\"divider\">，--app-divider 未定义时 background 解析失败 → 画不出来；不会再出现库色 #D1D1D1）",
       "注入晚于 ui_page_load_string → 同上，静默回落到库默认色"
     ],
-    "switch": "深浅色切换时 --app-* 只能整体换一套：Rust 需按目标模式重新注入 :root 并重建页面（ui_page_load_string 返回新 page，旧的 32 个 ui_widget_find_by_id 句柄全部失效（main 26 + preview 6） → 必须 ui_page_destroy 旧 page + 重取全部句柄并重挂回调；ui_page_reload 会重放旧源码，改不了 palette，句柄同样失效）。库自绘控件另走 ui_theme_set_mode()。⚠️ 切主题时【必须重读系统 AccentColor 并重调 ui_theme_set_accent_hex()】—— accent override 跨 mode 保留的是【同一个基色】（theme.h:435-439 的 SetMode 用同一个 override 值重新派生 hover/press/text 变体，基色不变），不重调就会停在旧模式的基色上。⚠️ 自动回填只覆盖一半：ui_page_on_widget_mount 钩子在新 page 上会重新触发（自绘回调自动回填 ✅），但 Rust 自己持有的 find_by_id 句柄不会自动更新（❌）→ 必须主动重取。",
+    "switch": "深浅色切换时 --app-* 只能整体换一套：Rust 需按目标模式重新注入 :root 并重建页面（ui_page_load_string 返回新 page，旧的 32 个 ui_widget_find_by_id 句柄全部失效（main 26 + preview 6，v3 Arke 布局起为 29 个：main 23 + preview 6） → 必须 ui_page_destroy 旧 page + 重取全部句柄并重挂回调；ui_page_reload 会重放旧源码，改不了 palette，句柄同样失效）。库自绘控件另走 ui_theme_set_mode()。⚠️ 切主题时【必须重读系统 AccentColor 并重调 ui_theme_set_accent_hex()】—— accent override 跨 mode 保留的是【同一个基色】（theme.h:435-439 的 SetMode 用同一个 override 值重新派生 hover/press/text 变体，基色不变），不重调就会停在旧模式的基色上。⚠️ 自动回填只覆盖一半：ui_page_on_widget_mount 钩子在新 page 上会重新触发（自绘回调自动回填 ✅），但 Rust 自己持有的 find_by_id 句柄不会自动更新（❌）→ 必须主动重取。",
     "detail": "docs/12-UIX-TAG-FIX.md §4",
     "appearance": {
       "date": "2026-12-31",
       "reason": "Core UI 路径缺少显式 hover/pressed/focus-ring/divider/elevation/shadow/卡片层次与 disabled 色阶，深浅主题状态表达不一致。",
       "decision": "借鉴 SnakyWarrior/fluent-rust 的 palette.rs / winui.rs / material.rs / motion.rs 纯算法与 7 角色结构（mix / on_accent / button_colors / 固定色阶），全部落在 --app-* 命名空间且不引入依赖；material.rs 的 SEE_THROUGH 只映射为固定色阶，不启用透明窗口，不恢复窗口级 Mica/Acrylic（D13 维持降级）。"
+    },
+    "arke_layout": {
+      "date": "2027-01-01",
+      "reason": "按 Arke 布局参照改造为单层 48px 置顶综合栏、可调侧边栏与收藏夹/驱动器卡片，提升 WinUI 3 / Fluent 质感。",
+      "decision": "标签条溢出几何、侧栏宽度夹取与平滑插值、驱动器容量条算法移植自 SnakyWarrior/fluent-rust（MIT，Copyright (c) 2026 Lemxy），文件头与 THIRD-PARTY-NOTICES.txt 逐项署名；Arke 仅作布局参照，零代码/零素材复制。新增 --app-drive-bar 状态色（不承载文字），D13/D14 与 pins 不变。"
     }
   },
   "light": {
@@ -61,7 +66,8 @@
     "--app-disabled-bg": "#EDEDED",
     "--app-disabled-fg": "#8A8A8A",
     "--app-success-bg": "#EAF5EA",
-    "--app-success-fg": "#1E7A3E"
+    "--app-success-fg": "#1E7A3E",
+    "--app-drive-bar": "#E8833A"
   },
   "dark": {
     "--app-bg": "#202020",
@@ -99,6 +105,7 @@
     "--app-disabled-bg": "#303030",
     "--app-disabled-fg": "#8A8A8A",
     "--app-success-bg": "#1F3320",
-    "--app-success-fg": "#8ED99C"
+    "--app-success-fg": "#8ED99C",
+    "--app-drive-bar": "#F2994A"
   }
 }

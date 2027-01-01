@@ -113,18 +113,34 @@ Code reused from this upstream (the UI layer of this fork):
   SOFTWARE.
 
 ==============================================================================
-3. Design reference: SnakyWarrior/fluent-rust  —  MIT OR Apache-2.0
+3. Code ported from: SnakyWarrior/fluent-rust  —  MIT OR Apache-2.0 (MIT chosen)
 ==============================================================================
 Project    : fluent-rust — WinUI 11 / Fluent design system implementation in Rust.
 Repository : https://github.com/SnakyWarrior/fluent-rust
-License    : MIT OR Apache-2.0 (dual-licensed upstream)
+License    : MIT OR Apache-2.0 (dual-licensed upstream; this fork elects MIT)
+Copyright  : Copyright (c) 2026 Lemxy  (per upstream LICENSE-MIT)
 
-Use in this fork: DESIGN PATTERNS AND ENGINEERING DISCIPLINE ONLY.
-No code was copied, translated or vendored from fluent-rust. The fork
-re-implemented equivalent pure algorithms from scratch (see
-crates/zsdesk-ui/src/coreui/theme.rs and docs/16-ENGINEERING-DISCIPLINE.md,
-disciplines E10-E14), and no fluent-rust crate is a build dependency.
-Borrowed patterns and data points:
+Use in this fork: DIRECT PORT OF PURE GEOMETRY / CAPACITY / MOTION ALGORITHMS.
+Starting with the v3 Arke layout, the following pure functions and layout
+constants were ported (with UI rendering rewritten onto core-ui's UiDrawCtx;
+all Win32/GDI/DOM code was omitted). Each destination file carries the same
+attribution in its file header:
+
+  - crates/zsdesk-ui/src/coreui/topbar.rs
+      from plugins/rust-explorer/src/ui/tab_bar.rs
+      (TabMetrics / strip_geometry / close_rect / tab_caption / TabScrollState)
+  - crates/zsdesk-ui/src/coreui/sidebar.rs
+      from plugins/rust-explorer/src/ui/nav_pins.rs, nav_paint.rs, win11_side.rs
+      (NAV_* constants / clamp_nav_w / step_nav_anim / rows / usage capacity bar)
+  - crates/zsdesk-ui/src/coreui/splitter.rs
+      from plugins/rust-explorer/src/ui/nav_paint.rs
+      (NAV_GRIP_HOT / grip highlight mix / nav_proc drag delta algorithm)
+  - crates/zsdesk-ui/src/coreui/tiles.rs
+      from plugins/rust-explorer/src/ui/drive_tiles.rs
+      (Tile / usage_bar / free_text)
+
+Additional design patterns and engineering discipline carried over from the
+same upstream (no additional code ported):
   - palette role derivation (custom_pal / mix / on_accent) and the 7-role
     structure (bg / line / hover / active / accent / text / dim);
   - explicit button state colors (hover / held / disabled) and WCAG-based
@@ -139,10 +155,31 @@ Borrowed patterns and data points:
     (same-file pure-function tests, cache invalidation, DPI awareness,
     text/icon vs. state color separation, docs-benchmark sync).
 
-Copyright (c) SnakyWarrior and fluent-rust contributors
-Dual license: MIT License and Apache License 2.0 (both applied upstream;
-this fork copies no code, so no license text is reproduced here — see the
-upstream repository for the full license texts).
+The Arke layout shown in the design reference was used ONLY as a layout and
+visual reference: no Arke code, screenshots or assets were copied into this
+repository. No fluent-rust crate is a build dependency.
+
+MIT License
+
+Copyright (c) 2026 Lemxy
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ==============================================================================
 4. Other third-party components (carried from upstream / added by this fork)

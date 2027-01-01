@@ -1,20 +1,16 @@
 {
-  "_comment": "Rust 侧 ui_widget_find_by_id 的期望 id 清单（单一事实源）。每个 id 必须在本页的 .uix 里存在，且 Rust 侧必须能取到。docs/13 的 H1 检查项与 scripts/gates/ui_id_manifest_check.py 都以本文件为准。新增/删除 id 时三处必须同步：① 本文件 ② 对应 .uix ③ docs/12 的句柄数统计。",
-  "version": 3,
-  "total": 32,
+  "_comment": "Rust 侧 ui_widget_find_by_id 的期望 id 清单（单一事实源）。每个 id 必须在本页的 .uix 里存在，且 Rust 侧必须能取到。docs/13 的 H1 检查项与 scripts/gates/ui_id_manifest_check.py 都以本文件为准。新增/删除 id 时四处必须同步：① 本文件 ② 对应 .uix ③ crates/zsdesk-ui/src/coreui/page.rs 的 MAIN_IDS / TOTAL_HANDLES（有单测强校验） ④ docs/24 的句柄统计。v4 = Arke 布局单层置顶栏 + 可调侧边栏：main 23 / total 29。",
+  "version": 4,
+  "total": 29,
   "pages": {
     "main": {
       "file": "main.uix",
-      "count": 26,
+      "count": 23,
       "ids": [
-        "address",
         "address_host",
         "breadcrumb",
-        "command_host",
-        "global_search",
         "infobar_host",
         "list_host",
-        "nav_hint",
         "nav_host",
         "preview_host",
         "preview_host_channel",
@@ -23,6 +19,8 @@
         "preview_host_state",
         "preview_image",
         "search",
+        "search_badge",
+        "splitter",
         "status_host",
         "status_image_channel",
         "status_item_count",
@@ -30,9 +28,8 @@
         "status_selected",
         "status_text",
         "status_thumb_cache",
-        "tab_host",
-        "tab_placeholder",
-        "titlebar_host"
+        "top_strip",
+        "topbar_host"
       ]
     },
     "preview": {

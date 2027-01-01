@@ -17,9 +17,9 @@
 use core::ffi::c_void;
 
 use crate::api::{
-    UiColor, UiCustomDrawCallback, UiCustomWheelCallback, UiDrawCtx, UiPage, UiRect, UiThemeMode,
-    UiWidget, UiWindow, UiWindowCloseCallback, UiWindowKeyCallback, UiWindowMouseButtonCallback,
-    UiWindowResizeCallback,
+    UiColor, UiCustomDrawCallback, UiCustomMouseCallback, UiCustomWheelCallback, UiDrawCtx, UiPage,
+    UiRect, UiThemeMode, UiWidget, UiWindow, UiWindowCloseCallback, UiWindowKeyCallback,
+    UiWindowMouseButtonCallback, UiWindowResizeCallback,
 };
 pub use crate::loader::CoreUi;
 
@@ -294,10 +294,144 @@ impl CoreUi {
     ) {
         unsafe { (self.api.custom_on_mouse_wheel)(widget, cb, ud) }
     }
+}
+
+/// 自绘鼠标事件阶段（三枚 C 回调各自独立注册，`button` 仅表示按键编号）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MousePhase {
+    Down,
+    Move,
+    Up,
+}
+
+impl MousePhase {
+    pub const fn as_c(self) -> i32 {
+        match self {
+            MousePhase::Down => 0,
+            MousePhase::Move => 1,
+            MousePhase::Up => 2,
+        }
+    }
+}
+
+impl CoreUi {
+    /// 以 safe 回调注册自绘控件的 mouse down / move / up。
+    ///
+    /// `UiCustomMouseCallback` 携带 `(widget, x, y, button, ud) -> i32`，
+    /// 其中 `button` 是按键编号（0 左键、2 右键），事件阶段由三枚独立回调区分；
+    /// 本封装把阶段作为 `MousePhase` 一并交给 `callback`。三枚句柄由返回的
+    /// `Vec<CallbackHandle>` 持有，必须早于 `widget` / `CoreUi` 销毁。
+    /// 回调内禁止调用 `attach_callbacks`，且不得在 draw 回调中改控件尺寸。
+    pub fn attach_mouse<T: Clone + 'static>(
+        &self,
+        widget: UiWidget,
+        data: T,
+        callback: fn(&T, &CoreUi, f32, f32, i32, MousePhase) -> i32,
+    ) -> Vec<CallbackHandle> {
+        struct State<T> {
+            core: *const CoreUi,
+            data: T,
+            callback: fn(&T, &CoreUi, f32, f32, i32, MousePhase) -> i32,
+        }
+        macro_rules! trampoline {
+            ($name:ident, $phase:expr) => {
+                unsafe extern "C" fn $name<T>(
+                    _w: UiWidget,
+                    x: f32,
+                    y: f32,
+                    button: i32,
+                    ud: *mut c_void,
+                ) -> i32 {
+                    let state = &*(ud as *const State<T>);
+                    let core = &*state.core;
+                    (state.callback)(&state.data, core, x, y, button, $phase)
+                }
+            };
+        }
+        trampoline!(down_trampoline, MousePhase::Down);
+        trampoline!(move_trampoline, MousePhase::Move);
+        trampoline!(up_trampoline, MousePhase::Up);
+        fn drop_state<T>(ptr: *mut c_void) {
+            drop(unsafe { Box::from_raw(ptr as *mut State<T>) });
+        }
+        let fns = [
+            (self.api.custom_on_mouse_down, down_trampoline::<T> as UiCustomMouseCallback),
+            (self.api.custom_on_mouse_move, move_trampoline::<T> as UiCustomMouseCallback),
+            (self.api.custom_on_mouse_up, up_trampoline::<T> as UiCustomMouseCallback),
+        ];
+        let mut handles = Vec::with_capacity(3);
+        for (register, cb) in fns {
+            let state = Box::into_raw(Box::new(State {
+                core: self as *const CoreUi,
+                data: data.clone(),
+                callback,
+            }));
+            handles.push(CallbackHandle { ptr: state.cast(), drop_fn: drop_state::<T> });
+            unsafe { register(widget, cb, state.cast()) }
+        }
+        handles
+    }
 
     /// 把自绘控件设为可聚焦。
     pub fn set_custom_focusable(&self, widget: UiWidget, focusable: bool) {
         unsafe { (self.api.custom_set_focusable)(widget, i32::from(focusable)) }
+    }
+
+    /// 设置控件尺寸（侧边栏拖拽调节宽度；不得在 draw 回调中调用）。
+    pub fn set_widget_size(&self, widget: UiWidget, width: f32, height: f32) {
+        unsafe { (self.api.widget_set_size)(widget, width, height) }
+    }
+
+    /// 设置控件可见性（不得在 draw 回调中调用）。
+    pub fn set_widget_visible(&self, widget: UiWidget, visible: bool) {
+        unsafe { (self.api.widget_set_visible)(widget, i32::from(visible)) }
+    }
+
+    /// 读取控件当前矩形（DPI / 命中同源核对）。
+    pub fn widget_rect(&self, widget: UiWidget) -> UiRect {
+        unsafe { (self.api.widget_get_rect)(widget) }
+    }
+
+    /// 窗口当前 DPI 缩放（E12：自绘尺寸与命中统一按逻辑像素）。
+    pub fn window_dpi_scale(&self, win: UiWindow) -> f32 {
+        unsafe { (self.api.window_dpi_scale)(win) }.max(0.01)
+    }
+
+    /// 填充圆角矩形（与 `ui_draw_fill_rounded_rect` ABI 一致：`rx`/`ry`/`UiColor`）。
+    pub fn draw_fill_rounded_rect(
+        &self,
+        ctx: UiDrawCtx,
+        rect: UiRect,
+        radius: f32,
+        color: UiColor,
+    ) {
+        unsafe { (self.api.draw_fill_rounded_rect)(ctx, rect, radius, radius, color) }
+    }
+
+    /// 按 RGBA 分量填充圆角矩形（上层的便利封装，仍只在本层写 `unsafe`）。
+    pub fn draw_fill_rounded_rgba(
+        &self,
+        ctx: UiDrawCtx,
+        rect: UiRect,
+        radius: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+    ) {
+        self.draw_fill_rounded_rect(ctx, rect, radius, UiColor { r, g, b, a });
+    }
+
+    /// 描边圆角矩形（卡片 / 胶囊边框）。
+    pub fn draw_rounded_rect(
+        &self,
+        ctx: UiDrawCtx,
+        rect: UiRect,
+        radius: f32,
+        color: UiColor,
+        width: f32,
+    ) {
+        unsafe { (self.api.draw_rounded_rect)(ctx, rect, radius, radius, color, width) }
     }
 
     /// 填充矩形。

@@ -1,22 +1,31 @@
-//! M1-8：core-ui 窗口宿主入口（`--core-ui` 开关化通道）。
+//! M1-8 / v3：core-ui 窗口宿主入口（`--core-ui` 开关化通道）。
 //!
-//! 只在显式传入 `--core-ui` 时启动，默认 Win32/ZSUI 路径完全不动（M1 覆盖
-//! `spec/milestones.md` §2.5：保持可编译且不删 `zsui` 依赖）。
+//! 只在显式传入 `--core-ui` 时启动，默认 Win32/ZSUI 路径完全不动。
 //! 串联顺序严格遵守 `assets/themes.json` revision 与 `docs/13` §0：
-//! `set_theme_mode` → `set_accent_hex` → 注入 `:root` → `load_page` → 取 32 句柄 →
-//! 注册自绘回调 → `show_window` → `run`。
+//! `set_theme_mode` → `set_accent_hex` → 注入 `:root` → `load_page` → 取 29 句柄 →
+//! 注册自绘/鼠标回调 → `show_window` → `run`。
+//!
+//! v3（Arke 布局）：5 个自绘宿主（top_strip / nav_host / splitter / list_host /
+//! search_badge）+ 鼠标回调统一在 [`CoreUiHost::attach_callbacks`] 注册，
+//! `create()` 与 `PageContext::rebuild()` 共用同一入口；draw 回调只读模型快照，
+//! 所有尺寸/可见性变更只在鼠标事件回调执行（spec/ffi-core-ui.md Q5/Q6）。
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use zsdesk_coreui::api::{UiColor, UiDrawCtx, UiRect, UiThemeMode};
-use zsdesk_coreui::safe::{CallbackHandle, CoreUi};
+use zsdesk_coreui::api::{UiColor, UiDrawCtx, UiRect, UiThemeMode, UiWidget};
+use zsdesk_coreui::safe::{CallbackHandle, CoreUi, MousePhase};
 use zsdesk_coreui::theme::RootVars;
 
 use crate::coreui::accent::{resolve_accent, theme_vars, InjectionError};
 use crate::coreui::filelist::{FileListModel, ListPalette};
-use crate::coreui::navtree::{palette_from_vars, NavTreeModel};
+use crate::coreui::navtree::palette_from_vars;
 use crate::coreui::page::{PageContext, PageError, ResolvedPalette};
+use crate::coreui::sidebar::SidebarModel;
+use crate::coreui::splitter::SplitterModel;
 use crate::coreui::theme::{accent_steps, parse_hex};
+use crate::coreui::tiles::{ArkePalette, HomeTilesModel};
+use crate::coreui::topbar::{TopBarModel, TopHit};
 use crate::theme::Mode;
 
 #[derive(Debug)]
@@ -40,36 +49,225 @@ impl std::fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
-struct ListDrawState {
-    model: FileListModel,
-    palette: ListPalette,
+type Shared<T> = Arc<Mutex<T>>;
+
+fn lock_clone<T: Clone>(shared: &Shared<T>) -> T {
+    shared.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-struct NavDrawState {
-    model: NavTreeModel,
-    palette: ListPalette,
+struct TopState {
+    model: Shared<TopBarModel>,
+    palette: ArkePalette,
 }
 
-fn draw_list(state: &ListDrawState, core: &CoreUi, ctx: UiDrawCtx, rect: UiRect) {
-    state.model.draw(core, ctx, rect, &state.palette);
+struct NavState {
+    model: Shared<SidebarModel>,
+    palette: ArkePalette,
 }
 
-fn draw_nav(state: &NavDrawState, core: &CoreUi, ctx: UiDrawCtx, rect: UiRect) {
-    state.model.draw(core, ctx, rect, &state.palette);
+struct SplitterState {
+    model: Shared<SplitterModel>,
+    palette: ArkePalette,
 }
 
-/// core-ui 宿主实例；持有页面、32 句柄与自绘回调状态。
+struct TilesState {
+    model: Shared<HomeTilesModel>,
+    palette: ArkePalette,
+}
+
+struct TopMouseState {
+    model: Shared<TopBarModel>,
+    widget: UiWidget,
+}
+
+struct NavMouseState {
+    model: Shared<SidebarModel>,
+    widget: UiWidget,
+}
+
+struct TilesMouseState {
+    model: Shared<HomeTilesModel>,
+    widget: UiWidget,
+}
+
+#[derive(Clone)]
+struct SplitterMouseState {
+    model: Shared<SplitterModel>,
+    sidebar_width: Shared<f32>,
+    nav: Shared<SidebarModel>,
+    nav_widget: UiWidget,
+    root_widget: UiWidget,
+    window: zsdesk_coreui::safe::Window,
+}
+
+fn draw_top(state: &TopState, core: &CoreUi, ctx: UiDrawCtx, rect: UiRect) {
+    lock_clone(&state.model).draw(core, ctx, rect, &state.palette);
+}
+
+fn draw_nav(state: &NavState, core: &CoreUi, ctx: UiDrawCtx, rect: UiRect) {
+    lock_clone(&state.model).draw(core, ctx, rect, &state.palette);
+}
+
+fn draw_splitter(state: &SplitterState, core: &CoreUi, ctx: UiDrawCtx, rect: UiRect) {
+    lock_clone(&state.model).draw(core, ctx, rect, &state.palette);
+}
+
+fn draw_tiles(state: &TilesState, core: &CoreUi, ctx: UiDrawCtx, rect: UiRect) {
+    lock_clone(&state.model).draw(core, ctx, rect, &state.palette);
+}
+
+fn draw_badge(state: &ArkePalette, core: &CoreUi, ctx: UiDrawCtx, rect: UiRect) {
+    let color = state.drive_bar;
+    core.draw_fill_rounded_rgba(ctx, rect, 4.0, color.r, color.g, color.b, 1.0);
+    core.draw_text(ctx, "\u{E7F4}", rect, UiColor::rgb(1.0, 1.0, 1.0), 10.0);
+}
+
+/// 把鼠标回调收到的控件内坐标与真实控件矩形交给命中函数（E12：绘制与命中同源）。
+fn local_rect(core: &CoreUi, widget: UiWidget) -> UiRect {
+    let r = core.widget_rect(widget);
+    UiRect { left: 0.0, top: 0.0, right: r.width().max(0.0), bottom: r.height().max(0.0) }
+}
+
+fn top_mouse(
+    state: &TopMouseState,
+    core: &CoreUi,
+    x: f32,
+    y: f32,
+    button: i32,
+    phase: MousePhase,
+) -> i32 {
+    let Ok(mut guard) = state.model.lock() else { return 0 };
+    let hit = guard.hit_test(local_rect(core, state.widget), x, y);
+    guard.set_hover(Some(hit));
+    if phase == MousePhase::Down && button == 0 {
+        match hit {
+            TopHit::Tab(i) => guard.active = i,
+            TopHit::NewTab => {
+                guard.tabs.push(format!("新建页签 {}", guard.tabs.len() + 1));
+                guard.active = guard.tabs.len() - 1;
+            }
+            TopHit::CloseTab(i) if guard.tabs.len() > 1 => {
+                guard.tabs.remove(i);
+                guard.active = guard.active.min(guard.tabs.len() - 1);
+            }
+            TopHit::Prev => guard.scroll_first = guard.scroll_first.saturating_sub(1),
+            TopHit::Next => guard.scroll_first = (guard.scroll_first + 1).min(guard.tabs.len() - 1),
+            _ => {}
+        }
+    }
+    1
+}
+
+fn nav_mouse(
+    state: &NavMouseState,
+    core: &CoreUi,
+    x: f32,
+    y: f32,
+    _button: i32,
+    phase: MousePhase,
+) -> i32 {
+    let Ok(mut guard) = state.model.lock() else { return 0 };
+    let hit = guard.hit_test(local_rect(core, state.widget), x, y);
+    guard.hover = hit;
+    if phase == MousePhase::Down {
+        if let Some(i) = hit {
+            if let Some(item) = guard.items.get(i) {
+                if item.kind != crate::coreui::sidebar::ItemKind::Section {
+                    guard.selected = Some(item.id.clone());
+                }
+            }
+        }
+    }
+    1
+}
+
+fn tiles_mouse(
+    state: &TilesMouseState,
+    core: &CoreUi,
+    x: f32,
+    y: f32,
+    _button: i32,
+    _phase: MousePhase,
+) -> i32 {
+    let Ok(mut guard) = state.model.lock() else { return 0 };
+    let hit = guard.hit_test(local_rect(core, state.widget), x, y);
+    guard.set_hover(hit);
+    1
+}
+
+fn splitter_mouse(
+    state: &SplitterMouseState,
+    core: &CoreUi,
+    x: f32,
+    _y: f32,
+    button: i32,
+    phase: MousePhase,
+) -> i32 {
+    // 三枚 C 回调各自独立注册：按钮编号与事件阶段分开判读。
+    if phase == MousePhase::Down && button == 0 {
+        if let Ok(mut guard) = state.model.lock() {
+            let width = state.sidebar_width.lock().map(|w| *w).unwrap_or(crate::coreui::sidebar::NAV_DEFAULT_W);
+            guard.hover = true;
+            guard.begin_drag(x, width);
+        }
+        return 1;
+    }
+    let target = {
+        let mut guard = state.model.lock().unwrap_or_else(|e| e.into_inner());
+        match phase {
+            MousePhase::Move => {
+                let client_w_dip = core.widget_rect(state.root_widget).width();
+                guard.move_drag(x, client_w_dip)
+            }
+            MousePhase::Up => {
+                guard.hover = false;
+                guard.end_drag();
+                None
+            }
+            MousePhase::Down => None,
+        }
+    };
+    if let Some(width) = target {
+        let changed = if let Ok(mut shared) = state.sidebar_width.lock() {
+            if (*shared - width).abs() > 0.5 {
+                *shared = width;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            // 侧栏宽度单一事实源：`sidebar_width` 与 `SidebarModel.width` 同步后驱动 set_size。
+            if let Ok(mut nav) = state.nav.lock() {
+                nav.set_width(width);
+            }
+            let rect = core.widget_rect(state.nav_widget);
+            core.set_widget_size(state.nav_widget, width, rect.height());
+            core.invalidate_window(state.window);
+        }
+    }
+    1
+}
+
+/// core-ui 宿主实例；持有页面、29 句柄与自绘/鼠标回调状态。
 ///
-/// 不变式：`core` 必须在 `attach_draw` 注册后保持堆地址稳定；
-/// `draw_handles` 必须先于 `core` drop（避免 DLL 卸载后仍有回调状态）。
+/// 不变式：`core` 必须在全部回调句柄与共享状态之后 drop；
+/// 所有 `mouse_handles` / `draw_handles` 必须先于 `core` drop。
 #[derive(Debug)]
 pub struct CoreUiHost {
+    mouse_handles: Vec<CallbackHandle>,
     draw_handles: Vec<CallbackHandle>,
+    top: Shared<TopBarModel>,
+    nav: Shared<SidebarModel>,
+    splitter: Shared<SplitterModel>,
+    tiles: Shared<HomeTilesModel>,
+    sidebar_width: Shared<f32>,
     pub context: PageContext,
     pub list: FileListModel,
-    pub nav: NavTreeModel,
+    pub navtree: crate::coreui::navtree::NavTreeModel,
     pub accent: String,
-    /// T04：从 `themes.json` 令牌与生效强调色派生的固定色阶（全不透明，无窗口材质）。
     pub appearance: ResolvedPalette,
     pub core: Box<CoreUi>,
 }
@@ -94,7 +292,7 @@ impl CoreUiHost {
         let accent = resolve_accent(&themes_json, mode);
         eprintln!("{}", accent.log_line());
 
-        // set_mode 必须先于 set_accent_hex；两者都在 load_page 之前。
+        // D14：set_mode 必须先于 set_accent_hex；两者都在 load_page 之前（零改动）。
         core.set_theme_mode(ui_mode);
         core.set_accent_hex(&accent.hex).map_err(HostError::Load)?;
         let dir = assets_dir.to_string_lossy();
@@ -109,53 +307,80 @@ impl CoreUiHost {
         let resolved = ResolvedPalette::from_themes(&themes_json, mode).map_err(HostError::Injection)?;
         let effective_accent = parse_hex(&accent.hex).unwrap_or(resolved.accent);
         let appearance = resolved.with_effective_accent(effective_accent);
-        let palette = make_palette(&vars, &appearance);
+        let palette = make_arke_palette(&vars, &appearance);
         let list = FileListModel::default();
-        let nav = NavTreeModel::default();
+        let navtree = crate::coreui::navtree::NavTreeModel::default();
         let mut host = Self {
+            mouse_handles: Vec::new(),
+            draw_handles: Vec::new(),
+            top: Arc::new(Mutex::new(TopBarModel::default())),
+            nav: Arc::new(Mutex::new(SidebarModel::default())),
+            splitter: Arc::new(Mutex::new(SplitterModel::default())),
+            tiles: Arc::new(Mutex::new(HomeTilesModel::default())),
+            sidebar_width: Arc::new(Mutex::new(crate::coreui::sidebar::NAV_DEFAULT_W)),
             core,
             context,
             list,
-            nav,
+            navtree,
             accent: accent.hex,
             appearance,
-            draw_handles: Vec::new(),
         };
         host.attach_callbacks(&palette);
         host.core.show_window(window);
         Ok(host)
     }
 
-    /// 挂载/重挂 `list_host` 与 `nav_host` 自绘回调（U05 待真机探针）。
-    pub fn attach_callbacks(&mut self, palette: &ListPalette) {
+    /// 挂载/重挂全部自绘 + 鼠标回调（`create()` 与 `PageContext::rebuild()` 共用）。
+    pub fn attach_callbacks(&mut self, palette: &ArkePalette) {
+        self.mouse_handles.clear();
         self.draw_handles.clear();
-        if let Some(list_host) = self.context.get("list_host") {
-            let handle = self.core.attach_draw(
-                list_host,
-                ListDrawState { model: self.list.clone(), palette: *palette },
-                draw_list,
-            );
-            self.draw_handles.push(handle);
+        let window = self.context.window;
+        let nav_widget = self.context.get("nav_host");
+        let root_widget = self.core.page_root(self.context.page);
+
+        if let Some(w) = self.context.get("top_strip") {
+            self.draw_handles.push(self.core.attach_draw(w, TopState { model: self.top.clone(), palette: *palette }, draw_top));
+            self.mouse_handles.extend(self.core.attach_mouse(w, TopMouseState { model: self.top.clone(), widget: w }, top_mouse));
         }
-        if let Some(nav_host) = self.context.get("nav_host") {
-            let handle = self.core.attach_draw(
-                nav_host,
-                NavDrawState { model: self.nav.clone(), palette: *palette },
-                draw_nav,
-            );
-            self.draw_handles.push(handle);
+        if let Some(w) = nav_widget {
+            self.draw_handles.push(self.core.attach_draw(w, NavState { model: self.nav.clone(), palette: *palette }, draw_nav));
+            self.mouse_handles.extend(self.core.attach_mouse(w, NavMouseState { model: self.nav.clone(), widget: w }, nav_mouse));
+        }
+        if let Some(w) = self.context.get("splitter") {
+            self.draw_handles.push(self.core.attach_draw(w, SplitterState {
+                model: self.splitter.clone(),
+                palette: *palette,
+            }, draw_splitter));
+            if let (Some(nav), Some(root), Some(win)) = (nav_widget, root_widget, window) {
+                let state = SplitterMouseState {
+                    model: self.splitter.clone(),
+                    sidebar_width: self.sidebar_width.clone(),
+                    nav: self.nav.clone(),
+                    nav_widget: nav,
+                    root_widget: root,
+                    window: win,
+                };
+                self.mouse_handles.extend(self.core.attach_mouse(w, state, splitter_mouse));
+            }
+        }
+        if let Some(w) = self.context.get("list_host") {
+            self.draw_handles.push(self.core.attach_draw(w, TilesState { model: self.tiles.clone(), palette: *palette }, draw_tiles));
+            self.mouse_handles.extend(self.core.attach_mouse(w, TilesMouseState { model: self.tiles.clone(), widget: w }, tiles_mouse));
+        }
+        if let Some(w) = self.context.get("search_badge") {
+            self.draw_handles.push(self.core.attach_draw(w, *palette, draw_badge));
         }
     }
 
-    /// 更新列表模型并重挂自绘回调。
-    pub fn update_list(&mut self, model: FileListModel, palette: &ListPalette) {
-        self.list = model;
+    /// 更新卡片模型并重挂自绘回调。
+    pub fn update_tiles(&mut self, model: HomeTilesModel, palette: &ArkePalette) {
+        *self.tiles.lock().unwrap_or_else(|e| e.into_inner()) = model;
         self.attach_callbacks(palette);
     }
 
-    /// 更新导航树模型并重挂自绘回调。
-    pub fn update_nav(&mut self, model: NavTreeModel, palette: &ListPalette) {
-        self.nav = model;
+    /// 更新侧栏模型并重挂自绘回调。
+    pub fn update_sidebar(&mut self, model: SidebarModel, palette: &ArkePalette) {
+        *self.nav.lock().unwrap_or_else(|e| e.into_inner()) = model;
         self.attach_callbacks(palette);
     }
 
@@ -165,6 +390,8 @@ impl CoreUiHost {
     }
 }
 
+/// 保留 M1 的 `ListPalette` 派生（测试与既有调用口径）。
+#[allow(dead_code)]
 fn make_palette(vars: &RootVars, appearance: &ResolvedPalette) -> ListPalette {
     let mut palette = palette_from_vars(vars);
     let color = |rgb: [u8; 3]| UiColor::rgb(
@@ -172,12 +399,43 @@ fn make_palette(vars: &RootVars, appearance: &ResolvedPalette) -> ListPalette {
         f32::from(rgb[1]) / 255.0,
         f32::from(rgb[2]) / 255.0,
     );
-    // 自绘选中底色跟随生效强调色（系统色优先），hover / 分隔线跟随显式令牌或派生固定色阶。
     let steps = accent_steps(appearance.accent, appearance.bg);
     palette.hover = color(appearance.hover);
     palette.selection_bg = color(steps.soft);
     palette.divider = color(appearance.line);
     palette
+}
+
+/// v3 Arke 布局自绘色板：`--app-*` + 生效强调色，全不透明。
+fn make_arke_palette(vars: &RootVars, appearance: &ResolvedPalette) -> ArkePalette {
+    let get = |key: &str, fallback: [u8; 3]| -> [u8; 3] {
+        vars.iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| parse_hex(v))
+            .unwrap_or(fallback)
+    };
+    let color = |rgb: [u8; 3]| UiColor::rgb(
+        f32::from(rgb[0]) / 255.0,
+        f32::from(rgb[1]) / 255.0,
+        f32::from(rgb[2]) / 255.0,
+    );
+    let steps = accent_steps(appearance.accent, appearance.bg);
+    ArkePalette {
+        bg: color(appearance.bg),
+        toolbar: color(get("--app-toolbar-bg", appearance.bg)),
+        sidebar: color(get("--app-sidebar-bg", appearance.bg)),
+        card: color(get("--app-card-bg", appearance.bg)),
+        card_border: color(get("--app-card-border", appearance.line)),
+        hover: color(appearance.hover),
+        pressed: color(appearance.active),
+        selection: color(steps.soft),
+        accent: color(appearance.accent),
+        drive_bar: color(get("--app-drive-bar", [0xE8, 0x83, 0x3A])),
+        text: color(appearance.text),
+        text_secondary: color(appearance.dim),
+        divider: color(appearance.line),
+        on_accent: color(appearance.on_accent),
+    }
 }
 
 /// 可执行文件同目录的 `assets` 文件夹。
@@ -206,7 +464,6 @@ mod tests {
             let mode = if dark { Mode::Dark } else { Mode::Light };
             let vars = theme_vars(THEMES, mode).unwrap();
             let resolved = ResolvedPalette::from_themes(THEMES, mode).unwrap();
-            // 固定用 themes.json 回退强调色，避免测试依赖本机注册表系统强调色。
             let appearance = resolved.with_effective_accent(resolved.accent);
             let palette = make_palette(&vars, &appearance);
             for c in [
@@ -222,6 +479,21 @@ mod tests {
             assert_ne!(palette.hover, palette.divider);
             assert_ne!(palette.selection_bg, palette.bg);
             assert_eq!(appearance.on_accent, crate::coreui::theme::on_accent(appearance.accent));
+        }
+    }
+
+    #[test]
+    fn arke_palette_reads_drive_bar_and_is_opaque() {
+        for dark in [false, true] {
+            let mode = if dark { Mode::Dark } else { Mode::Light };
+            let vars = theme_vars(THEMES, mode).unwrap();
+            let resolved = ResolvedPalette::from_themes(THEMES, mode).unwrap();
+            let appearance = resolved.with_effective_accent(resolved.accent);
+            let p = make_arke_palette(&vars, &appearance);
+            for c in [p.bg, p.toolbar, p.sidebar, p.card, p.card_border, p.drive_bar, p.text, p.text_secondary, p.divider] {
+                assert_eq!(c.a, 1.0);
+            }
+            assert_eq!(p.drive_bar.r, if dark { 0xF2 / 255.0 } else { 0xE8 / 255.0 });
         }
     }
 }

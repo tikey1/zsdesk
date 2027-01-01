@@ -1,0 +1,96 @@
+# 24 — v3 Arke 布局改造与 fluent-rust MIT 移植说明（2027-01-01）
+
+> 本文记录 `--core-ui` 路径从 v2 双层标题栏改为 v3 Arke 单层置顶布局的契约、
+> 句柄/元素基线、第三方许可口径与预览图验收口径。历史轮次文档（`docs/12`~`docs/23`）
+> 中的 `32 / 35 / 26` 等数值均为当轮快照，**现行契约以本文与 `assets/ui-ids.json` v4 为准**。
+
+## 1. 用户决策（口径固定）
+
+| 决策点 | 用户选择 |
+|---|---|
+| fluent-rust 代码借鉴方式 | **直接移植函数并补 MIT 署名**（而非「仅借鉴模式、零代码复制」） |
+| 「最后生成预览图」验收口径 | **设计图 + CI 后真机截图**：先交标注「非真机渲染」的设计图，CI 构建成功后抓真实窗口截图 |
+| 布局参照 | 用户提供的 Arke 截图仅作布局/视觉参照；零 Arke 代码、零截图/素材入仓 |
+
+## 2. 布局变更（相对 v2）
+
+1. **标签页置顶**：删除 32px `titlebar_host`、36px `tab_host`、40px `command_host`
+   以及 `nav_hint` / `global_search` / `address`，合并为 48px 单层 `topbar_host` +
+   `<custom id="top_strip">`。品牌方块、5 枚导航按钮、页签溢出条、＋、双栏与
+   3 枚窗口控制由 Rust 自绘（`crates/zsdesk-ui/src/coreui/topbar.rs`）。
+2. **侧边栏可拖拽调宽**：`<custom id="nav_host">` + 6px `<custom id="splitter">`；
+   分隔条鼠标回调驱动 `ui_widget_set_size`，宽度夹取 180–420 DIP、内容区保底 380 DIP，
+   并把 `sidebar_width` 与 `SidebarModel.width` 同步为单一事实源。
+3. **主区卡片**：`<custom id="list_host">` 绘制收藏夹 4 卡与驱动器 2 列 5 卡，
+   容量条 >90% 切告警色；地址栏保留 `<label id="breadcrumb">` 与
+   `<custom id="search_badge">` + `<input id="search">`。
+4. **预览窗格保持折叠**（`width: 0px`），保留 6 个 id。
+
+## 3. 四方同步契约（现行值）
+
+| 项 | v2（历史） | v3（现行） |
+|---|---|---|
+| `assets/main.uix` 模板体元素数 | 35 | **30** |
+| `assets/ui-ids.json` version / total | 3 / 32 | **4 / 29** |
+| `assets/ui-ids.json` pages.main.count | 26 | **23** |
+| `page.rs` `MAIN_IDS` / `TOTAL_HANDLES` | 26 / 32 | **23 / 29** |
+| `uix_tag_check.py` / `qa_uix_verify.py` 期望值 | 35 / 26 ids | **30 / 23 ids** |
+
+删除 id：`titlebar_host`、`tab_host`、`tab_placeholder`、`command_host`、`nav_hint`、
+`global_search`、`address`。新增 id：`topbar_host`、`top_strip`、`splitter`、`search_badge`。
+
+`page.rs` 单测 `handle_ids_match_asset_contract` 已升级为直接读取
+`assets/ui-ids.json` 强校验 `version` / `total` / `pages.main.count` 与 id 集合。
+
+## 4. 主题token
+
+`assets/themes.json` 新增 `revision.arke_layout` 与 `--app-drive-bar`
+（light `#E8833A` / dark `#F2994A`，仅承载状态色/图形，不承载文字），
+light/dark 各 37 键。D13（零窗口级 Mica/Acrylic）、D14 注入顺序
+（`set_theme_mode → set_accent_hex → 注入 :root → load_page`）与 S13 命名空间不变。
+
+## 5. fluent-rust MIT 移植清单
+
+上游：`SnakyWarrior/fluent-rust`，`MIT OR Apache-2.0`（本 fork 选 MIT 分支），
+`LICENSE-MIT` 权利人 `Copyright (c) 2026 Lemxy`。所有移植只取纯几何 / 容量 /
+动效算法，Win32 / GDI / DOM 代码未移植，绘制全部走 core-ui `UiDrawCtx`，
+无 fluent-rust crate 加入构建依赖。
+
+| 目标文件 | 上游来源 | 移植要点 |
+|---|---|---|
+| `crates/zsdesk-ui/src/coreui/topbar.rs` | `plugins/rust-explorer/src/ui/tab_bar.rs` | `TabMetrics` / `strip_geometry` / `close_rect` / `tab_caption` / `TabScrollState` |
+| `crates/zsdesk-ui/src/coreui/sidebar.rs` | `nav_pins.rs`、`nav_paint.rs`、`win11_side.rs` | `NAV_*` / `clamp_nav_w` / `step_nav_anim` / `rows` / 容量条 |
+| `crates/zsdesk-ui/src/coreui/splitter.rs` | `plugins/rust-explorer/src/ui/nav_paint.rs` | `NAV_GRIP_HOT` / grip `mix` 高亮 / `nav_proc` 拖拽增量 |
+| `crates/zsdesk-ui/src/coreui/tiles.rs` | `plugins/rust-explorer/src/ui/drive_tiles.rs` | `Tile` / `usage_bar` / `free_text` |
+
+逐文件头与 `THIRD-PARTY-NOTICES.txt` §3 均含署名与 MIT 全文；
+本文同时修正了原 NOTICE 中「No code was copied」与权利人署名的过期表述。
+
+## 6. safe 层与鼠标事件语义（U06 待真机确认）
+
+`crates/zsdesk-coreui/src/lib/safe.rs` 新增 `MousePhase { Down, Move, Up }` 与
+`attach_mouse<T: Clone + 'static>`：分别注册 `ui_custom_on_mouse_down/move/up`
+三枚 C 回调，把阶段作为 `MousePhase` 传给 6 参数安全 callback，`button` 仅表示按键编号
+（`0` 左键、`2` 右键；详见 `spec/ffi-core-ui.md`）。同时新增 `set_widget_size`、
+`set_widget_visible`、`widget_rect`、`window_dpi_scale` 与
+`draw_fill_rounded_rect` / `draw_fill_rounded_rgba`（与 `ui_draw_fill_rounded_rect`
+的 `rx, ry, UiColor` ABI 对齐）。
+
+`host.rs` 的命中测试使用 `core.widget_rect(widget)` 归一化后的控件内坐标，
+替换 v3 初稿的 4096 占位矩形；坐标原点（相对控件 vs 窗口）仍列入真机探针清单。
+
+## 7. 静态门禁与验收口径
+
+本地静态门禁（全 EXIT=0）：`uix_tag_check.py`、`theme_contrast_check.py`、
+`qa_uix_verify.py`、`s13_token_namespace_check.py`、`ui_id_manifest_check.py`、
+`rust_module_layout_check.py`、`english_catalog_check.py`。
+`qa_uix_verify.py` 的 `font-family` 与 `preview-collapsed` 为基线已知 WARN。
+
+**本机无 rustc / cargo**：`"静态门禁通过"` **不等于** `"编译 / 单测通过"`；
+Rust 结论以 CI job/step `conclusion` 为准（E15 / M6）。
+
+预览图口径：
+- `output/arke-layout-preview.html` / `.png`：**设计预览，非真机渲染**，
+  页眉与斜向水印均明确标注，仅用于布局与配色评审；
+- 真机预览图须在 CI 构建成功后下载 `ZSDesk-full-x64` 产物，
+  在本机运行 `--core-ui` 并对真实窗口截图，作为最终交付预览。

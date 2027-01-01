@@ -92,7 +92,7 @@
 | FFI 绑定层（Rust，运行时动态加载） | `crates/zsdesk-coreui/` |
 | `:root` 注入模块（形态甲 + 13 个 `#[test]`） | `crates/zsdesk-coreui/src/lib/theme.rs` — **13 个单元测试已由第 15 次 CI 执行并通过** |
 | 八个门禁脚本（7 个独立可执行门禁含 S14 + 1 个 PE 解析辅助库） | `scripts/gates/` — **Gate S13 / S14 已在 CI 执行并通过** |
-| ui id 清单（Rust ↔ `.uix` 的单一事实源，32 个 id） | `assets/ui-ids.json` |
+| ui id 清单（Rust ↔ `.uix` 的单一事实源，现行 29 个 id / v4） | `assets/ui-ids.json` |
 | CI 工作流（三 job：rust 11 / core-ui 16 / package 13 步） | `.github/workflows/build.yml` — **第 15/16/17 次 CI 三个 job 全绿** |
 | CI 说明与实跑记录（§6 已验证/未验证分界） | `docs/ci.md` |
 | **剩余工作流程快照** | `docs/15-REMAINING-WORK.md` |
@@ -135,7 +135,7 @@
 
 ## 风险（Top 3）
 1. ~~上游 v0.3.12 新增代码首次编译~~ **已由第 17 次 CI 关闭**：+28 个 `.rs` / +13,270 行、新增 `roxmltree` / MediaFoundation / WinHttp / WinRT features 全部通过 `cargo test --workspace --release --locked`（`.rs` `#[test]` 402→527、`#[ignore` 59→84）。**残余风险**：runner 具体 passed/ignored 无公开通道；84 个 ignored 未执行；S14 对 18 个同行 `#[path]` 声明漏检（防御纵深缺口，见「下一步 2」；**该漏检为既存债务**：合并前 `9a3628b` 已有 8 个同行声明在盲区，v0.3.12 扩大至 18，+10 / 2.25 倍，不是本次 merge 从 0 引入）。若日后 CI 红，按 `git revert -m 1 <merge>` 回滚（**禁止** `reset --hard` + force push）。
-2. **真机渲染仍未验证**：CI 证明「能编译、能打包、smoke-probe 退出码 0」，**不等于**界面观感正确。Win10 / WinUI 3 / Fluent 呈现、32 个句柄是否全部取到、`:root` 注入是否被 core-ui 先定义者吃掉，仍须按 `docs/13` 真机清单核对。
+2. **真机渲染仍未验证**：CI 证明「能编译、能打包、smoke-probe 退出码 0」，**不等于**界面观感正确。Win10 / WinUI 3 / Fluent 呈现、29 个句柄（v3 Arke 布局；M1 历史值为 32）是否全部取到、`:root` 注入是否被 core-ui 先定义者吃掉，仍须按 `docs/13` 真机清单核对。
 3. **契约漂移与 M1 未装配**：`spec/migration-matrix.md` 的 138 / 42,150 逐档清单对 v0.3.12 已整体失效（实测 166 / 55,420，+31.5%）；Rust 侧仍是 FFI 绑定层 + 冒烟探针，面板 / 导航树 / GuoheView 预览尚未接线；Actions artifact 默认 90 天过期、无 Release、Inno Setup 未接进 CI。
 
 ## 下一步

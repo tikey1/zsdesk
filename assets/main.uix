@@ -1,117 +1,32 @@
 <!--
-    UI design v2 (Windows 10 / WinUI 3 style) - see docs/07-UI-DESIGN-WINUI3.md.
+    UI design v3 (Arke layout / WinUI 3 / Fluent, 2027-01-01) - see docs/07, docs/24.
 
     D-15 / architecture 3.2: STATIC LAYOUT ONLY.
     This file declares layout, styles and Fluent 2 theme tokens.
     It declares NO interaction callbacks, NO event forwarding, NO business logic.
     Every interaction callback is registered in Rust via the Core UI pure C API
-    (src/app/* + src/ui/*). List rows are NEVER created here; the file list
-    is drawn by ui_custom_on_draw from the Rust EntryStore (architecture 4).
-    Widget ids below are consumed by Rust through the pure C API mount hook;
-    ids added by design v2 are inert until their Rust side is implemented.
-
-    First release is READ-ONLY: the command row intentionally contains no
-    create / rename / delete / clipboard commands.
+    (crates/zsdesk-ui/src/coreui/*). Dynamic rows, tabs, favorites, drive cards
+    and the resizable splitter are drawn by ui_custom_on_draw from Rust models.
 
     ---------------------------------------------------------------------------
-    2026-11-13  core-ui 标签修正
-    依据：docs/11-COREUI-MARKUP-TAGS.md
-    权威源：上游 core-ui src/ui/page/widget_factory.cpp → ConstructByTag
+    v3 变更（相对 v2，2027-01-01）
     ---------------------------------------------------------------------------
-    一、标签替换（设计意图 / 尺寸 / 间距 / 配色 / 层级一律不动）
-        <hbox>       ×7 → <div>，对应 class 补 flex-direction: row
-        <vbox>       ×1 → <div>
-        <panel>      ×4 → <div>
-        <text>       ×7 → <span>（短、单行、不占满宽度）
-        <text-input> ×3 → <input>
-        <vseparator> ×2 → <div class="vsep">
-        <separator>  ×4 → <div class="divider">（见下 §2.6）
-      标签替换本身**不改元素数**（30 → 30；连 <window>/<script>/<style>/<template>
-      四个 SFC 外壳一起算是 34 → 34）。
-      ⚠️ **第七轮起本文件是 35**（外壳一起算 39）：架构裁定把 preview_host 拆成
-      「容器 + <custom id="preview_image"> + 4 个 <label class="preview-meta">」
-      ⇒ **主动新增 5 个元素**（不是标签替换）。改之前的 30 与原始文件一致。
-      说明：core-ui 的 span / label 落到同一分支（LabelWidget，wrap=true，
-      display=inline），两者行为一致；真正决定「换行 / 占满」的是 CSS 的
-      display 与 white-space，本文件据此逐个设置。
+    1. 标签页置顶：删除 32px titlebar + 36px tabbar 两层，合并为单层 48px
+       <div id="topbar_host"> + <custom id="top_strip">。品牌方块、后退/前进/
+       刷新/编辑/侧栏开关、页签、＋、双栏与窗口控制全部由 Rust 自绘，标签条
+       溢出布局移植自 fluent-rust（MIT，Copyright (c) 2026 Lemxy）。
+    2. 删除 40px command_host / nav_hint / global_search，命令并入置顶栏，
+       全局搜索并入主区搜索框。
+    3. 左侧栏 <custom id="nav_host"> + 6px <custom id="splitter">：主页胶囊、
+       收藏夹 2×2 网格、此电脑（含容量条）、网络、底部工具条，由 Rust 自绘；
+       分隔条鼠标回调驱动 ui_widget_set_size 连续调节宽度（180~420 DIP）。
+    4. 主区地址栏 <label id="breadcrumb"> 文本投影 + <custom id="search_badge">
+       + <input id="search">；<custom id="list_host"> 绘制收藏夹 4 卡与驱动器
+       2 列卡片（Arke 布局参照，零 Arke 代码/素材复制）。
+    5. 预览窗格维持折叠（width: 0px）但保留全部 id，句柄协议 29 = main 23 + preview 6。
 
-    二、结构级修正（不改设计，只让 core-ui 真正认得）
-      1. <window> 必须自闭合，<script>/<style>/<template> 提到顶层。
-         上游 src/ui/uix/sfc_parser.cpp：非自闭合 → pushErr + 跳过到
-         </window> → SFC parse failed → 整页不加载（不是白屏局部缺失）。
-      2. .uix 的文本必须写在元素内部；text="..." 属性只对 <menu> 生效
-         （上游 FirstPlainText 只读子文本节点）。所有 text="..." 改为内部文本。
-      3. window { ... } 选择器**匹配不到任何节点** —— <window> 是 SFC 层面的
-         窗口配置标签，不产生任何 widget（sfc_parser.cpp:285-296 只把 attrs 存进
-         doc.windowAttrs），因此没有任何节点的 tag 是 window，整条规则命中 0 个。
-         → 必须显式给根 <div> 加 class="root"，再用 .root { ... }。
-         （另：:root 是伪类，在普通样式计算里被显式跳过 —— cascade.cpp:125
-          "Skip :root — those only define CSS vars" —— 所以 :root 块里只能放
-          CSS 变量，放 background/color/font 会被丢掉。）
-      4. core-ui 无 CSS 属性继承（IsInheritedProperty 未被任何路径调用），
-         所以颜色必须逐个 class 声明；本文件为每个有文字的元素补了 color。
-      5. 行容器补 align-items: center —— 32/36/40/28px 的条内控件（输入框、
-         标签、状态片段）默认会顶到上沿，与 docs/07 的条高规范不符。
-      6. <separator> → <div class="divider">：SeparatorWidget::OnDraw
-         （上游 controls.cpp:635-643）不调用 Widget::OnDraw，CSS background
-         永远不会被画出来，线条颜色写死 theme::kDivider()（light #D1D1D1 /
-         dark #424242）。要让分隔线走项目 token --app-divider 必须用 div。
-         上游 demo 同款做法：<div class="sep"/> + height:1 + background。
-      7. 【第五轮：宿主形态按「内容是不是 Rust 用绘制指令画出来的」判定（架构裁定）】
-         是（Rust 画）→ <custom>；否（core-ui 控件 / 文本投影）→ <div> / <label>；
-         混合 → <div> 容器 + 里面的 <custom> 子宿主。
-         据此本文件三处：
-           list_host    Rust 自绘（文件列表）  → <custom>（第四轮已改）
-           nav_host     Rust 自绘（导航树）    → <custom>（第四轮已改）
-           breadcrumb   文本投影              → <label>（本轮改：原来是空 <div>，
-                                                  显示不出任何东西；Rust 用
-                                                  ui_label_set_text(w, L"…") 填）
-           preview_host 混合（图片+元信息）   → <div> 容器 + <custom id="preview_image">
-                                                  + 预先声明的 <label> 元信息行
-      8. 【宿主标签通用规则（交付总监第四轮裁定 + 架构第七轮细化）】
-         凡是由 Rust 自绘内容的宿主容器 → 必须是 <custom>；
-         由 core-ui 内置控件或文本投影填充的宿主 → 用 <div> / <label>。
-         理由：<div> 拿不到绘制回调（ui_custom_on_draw 内部是
-         As<ui::CustomWidget>，取不到就静默 no-op），且运行时挂载的控件没有
-         CSS 级联结果 → flex 规则失效 → 尺寸 0 → 区域空白且无任何报错。
-         按此规则逐个判定（判定来源见架构 D06 / D06-1 / D07 / D12）：
-           list_host    Rust 自绘（文件列表）      → <custom> ✔ 已改
-           nav_host     Rust 自绘（导航树）        → <custom> ✔ 已改
-           breadcrumb   文本投影（Rust 写路径文字）→ <label>  ✔ 已改
-                                                      （原为**空 <div>** → 显示不出
-                                                        任何东西；Rust 用
-                                                        ui_label_set_text(w, L"…") 填）
-           preview_host 混合（Rust 画图 + 文本行）  → <div> 容器 ✔ 保持
-                                                      内含 <custom id="preview_image">
-                                                      + 4 个 <label class="preview-meta">
-                                                      （**谁画这张图** = Rust 在
-                                                        <custom> 里 blit，D06-1）
-         与 D-15 相容：<custom> 是空的自绘画布，「行」仍全部由 Rust 画。
-         ⚠️ **preview_host 不能整体改成 <custom>**：<custom> 是空的自绘画布，
-            改成它就**丢掉那 4 行 <label> 元信息**（架构 D06-1 的混合容器形态）。
-
-    三、已知遗留（须真机确认，见 docs/13-UIX-FIRST-RENDER-CHECKLIST.md）
-      · 标签选中态的 2px accent 指示条（docs/07 §2）**已从 .uix 删除**：
-        core-ui 不支持 border-bottom，且该 class 没有任何元素使用、还会与
-        --app-* 混用库 token。
-        ⚠️ **不能退而用「2px 高的 <div>」**：.uix 是静态布局，且 core-ui 没有
-        运行时设置 class 的 C API → 表达不了「哪个标签被选中」→ 指示条必须
-        由 Rust 在 <custom> 的 draw 回调里画（架构第七轮硬约束第五条）。
-        详见 docs/12 §5 R6。
-      · font-family 对普通 LabelWidget 不生效（仅 SVG 文本读取该属性），
-        实际字体由 Rust 调 ui_theme_set_default_font / ui_theme_set_cjk_font
-        决定；.root 上的声明仅作设计记录。
-      · 无运行时替换 CSS 变量的 C API（include/ui_core.h 无相关符号），
-        --app-* 只能由 Rust 在加载前把 :root 块拼进 <style> 块内部注入，
-        详见 docs/12 §4.2。
-      · .tab-active / .cmd-button / .cmd-group 三条 class 规则当前**没有任何
-        元素引用**，且 core-ui 没有运行时设置 class 的 C API → 它们是给 Rust
-        自绘标签条 / 命令栏时的**绘制规范参照**，不是生效的 CSS。详见 docs/12 §5 R10。
-
-    四、主题 token
-      全部改用 --app-* 前缀，避开 core-ui 自有的 34 个库 token（同名的
-      --bg / --accent / --sidebar-bg 会在 ui_theme_set_mode 时被库清空）。
-      详见 docs/12-UIX-TAG-FIX.md 与 assets/themes.json。
+    模板体元素数 30；D-15 零事件属性；G13 间距刻度 {0,4,8,12,16,24,32,48}；
+    :root 块 0（由 Rust 在加载前注入首个 :root，键集排除 --app-accent）。
 -->
 <window title="tabbed_files" width="1200" height="800" />
 <script>
@@ -122,92 +37,62 @@
   };
 </script>
 <style>
-  /* 根容器：原 window { ... } 规则（<window> 是 SFC 外壳，选择器不匹配控件）。
-     font-family 只是设计记录 —— core-ui 只在 SVG 文本路径读该属性，普通
-     LabelWidget 一律走 ui_theme_set_default_font 设的字体（见 docs/12 §1）。 */
   .root { background: var(--app-bg); color: var(--app-text); font-family: "Segoe UI Variable", "Segoe UI"; }
 
-  /* 标题栏 32px */
-  .titlebar { height: 32px; background: var(--app-toolbar-bg); border-color: var(--app-line); flex-direction: row; align-items: center; }
-  .app-title { padding-left: 12px; font-size: 13px; color: var(--app-text-secondary); white-space: nowrap; }
-  .global-search { width: 280px; height: 26px; background: var(--app-card-bg); border-color: var(--app-hover-border); border-radius: 4px; caret-color: var(--app-focus-ring); placeholder-color: var(--app-text-secondary); selection-background-color: var(--app-soft-accent); selection-color: var(--app-text); }
+  /* 单层 48px 置顶综合栏：品牌 / 导航 / 页签 / ＋ / 窗口控制 */
+  .topbar { height: 48px; background: var(--app-toolbar-bg); flex-direction: row; align-items: center; }
+  .top-strip { flex: 1; height: 48px; background: var(--app-toolbar-bg); }
 
-  /* 标签栏 36px */
-  .tabbar { height: 36px; background: var(--app-toolbar-bg); border-color: var(--app-line); flex-direction: row; align-items: center; }
-  .tab-placeholder { color: var(--app-text); white-space: nowrap; }
+  /* 工作区：可调节侧边栏 | 分隔条 | 内容 | 折叠预览 */
+  .workspace { flex: 1; flex-direction: row; }
+  .nav-host { width: 240px; background: var(--app-sidebar-bg); }
+  .splitter { width: 6px; background: var(--app-divider); align-self: stretch; flex-shrink: 0; }
+  .content { flex: 1; flex-direction: column; background: var(--app-content-bg); }
 
-  /* ↓↓↓ 以下两条是「Rust 自绘参照规范」，当前没有任何元素引用它们 ↓↓↓
-     标签条 / 命令栏由 Rust 侧自绘（docs/07 §3），core-ui 没有运行时设置
-     class 的 C API，所以这两类不会由 .uix 渲染 —— 它们记录的是绘制尺寸口径，
-     供 src/ui/tabbar.rs / toolbar.rs 实现时对齐。 */
-  /* 命令栏 40px */
-  .commandbar { height: 40px; background: var(--app-toolbar-bg); border-color: var(--app-line); flex-direction: row; align-items: center; }
-  .cmd-button { width: 32px; height: 32px; }   /* Rust 自绘参照，见上 */
-  .cmd-group { width: 8px; }                   /* Rust 自绘参照，见上 */
-  .nav-hint { color: var(--app-text-secondary); white-space: nowrap; selection-color: var(--app-text); }
+  /* 面包屑 44px + 搜索盒 */
+  .addressbar { height: 44px; background: var(--app-content-bg); padding-left: 16px; padding-right: 16px; gap: 12px; flex-direction: row; align-items: center; }
+  .breadcrumb { flex: 1; height: 32px; color: var(--app-text); white-space: nowrap; selection-background-color: var(--app-soft-accent); selection-color: var(--app-text); }
+  .search-box { width: 240px; height: 32px; background: var(--app-card-bg); border-color: var(--app-hover-border); border-radius: 4px; gap: 8px; padding-left: 8px; padding-right: 8px; flex-direction: row; align-items: center; }
+  .search-badge { width: 16px; height: 16px; background: var(--app-card-bg); }
+  .search { flex: 1; height: 24px; background: var(--app-card-bg); caret-color: var(--app-focus-ring); placeholder-color: var(--app-text-secondary); }
 
-  /* 地址与搜索条 36px */
-  .addressbar { height: 36px; background: var(--app-content-bg); border-color: var(--app-line); flex-direction: row; align-items: center; }
-  .breadcrumb { flex: 1; height: 26px; color: var(--app-text); selection-background-color: var(--app-soft-accent); selection-color: var(--app-text); }
-  .address { flex: 1; height: 26px; background: var(--app-card-bg); border-color: var(--app-hover-border); border-radius: 4px; caret-color: var(--app-focus-ring); placeholder-color: var(--app-text-secondary); }
-  .search { width: 220px; height: 26px; background: var(--app-card-bg); border-color: var(--app-hover-border); border-radius: 4px; caret-color: var(--app-focus-ring); placeholder-color: var(--app-text-secondary); }
+  /* 信息条 0px（默认收起）与自绘卡片区 */
+  .infobar { height: 0px; background: var(--app-info-bg); border-color: var(--app-info-fg); flex-direction: row; }
+  .list-host { flex: 1; background: var(--app-content-bg); }
 
-  /* 工作区：导航 | 列表 | 预览 三栏 */
-  .main-area { flex: 1; flex-direction: row; }
-  .nav-host { width: 220px; background: var(--app-elevation-1); item-hover-background: var(--app-hover); selected-background: var(--app-selection-bg); selected-color: var(--app-text); }
-  .list-host { flex: 1; background: var(--app-card-bg); item-hover-background: var(--app-hover); selected-background: var(--app-selection-bg); selected-color: var(--app-text); }
-  .preview-host { width: 320px; background: var(--app-card-bg); border-color: var(--app-card-border); border-radius: 8px; box-shadow: 0 1px 2px var(--app-shadow-1); }
-  /* 预览窗格：容器（div）+ 图片位（custom，Rust 在 draw 回调里 blit）
-     + 预先声明的元信息行（label，Rust 用 ui_label_set_text 投影文本）。
-     图片位高度 128px = docs/07 §3 的「图片 ≤128px」上限，缩放由 Rust 按 fit 算。 */
+  /* 预览窗格（默认折叠，保留 4 行元信息 id） */
+  .preview-host { width: 0px; background: var(--app-card-bg); border-color: var(--app-card-border); border-radius: 8px; box-shadow: 0 1px 2px var(--app-shadow-1); }
   .preview-image { height: 128px; background: var(--app-elevation-1); border-radius: 4px; }
   .preview-meta { display: block; padding: 4px 8px; color: var(--app-text-secondary); white-space: nowrap; selection-color: var(--app-text); }
-  /* 竖向分隔线：core-ui 的 <Separator> 只有水平形态，竖线用 1px 宽的 div */
-  .vsep { width: 1px; background: var(--app-divider-strong); align-self: stretch; flex-shrink: 0; }
-
-  /* 信息条 36px（默认收起）
-     ⚠️ .infobar-visible 当前是死规则（无元素引用）：core-ui 没有运行时设置 class
-     的 C API，Rust 切不到这个类 —— 展开态只能靠 Rust 直接改高度/可见性
-     （见 docs/12 §5 R7 / R10）。 */
-  .infobar { height: 0px; background: var(--app-info-bg); border-color: var(--app-info-fg); flex-direction: row; }
-  .infobar-visible { height: 36px; background: var(--app-info-bg); color: var(--app-text); border-color: var(--app-info-fg); }
 
   /* 状态栏 28px */
   .statusbar { height: 28px; background: var(--app-elevation-1); border-color: var(--app-line); flex-direction: row; align-items: center; }
   .status-segment { padding-left: 12px; color: var(--app-text-secondary); white-space: nowrap; }
 
-  /* 水平分隔线 1px：必须用 <div> 而不是 <separator> ——
-     SeparatorWidget::OnDraw（controls.cpp:635-643）不调用 Widget::OnDraw，
-     CSS background 永远不会被画出来，线条颜色写死 theme::kDivider()。
-     上游 demo 同款做法：<div class="sep"/> + height:1 + background。 */
+  /* 水平分隔线 1px：必须用 <div> 而不是 <separator>（SeparatorWidget 不调用 Widget::OnDraw） */
   .divider { height: 1px; background: var(--app-divider); flex-shrink: 0; }
 </style>
 <template>
   <div class="root">
-    <div id="titlebar_host" class="titlebar">
-      <span class="app-title">tabbed_files</span>
-      <input id="global_search" class="global-search" />
-    </div>
-    <div id="tab_host" class="tabbar">
-      <label id="tab_placeholder" class="tab-placeholder">标签页由 Rust 侧 TabManager 提供</label>
+    <div id="topbar_host" class="topbar">
+      <custom id="top_strip" class="top-strip" />
     </div>
     <div class="divider" />
-    <div id="command_host" class="commandbar">
-      <label id="nav_hint" class="nav-hint">后退 前进 上级 刷新 · 查看 排序 预览</label>
-    </div>
-    <div class="divider" />
-    <div id="address_host" class="addressbar">
-      <label id="breadcrumb" class="breadcrumb" />
-      <input id="address" class="address" />
-      <input id="search" class="search" />
-    </div>
-    <div class="divider" />
-    <div id="infobar_host" class="infobar" />
-    <div class="main-area">
+    <div class="workspace">
       <custom id="nav_host" class="nav-host" />
-      <div class="vsep" />
-      <custom id="list_host" class="list-host" />
-      <div class="vsep" />
+      <custom id="splitter" class="splitter" />
+      <div class="content">
+        <div id="address_host" class="addressbar">
+          <label id="breadcrumb" class="breadcrumb">主页</label>
+          <div class="search-box">
+            <custom id="search_badge" class="search-badge" />
+            <input id="search" class="search" />
+          </div>
+        </div>
+        <div class="divider" />
+        <div id="infobar_host" class="infobar" />
+        <custom id="list_host" class="list-host" />
+      </div>
       <div id="preview_host" class="preview-host">
         <custom id="preview_image" class="preview-image" />
         <label id="preview_host_name" class="preview-meta" />

@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>ZSDesk v3 Arke 布局设计预览（非真机渲染）</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    background: #E6E8EC;
+    color: #202020;
+    padding: 0;
+  }
+  .banner {
+    height: 34px;
+    background: #2B2B2B;
+    color: #F5F5F5;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    font-size: 12px;
+    letter-spacing: .2px;
+  }
+  .banner b { color: #F2994A; }
+  .stage { position: relative; width: 1200px; height: 800px; margin: 0 auto; }
+  .frame {
+    width: 1200px; height: 800px;
+    background: #FFFFFF;
+    display: flex; flex-direction: column;
+    position: relative; overflow: hidden;
+    box-shadow: 0 8px 32px rgba(0,0,0,.16);
+  }
+  .watermark {
+    position: absolute; right: 26px; bottom: 42px;
+    font-size: 18px; font-weight: 600; color: rgba(128,128,128,.28);
+    transform: rotate(-16deg); pointer-events: none; z-index: 30;
+    letter-spacing: 2px;
+  }
+  /* 48px 单层置顶综合栏 —— top_strip */
+  .topbar {
+    height: 48px; flex: 0 0 48px;
+    background: #F3F3F3;
+    display: flex; align-items: center;
+    position: relative;
+  }
+  .brand {
+    width: 32px; height: 32px; margin-left: 8px; border-radius: 4px;
+    background: #E8833A; color: #fff; display: flex; align-items: center; justify-content: center;
+    font-size: 16px; font-weight: 700;
+  }
+  .nav-row { display: flex; gap: 4px; margin-left: 4px; }
+  .nav-btn { width: 28px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 4px; color: #3B3B3B; font-size: 14px; }
+  .tabs { display: flex; align-items: center; gap: 4px; margin-left: 8px; }
+  .tab {
+    width: 240px; height: 32px; background: #FFFFFF; border-radius: 6px 6px 0 0;
+    display: flex; align-items: center; padding: 0 10px; gap: 8px; font-size: 13px;
+    position: relative; border-bottom: 1px solid #FFFFFF;
+  }
+  .tab::before {
+    content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3px;
+    background: #0067C0; border-radius: 1px;
+  }
+  .tab .x { margin-left: auto; color: #6B6B6B; font-size: 12px; }
+  .plus { width: 38px; height: 30px; display: flex; align-items: center; justify-content: center; font-size: 15px; color: #3B3B3B; }
+  .win-controls { margin-left: auto; display: flex; align-items: stretch; height: 48px; }
+  .dual { width: 28px; display: flex; align-items: center; justify-content: center; font-size: 14px; color: #3B3B3B; margin-right: 4px; }
+  .wc { width: 46px; display: flex; align-items: center; justify-content: center; font-size: 12px; color: #3B3B3B; }
+  .wc.close:hover { background: #C42B1C; color: #fff; }
+  .divider { height: 1px; background: #E5E5E5; flex: 0 0 1px; }
+  /* 工作区 */
+  .workspace { flex: 1; display: flex; min-height: 0; }
+  /* 侧栏 240px + 6px 可拖拽分隔条 */
+  .nav-host {
+    width: 240px; flex: 0 0 240px; background: #F3F3F3;
+    display: flex; flex-direction: column; position: relative;
+    padding-top: 8px;
+  }
+  .home-pill {
+    height: 40px; margin: 0 8px; background: #E4E4E4; border-radius: 8px;
+    display: flex; align-items: center; padding: 0 8px; gap: 8px;
+    position: relative; font-size: 14px; font-weight: 600;
+  }
+  .home-pill::before {
+    content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px;
+    background: #0067C0; border-radius: 1px;
+  }
+  .section { height: 32px; display: flex; align-items: center; padding: 0 12px; gap: 8px; font-size: 14px; font-weight: 600; }
+  .sec-ico { color: #6B6B6B; font-size: 13px; width: 24px; }
+  .fav-grid { display: grid; grid-template-columns: 1fr 1fr; grid-auto-rows: 72px; padding: 0 4px; }
+  .fav-cell { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; font-size: 12px; }
+  .fav-icon { width: 32px; height: 32px; border-radius: 6px; color: #fff; display: flex; align-items: center; justify-content: center; font-size: 16px; }
+  .drive-row { height: 52px; padding: 2px 12px 0 12px; display: flex; flex-direction: column; justify-content: center; }
+  .drive-head { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+  .drive-head .free { margin-left: auto; color: #6B6B6B; font-size: 11px; }
+  .track { height: 4px; background: #DCDCDC; border-radius: 2px; margin: 4px 0 2px 28px; overflow: hidden; }
+  .fill { height: 4px; background: #E8833A; border-radius: 2px; }
+  .fill.warn { background: #D93B3B; }
+  .link-row { height: 34px; display: flex; align-items: center; padding: 0 12px 0 28px; gap: 6px; font-size: 13px; }
+  .c-ico { color: #6B6B6B; font-size: 10px; }
+  .nav-footer {
+    height: 36px; margin-top: auto; border-top: 1px solid #E5E5E5;
+    display: flex; align-items: center; gap: 8px; padding-left: 10px; color: #5A5A5A; font-size: 14px;
+  }
+  .splitter {
+    width: 6px; flex: 0 0 6px; background: #E5E5E5; position: relative;
+    border-left: 1px solid #D4D4D4; border-right: 1px solid #D4D4D4;
+  }
+  .splitter::after {
+    content: "⇔"; position: absolute; left: -7px; top: 46%;
+    font-size: 11px; color: #0067C0; background: #FFFFFF; border: 1px solid #0067C0;
+    border-radius: 8px; padding: 1px 5px; z-index: 20;
+  }
+  /* 主区 */
+  .content { flex: 1; min-width: 0; background: #FFFFFF; display: flex; flex-direction: column; }
+  .addressbar { height: 44px; flex: 0 0 44px; display: flex; align-items: center; padding: 0 16px; gap: 12px; }
+  .breadcrumb {
+    flex: 1; height: 32px; background: #F3F3F3; border: 1px solid #E5E5E5; border-radius: 4px;
+    display: flex; align-items: center; padding: 0 10px; gap: 10px; font-size: 13px;
+  }
+  .breadcrumb .crumb { margin-left: auto; color: #6B6B6B; }
+  .search-box {
+    width: 240px; height: 32px; background: #F3F3F3; border: 1px solid #E5E5E5; border-radius: 4px;
+    display: flex; align-items: center; padding: 0 8px; gap: 8px; font-size: 12px; color: #6B6B6B;
+  }
+  .badge { width: 16px; height: 16px; background: #E8833A; border-radius: 4px; color: #fff; font-size: 9px; display: flex; align-items: center; justify-content: center; flex: 0 0 16px; }
+  .scope { margin-left: auto; background: #FCE8D8; color: #9A4A12; border-radius: 3px; padding: 1px 4px; font-size: 10px; white-space: nowrap; }
+  .list-host { flex: 1; padding: 12px; overflow: hidden; }
+  .sec-title { font-size: 16px; font-weight: 600; height: 32px; display: flex; align-items: center; gap: 6px; }
+  .sec-title .arrow { font-size: 10px; color: #6B6B6B; }
+  .fav-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .fav-card {
+    height: 112px; background: #FFFFFF; border: 1px solid #E5E5E5; border-radius: 8px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; font-size: 13px;
+  }
+  .fav-badge { width: 32px; height: 32px; border-radius: 6px; color: #fff; display: flex; align-items: center; justify-content: center; font-size: 19px; }
+  .drive-title { margin-top: 24px; }
+  .drive-cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  .drive-card {
+    height: 88px; background: #FFFFFF; border: 1px solid #E5E5E5; border-radius: 8px;
+    display: flex; align-items: flex-start; padding: 12px 12px 12px 16px; gap: 12px;
+  }
+  .drive-ico { width: 32px; height: 32px; border-radius: 6px; background: #6B8CAC; color: #fff; display: flex; align-items: center; justify-content: center; font-size: 16px; flex: 0 0 32px; margin-top: 12px; }
+  .drive-body { flex: 1; min-width: 0; }
+  .drive-name { font-size: 14px; height: 24px; display: flex; align-items: center; }
+  .drive-bar { height: 8px; background: #E5E5E5; border-radius: 4px; overflow: hidden; margin: 4px 0; }
+  .drive-bar .fill { height: 8px; margin: 0; border-radius: 4px; }
+  .drive-note { font-size: 12px; color: #6B6B6B; }
+  /* 状态栏 28px */
+  .statusbar {
+    height: 28px; flex: 0 0 28px; background: #F9F9F9; border-top: 1px solid #E5E5E5;
+    display: flex; align-items: center; gap: 16px; padding: 0 12px; font-size: 11px; color: #6B6B6B;
+  }
+  .legend {
+    width: 1200px; margin: 0 auto; padding: 10px 16px; font-size: 12px; color: #3B3B3B;
+    display: flex; gap: 24px; background: #F4F5F7; border-top: 1px solid #D4D7DD;
+  }
+  .legend span b { color: #0067C0; }
+</style>
+</head>
+<body>
+  <div class="banner">
+    <span><b>设计预览 · 非真机渲染</b>　|　ZSDesk v3 Arke 布局（标签页置顶 + 侧边栏可拖拽 180–420 DIP）</span>
+    <span>布局依据：assets/main.uix v3 + crates/zsdesk-ui/src/coreui/{topbar,sidebar,splitter,tiles}.rs</span>
+  </div>
+
+  <div class="stage">
+    <div class="frame">
+      <!-- 48px 单层置顶栏（top_strip） -->
+      <div class="topbar">
+        <div class="brand">Z</div>
+        <div class="nav-row">
+          <div class="nav-btn">←</div><div class="nav-btn">→</div><div class="nav-btn">↻</div>
+          <div class="nav-btn">✎</div><div class="nav-btn">▤</div>
+        </div>
+        <div class="tabs">
+          <div class="tab"><span>🏠</span><span>主页</span><span class="x">×</span></div>
+          <div class="plus">＋</div>
+        </div>
+        <div class="win-controls">
+          <div class="dual">▣</div>
+          <div class="wc">─</div><div class="wc">□</div><div class="wc close">×</div>
+        </div>
+      </div>
+      <div class="divider"></div>
+
+      <div class="workspace">
+        <!-- 240px 侧栏（nav_host） -->
+        <div class="nav-host">
+          <div class="home-pill"><span>🏠</span><span>主页</span></div>
+          <div class="section"><span class="sec-ico">📌</span><span>收藏夹</span></div>
+          <div class="fav-grid">
+            <div class="fav-cell"><div class="fav-icon" style="background:#23B9E6">🖥</div><div>桌面</div></div>
+            <div class="fav-cell"><div class="fav-icon" style="background:#4CAF50">⬇</div><div>下载</div></div>
+            <div class="fav-cell"><div class="fav-icon" style="background:#5B9BE6">📄</div><div>文档</div></div>
+            <div class="fav-cell"><div class="fav-icon" style="background:#B363D6">🖼</div><div>图片</div></div>
+          </div>
+          <div class="section"><span class="sec-ico">💻</span><span>此电脑</span></div>
+          <div class="link-row"><span class="c-ico">›</span><span>👤</span><span>Razer</span></div>
+          <div class="drive-row">
+            <div class="drive-head"><span class="c-ico">›</span><span>💾</span><span>Win10Pro X... (C:)</span><span class="free">52 GB</span></div>
+            <div class="track"><div class="fill" style="width:74%"></div></div>
+          </div>
+          <div class="drive-row">
+            <div class="drive-head"><span class="c-ico">›</span><span>💾</span><span>软件 (D:)</span><span class="free">942 GB</span></div>
+            <div class="track"><div class="fill" style="width:46%"></div></div>
+          </div>
+          <div class="drive-row">
+            <div class="drive-head"><span class="c-ico">›</span><span>💾</span><span>娱乐 (E:)</span><span class="free">211 GB</span></div>
+            <div class="track"><div class="fill" style="width:76%"></div></div>
+          </div>
+          <div class="drive-row">
+            <div class="drive-head"><span class="c-ico">›</span><span>💾</span><span>文档 (F:)</span><span class="free">747 GB</span></div>
+            <div class="track"><div class="fill" style="width:19%"></div></div>
+          </div>
+          <div class="drive-row">
+            <div class="drive-head"><span class="c-ico">›</span><span>💾</span><span>备用 (G:)</span><span class="free">51 GB</span></div>
+            <div class="track"><div class="fill warn" style="width:35%"></div></div>
+          </div>
+          <div class="link-row"><span class="c-ico">›</span><span>🌐</span><span>zhuoyi-Ubuntu-20.04</span></div>
+          <div class="section"><span class="sec-ico">🌐</span><span>网络</span></div>
+          <div class="nav-footer"><span>⚙</span><span>＋</span><span>🖥</span><span>🗑</span></div>
+        </div>
+
+        <!-- 6px 可拖拽分隔条（splitter） -->
+        <div class="splitter"></div>
+
+        <!-- 主区 -->
+        <div class="content">
+          <div class="addressbar">
+            <div class="breadcrumb"><span>↑</span><span>›</span><span>主页</span><span class="crumb">⌄</span></div>
+            <div class="search-box"><div class="badge">⌕</div><span>搜索整台电脑</span><span class="scope">整台电脑</span></div>
+          </div>
+          <div class="divider"></div>
+          <div class="list-host">
+            <div class="sec-title">收藏夹 <span class="arrow">⌄</span></div>
+            <div class="fav-cards">
+              <div class="fav-card"><div class="fav-badge" style="background:#23B9E6">🖥</div><div>桌面</div></div>
+              <div class="fav-card"><div class="fav-badge" style="background:#4CAF50">⬇</div><div>下载</div></div>
+              <div class="fav-card"><div class="fav-badge" style="background:#5B9BE6">📄</div><div>文档</div></div>
+              <div class="fav-card"><div class="fav-badge" style="background:#B363D6">🖼</div><div>图片</div></div>
+            </div>
+            <div class="sec-title drive-title">驱动器 <span class="arrow">⌄</span></div>
+            <div class="drive-cards">
+              <div class="drive-card">
+                <div class="drive-ico">💾</div>
+                <div class="drive-body"><div class="drive-name">Win10Pro X64 (C:)</div>
+                  <div class="drive-bar"><div class="fill" style="width:74%"></div></div>
+                  <div class="drive-note">52 GB 可用，共 200 GB</div></div>
+              </div>
+              <div class="drive-card">
+                <div class="drive-ico">💾</div>
+                <div class="drive-body"><div class="drive-name">软件 (D:)</div>
+                  <div class="drive-bar"><div class="fill" style="width:46%"></div></div>
+                  <div class="drive-note">942 GB 可用，共 1.7 TB</div></div>
+              </div>
+              <div class="drive-card">
+                <div class="drive-ico">💾</div>
+                <div class="drive-body"><div class="drive-name">娱乐 (E:)</div>
+                  <div class="drive-bar"><div class="fill" style="width:76%"></div></div>
+                  <div class="drive-note">211 GB 可用，共 863 GB</div></div>
+              </div>
+              <div class="drive-card">
+                <div class="drive-ico">💾</div>
+                <div class="drive-body"><div class="drive-name">文档 (F:)</div>
+                  <div class="drive-bar"><div class="fill" style="width:19%"></div></div>
+                  <div class="drive-note">747 GB 可用，共 920 GB</div></div>
+              </div>
+              <div class="drive-card">
+                <div class="drive-ico">💾</div>
+                <div class="drive-body"><div class="drive-name">备用 (G:)</div>
+                  <div class="drive-bar"><div class="fill warn" style="width:35%"></div></div>
+                  <div class="drive-note">51 GB 可用，共 79 GB</div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="divider"></div>
+      <div class="statusbar">
+        <span>9 个项目</span><span>未选择项目</span><span>Arke 布局 · Core UI 29 句柄</span>
+        <span style="margin-left:auto">侧栏 240 DIP（可拖拽 180–420）</span>
+      </div>
+      <div class="watermark">设计预览 · 非真机渲染</div>
+    </div>
+  </div>
+  <div class="legend">
+    <span><b>48px 置顶栏</b>：标签页置顶，+ 新建，溢出滚动</span>
+    <span><b>6px 分隔条 ⇔</b>：拖拽调宽，180–420 DIP，内容区保底 380 DIP</span>
+    <span><b>自绘卡片/侧栏</b>：fluent-rust MIT 算法移植（Copyright (c) 2026 Lemxy）</span>
+    <span><b>色板</b>：themes.json v4 + --app-drive-bar</span>
+  </div>
+</body>
+</html>

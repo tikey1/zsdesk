@@ -250,7 +250,7 @@ extern "C" {
     /// **之前拿到的所有句柄全部失效** —— 页面销毁后旧 widget 脱离控件树，
     /// 继续写属性是**静默无效**（不崩溃、不报错，界面只是不刷新），
     /// 不是野内存；core-ui **不会**报「句柄无效」。
-    /// → 切主题 / 换 accent 后必须**重取全部 32 个**（`spec/ffi-core-ui.md` §4.6）。
+    /// → 切主题 / 换 accent 后必须**重取全部 29 个**（`spec/ffi-core-ui.md` §4.6）。
     /// 返回 0 = 没找到（Rust 侧必须能区分「找不到」与「整页加载失败」）。
     pub fn ui_widget_find_by_id(root: UiWidget, id: *const u8) -> UiWidget;
     pub fn ui_widget_set_id(w: UiWidget, id: *const u8);
@@ -344,7 +344,7 @@ extern "C" {
     /// 且深浅色切换必须用**新的**源码重新加载（`ui_page_reload` 会重放旧源码）。
     ///
     /// ★ 返回的是**全新**的 page：旧 page 的控件被销毁 → 之前
-    /// `ui_widget_find_by_id` 拿到的句柄**全部失效**（本项目 32 个：main 26 + preview 6）。
+    /// `ui_widget_find_by_id` 拿到的句柄**全部失效**（本项目 29 个：main 23 + preview 6）。
     /// 重建三步见 `spec/ffi-core-ui.md` §4.6：
     /// `ui_page_destroy(旧)` → `ui_page_load_string(新)` → **重取全部句柄**。
     pub fn ui_page_load_string(html_source: *const u8) -> UiPage;

@@ -100,10 +100,10 @@ LIB_TOKENS = {
 # --------------------------------------------------------------------------
 EXPECTED_IDS = {
     "assets/main.uix": {
-        "titlebar_host", "global_search", "tab_host", "tab_placeholder",
-        "command_host", "nav_hint", "address_host", "breadcrumb", "address",
-        "search", "infobar_host", "nav_host", "list_host", "preview_host",
-        "preview_image", "preview_host_name", "preview_host_size",
+        "topbar_host", "top_strip", "nav_host", "splitter",
+        "address_host", "breadcrumb", "search_badge", "search",
+        "infobar_host", "list_host", "preview_host", "preview_image",
+        "preview_host_name", "preview_host_size",
         "preview_host_channel", "preview_host_state",
         "status_host", "status_item_count", "status_selected", "status_text",
         "status_progress", "status_thumb_cache", "status_image_channel",
@@ -117,7 +117,7 @@ EXPECTED_IDS = {
 
 # 模板体元素数（不含 window/style/template 三个 SFC 外壳标签）
 EXPECTED_TEMPLATE_ELEMENTS = {
-    "assets/main.uix": 35,
+    "assets/main.uix": 30,
     "assets/preview.uix": 9,
     "assets/about.uix": 16,
 }

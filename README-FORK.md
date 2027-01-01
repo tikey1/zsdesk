@@ -10,10 +10,12 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 
 > **最新状态（2026-12-31，v0.5.8 同步 + T04 观感补强，CI #46 全绿）**：以 fork 为基线按「允许清单 + 显式 prune」合并上游 `qiu7824/zsdesk` `5f5ecbe`（v0.5.7 `450d9af` → v0.5.8 `1cc3375`/`5f5ecbe`，3 提交 / 233 文件差异），合并提交 `668102b`（双亲 `da2d76d` + `5f5ecbe`，97 文件 / +9,689-978）。可移植功能：大文件快速复制（fast_copy）、后台压缩（context_menu_zip / archive）、目录改名与空白返回、新 crate `zsdesk-search`、WebDAV 应用密码记忆、文件夹标记与标签拖出、selection_scroll / list_spacing 等；**36 个桌面字符串键与全部桌面代码拒绝进入**，架构复核发现的 `compact-full.nsi` 桌面恢复命令与 `exit_desktop_on_last_window` 残留已在 `8b8d447` 清除。版本随上游升 **0.5.8**（workspace / Cargo.lock / `zsdesk.rc`），core-ui pin `1840d689`、zsui pin `9631f077` 与 lock 中 `zsdesk-coreui 0.1.0` 块零漂移。英文目录 1787 键 missing=0，7 个静态门禁本地全 PASS；**承载本轮全部改动的 CI（run `52929583744`，#46，commit `0768d27`）三 job（rust / core-ui / package）逐 job conclusion 全 `success`**，4 个 artifact 齐全：`ZSDesk-full-x64` **6,196,814 B ≈ 5.91 MiB**（未触 10 MB 红线）、`zsdesk-app-full-x64` 3,575,189 B、`core-ui-x64` 1,977,278 B、`core-ui-build-log` 46,209 B；编译 / 单测 / 打包结论以各轮 CI job/step conclusion 为准。合并计划与门禁原始输出见 `docs/21-UPSTREAM-0.5.8-MERGE-PLAN.md`。
 >
-> **M1 Core UI 业务装配已完成**：`--core-ui` 开关化通道（默认 Win32/ZSUI 路径不动）、D14 系统强调色注入（`ui_theme_set_mode → ui_theme_set_accent_hex → 注入 :root → load_page`）、页面 / 文件列表 / 导航树 / Shell 桥与 32 句柄（main 26 + preview 6）重建协议均已装配；观感补强（T04）见下文「观感补强」小节。
+> **M1 Core UI 业务装配已完成**：`--core-ui` 开关化通道（默认 Win32/ZSUI 路径不动）、D14 系统强调色注入（`ui_theme_set_mode → ui_theme_set_accent_hex → 注入 :root → load_page`）、页面 / 文件列表 / 导航树 / Shell 桥与 29 句柄（main 23 + preview 6）重建协议均已装配；观感补强（T04）见下文「观感补强」小节。
+>
+> **v3 Arke 布局（2027-01-01，待 CI 验收）**：标签页置顶（48px 单层 `top_strip`）、侧边栏 6px 分隔条连续拖拽调宽（180–420 DIP，内容区保底 380 DIP）、收藏夹 4 卡与驱动器 2 列卡片。布局 / 溢出几何 / 容量条 / 平滑插值算法直接移植自 `SnakyWarrior/fluent-rust`（MIT，`Copyright (c) 2026 Lemxy`），逐文件头与 `THIRD-PARTY-NOTICES.txt` §3 署名；Arke 仅作布局参照，零代码/素材复制。静态资产 `assets/main.uix` v3（模板体 30 元素）与 `assets/ui-ids.json` v4（29 唯一 id）及四方门禁、Rust `MAIN_IDS` 已同步。设计预览见 `output/arke-layout-preview.png`（**非真机渲染**），真机截图待 CI 构建后采集，详见 `docs/24-ARKE-LAYOUT-V3.md`。
 >
 > **已知限制（如实披露）**：
-> ① 真机渲染 / 32 句柄 / U05~U12 探针**仍未验收** —— `docs/13-UIX-FIRST-RENDER-CHECKLIST.md` 清单尚未在真机执行；
+> ① 真机渲染 / 29 句柄 / U05~U12 探针**仍未验收** —— `docs/13-UIX-FIRST-RENDER-CHECKLIST.md` 清单尚未在真机执行；v3 Arke 布局的 `ui_custom_on_mouse_*` 坐标原点与 `ui_widget_set_size` 生效语义亦待真机探针确认；
 > ② **本机 `cargo_run=false`（缺 MSVC link.exe / Windows SDK）**：编译、`cargo test --workspace --release --locked` 与打包结论以各轮 CI job/step conclusion 为准，静态门禁通过不等于编译/测试通过（本合并轮次已由 CI #46 run `52929583744` 全绿收口）；
 > ③ ZSUI（MPL-2.0）仍是活跃 path 依赖（M3 替换未完成），其许可义务对分发产物继续生效；
 > ④ D13 无障碍（高对比度 / UIA）与窗口级材质（Mica/Acrylic）维持降级结论，不宣传；
@@ -59,7 +61,7 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 - **令牌扩展**：`assets/themes.json` 的 `--app-*` 令牌扩至 light/dark 各 36 个（焦点环、hover/pressed 边框、divider-strong、elevation/shadow、卡片层次、语义状态色、disabled 色阶），键集对称，`--app-accent` 仍不进 `:root`（D14 回退源值口径不变）。
 - **消费点**：`main.uix` / `preview.uix` 在 core-ui 受支持 CSS 子集内消费新令牌；`crates/zsdesk-ui/src/coreui/theme.rs` 以纯函数实现色彩派生（`mix` / `on_accent` / `custom_pal` / `button_colors` / `accent_steps`）与约 1 秒 TTL 的系统动画偏好缓存；动效规范 83/167/250 ms + `fast_out_slow_in` 仅作 Rust 自绘口径，不伪造 CSS 动画。
 - **D13 边界不变**：不启用窗口级 Mica/Acrylic，Core UI 路径零 DWM 材质 API（`DWMWA_SYSTEMBACKDROP_TYPE` 等），`vendor/rust-glass`（GPU 框架，非 Mica 实现）未引入。
-- **借鉴来源**：`SnakyWarrior/fluent-rust`（MIT OR Apache-2.0）——只借鉴纯算法模式与工程纪律（E10~E14，见 [docs/16-ENGINEERING-DISCIPLINE.md](docs/16-ENGINEERING-DISCIPLINE.md)），零代码复制、零新增依赖；署名见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。
+- **借鉴来源**：`SnakyWarrior/fluent-rust`（MIT OR Apache-2.0）——T04 阶段只借鉴纯算法模式与工程纪律（E10~E14，见 [docs/16-ENGINEERING-DISCIPLINE.md](docs/16-ENGINEERING-DISCIPLINE.md)）；v3 Arke 布局起改为**直接移植纯几何 / 容量 / 动效算法并补 MIT 署名**（`Copyright (c) 2026 Lemxy`，见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) §3 与 `docs/24`），零新增依赖。
 
 ## 目录增补（相对上游）
 
@@ -68,6 +70,8 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 | `docs/07-UI-DESIGN-WINUI3.md` | Win10 / WinUI 3 风格界面设计方案（与源项目同名文档 SHA256 一致） |
 | `docs/10-FORK-ROADMAP-COREUI.md` | 改造路线图、硬冲突、分阶段计划、工程规范 |
 | `docs/16-ENGINEERING-DISCIPLINE.md` | 对标工程纪律（借鉴 rustyfiles / Arke 的纪律与验证口径，不移植引擎与跑分） |
+| `docs/24-ARKE-LAYOUT-V3.md` | v3 Arke 布局、29 句柄契约、fluent-rust MIT 移植清单与预览图口径 |
+| `output/arke-layout-preview.html` / `.png` | 布局设计预览（标注「非真机渲染」；真机截图另采） |
 | `assets/*.uix`、`assets/themes.json` | 静态布局与主题 token（遵守 D-15：只声明布局 / 样式 / token，无事件属性、无业务脚本） |
 | `README-FORK.md` | 本文件 |
 
@@ -78,7 +82,7 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 ## 上游基线
 
 - 建 fork 时的上游基线：`6aec0c2 Release ZSDesk 0.3.11 fixes`
-- **最新同步的上游 HEAD**：`5f5ecbe`（v0.5.8，3 提交 / 233 文件差异，2026-12-31 以「允许清单 + 显式 prune」合并合入为 `668102b`；集成分支 `integrate/upstream-0.5.8`，本轮 CI 待运行）
+- **最新同步的上游 HEAD**：`5f5ecbe`（v0.5.8，3 提交 / 233 文件差异，2026-12-31 以「允许清单 + 显式 prune」合并合入为 `668102b`；集成分支 `integrate/upstream-0.5.8` 已由 CI #46 run `52929583744` 全绿收口）
 - 历史同步节点：`4b63704`（v0.5.1，145 文件，2026-12-21 以 `--no-ff` merge 合入为 `bf4c358`，CI #34 全绿）；`cb465e862b`（v0.3.12，2 提交 / 108 文件，2026-11-15 合入）；**merge commit `aa44acc`** 的第一父 `9a3628b` 提供远端回滚锚点
 - 合并前全绿锚点：本地 tag / 备份分支 `pre-upstream-0.3.12` = `9a3628b`（第 15 / 16 次 CI 全绿）；合并用 merge 而非 rebase，以保留 `docs/12` 的 `6ea629f` 等历史引用可解析
 - 语言：Rust 为主，少量 C++ / C / PowerShell / C#
