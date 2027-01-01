@@ -147,9 +147,12 @@ fork 的 `spec/ffi-core-ui.md` L1374 `btn == 2`（右键）同属过期表述，
 ### 8.4 字体：调用系统默认字体
 
 - `zsdesk-coreui/safe.rs` 新增 `set_default_font` / `set_cjk_font` / `default_font`
-  绑定（必需符号表，两份已知 DLL 均导出）与 `system_message_font()`（Win32
-  `SystemParametersInfoW(SPI_GETNONCLIENTMETRICS)` 读 `iMessageFont`）；
-- `host.rs` 在 `load_page` 之前：读系统消息字体 → `set_default_font(Some(font))` +
+  绑定（必需符号表，两份已知 DLL 均导出）与 `system_default_font()`（Win32
+  `SystemParametersInfoW(SPI_GETICONTITLELOGFONT)` 读系统默认 UI 字体；
+  不用 `NONCLIENTMETRICS.iMessageFont` —— 该结构 `iPaddedBorderWidth` 存在
+  布局歧义，本机实测整包少 4 字节导致 face name 错位读成 "crosoft YaHei UI"，
+  单发 LOGFONTW 无结构歧义）；
+- `host.rs` 在 `load_page` 之前：读系统默认字体 → `set_default_font(Some(font))` +
   `set_cjk_font(None, Some(font))`；读不到不覆盖（库默认 `"Segoe UI"`）。
   中文系统生效字体即 "Microsoft YaHei UI"，英文系统 "Segoe UI"，随系统区域自动跟随；
 - `.uix` 的 `font-family` 仅是设计记录（普通 LabelWidget 不读），不变；
