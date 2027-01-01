@@ -190,3 +190,38 @@ ghboke/core-ui 源码（pin `1840d68`）确认两条关键事实：
 - 方案取舍：弃「临时切全局字体绘制图标」（每帧两次清空 TextFormat 缓存），
   取「per-draw family」—— 性能零损、语义正确，可向 ghboke/core-ui 提 PR 收编，
   收编后删除补丁（见 `packaging/core-ui-patches/README.md`）。
+
+## §10 U06 拖拽探针专项收口（2027-01-01 第三轮）
+
+### 10.1 诊断工具与方法升级
+
+- **探针日志构建**（`ZSDESK_UI_PROBE=1` 门控 stderr 日志）覆盖 attach rect / 三路
+  mouse 回调 (phase,button,x) / set_widget_size 调用；
+- **core-ui 命名管道 debug server**（fork 提交 `eede238`+`f7f4f24`）：探针模式下
+  `host.rs` 启动 `\\.\pipe\zsdesk-ui-debug`，外部可发 `tree` / `widget <id>` /
+  `mouse_down` / `drag_to` 等库内命令（协议见 core-ui `ui_debug_server.cpp`），
+  直读布局引擎真实 rect，绕开消息模拟歧义。
+
+### 10.2 已确证事实（多轮真机复现）
+
+| # | 事实 | 证据 |
+|---|------|------|
+| 1 | **应用侧拖拽状态机零缺陷** | debug server `drag_to 246 396 → 346 396` 返回 ok，splitter rect `[244,57,250,763]` → `[344,57,350,763]`（精确 +100 DIP），`begin_drag → move_drag → set_widget_size → 布局重排` 全链生效，Up 后宽度保持 |
+| 2 | splitter 回调挂载正常 | attach 时句柄齐全；hover 命中区 move 回调正常触发（含 leave 派发语义） |
+| 3 | **真实鼠标 down 不可达 custom 回调**（真机复现 4+ 轮） | 真实点击（mouse_event / SendInput，落点精确在命中区中心）零 Down 日志、零 capture 建立；posted（`wParam \|= 0x4000`）down 仅早期一例触发，后续复现不可达 |
+| 4 | 按下态 move/up 派发异常 | 按住拖动时偶发 `Move button=1` 但坐标与输入不符（呈 0.8 DIP 步长递减，疑似输入状态被污染），`begin_drag` 未先触发却有 `move_drag` 效果 |
+| 5 | 早期实例曾进程退出 | 拖拽实验后 pid=0（窗口销毁），复现一次；debug server 建立后未再复现，疑似前轮实验状态异常累积 |
+
+### 10.3 结论与后续
+
+- **U06「拖拽无效」不是 fork 应用层缺陷**：拖拽几何 / 状态机 / set_size 同源闭环
+  经库内注入路径实证可用。问题收敛于 **core-ui 库真实输入 down 派发**（WndProc
+  `WM_LBUTTONDOWN → OnMouseDown → HitTest → CustomWidget::OnMouseDown →
+  mouseDownCb` 链中真实消息路径某环失效；库内 `ui_debug_mouse_down` 直调路径
+  全通）。core-ui 源码已核对 `ui_window.cpp` 的 WndProc / OnMouseDown /
+  HitTest / Contains，未见显式缺陷 —— 需运行时对照定位（候选：measure 上下文
+  下的 rect 时序、pressedWidget_ 与真实输入交互、消息队列合并）。
+- **后续动作**：向 ghboke/core-ui 上游提 issue（附本节证据与 debug server
+  复现方法：`drag_to` vs 真实点击差异），或在 fork 补丁内修（需先最小复现定位）。
+- 探针日志与 debug server 均为 `ZSDESK_UI_PROBE=1` 门控，默认零开销，随构建保留
+  以支持上游协作。
