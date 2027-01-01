@@ -1,0 +1,45 @@
+diff --git a/include/ui_core.h b/include/ui_core.h
+index d17b1d0..d7cba73 100644
+--- a/include/ui_core.h
++++ b/include/ui_core.h
+@@ -1455,6 +1455,11 @@ UI_API void  ui_draw_fill_quad(UiDrawCtx ctx, const UiPoint pts[4], UiColor colo
+ UI_API void  ui_draw_text(UiDrawCtx ctx, const wchar_t* text, UiRect rect, UiColor color, float fontSize);
+ UI_API void  ui_draw_text_ex(UiDrawCtx ctx, const wchar_t* text, UiRect rect, UiColor color,
+                               float fontSize, int align, int bold);
++/* 同 ui_draw_text, 但显式指定字体族 (NULL/空串 = 走默认字体链)。
++ * 图标 PUA 字形 (Segoe Fluent Icons / Segoe MDL2 Assets) 无系统字体 fallback,
++ * 默认字体不含这些私有区字形时会渲染成方框 —— 必须显式指定图标字体族。 */
++UI_API void  ui_draw_text_family(UiDrawCtx ctx, const wchar_t* text, UiRect rect, UiColor color,
++                                 float fontSize, const wchar_t* family);
+ UI_API float ui_draw_measure_text(UiDrawCtx ctx, const wchar_t* text, float fontSize);
+ UI_API void  ui_draw_bitmap(UiDrawCtx ctx, const uint8_t* pixels,
+                              int width, int height, int stride, UiRect dest);
+diff --git a/src/ui/ui_api.cpp b/src/ui/ui_api.cpp
+index 146db08..76f8c13 100644
+--- a/src/ui/ui_api.cpp
++++ b/src/ui/ui_api.cpp
+@@ -2883,6 +2883,24 @@ UI_API void ui_draw_text(UiDrawCtx ctx, const wchar_t* text, UiRect rect, UiColo
+     if (auto* r = R(ctx)) r->DrawText(safeText, d2dRect, d2dColor, fontSize);
+ }
+ 
++UI_API void ui_draw_text_family(UiDrawCtx ctx, const wchar_t* text, UiRect rect, UiColor color,
++                                float fontSize, const wchar_t* family) {
++    const wchar_t* safeText = text ? text : L"";
++    const auto d2dRect = ToD2DRect(rect);
++    const auto d2dColor = ToD2D(color);
++    if (auto* rec = Rec(ctx)) {
++        ui::TextStyle style;
++        style.color = d2dColor;
++        style.font_size = fontSize;
++        style.paragraph_alignment = static_cast<int>(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
++        if (family && *family) style.font_family = family;
++        rec->DrawText(safeText, d2dRect, style);
++    }
++    if (auto* r = R(ctx)) r->DrawText(safeText, d2dRect, d2dColor, fontSize,
++                                      DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_FONT_WEIGHT_NORMAL,
++                                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, family);
++}
++
+ UI_API void ui_draw_text_ex(UiDrawCtx ctx, const wchar_t* text, UiRect rect, UiColor color,
+                              float fontSize, int align, int bold) {
+     const wchar_t* safeText = text ? text : L"";

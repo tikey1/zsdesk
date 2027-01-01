@@ -251,14 +251,14 @@ impl TopBarModel {
         // 品牌方块（橙色圆角 + 白色图标）
         let brand_fill = UiColor::rgb(pal.drive_bar.r, pal.drive_bar.g, pal.drive_bar.b);
         core.draw_fill_rounded_rgba(ctx, g.left, 4.0, brand_fill.r, brand_fill.g, brand_fill.b, 1.0);
-        core.draw_text(ctx, "\u{E7C5}", g.left, UiColor::rgb(1.0, 1.0, 1.0), 14.0);
+        crate::coreui::draw_glyph(core, ctx, "\u{E7C5}", g.left, UiColor::rgb(1.0, 1.0, 1.0), 14.0);
 
         let nav_glyphs = ["\u{E72B}", "\u{E72A}", "\u{E72C}", "\u{E70A}", "\u{E89F}"];
         for (i, r) in g.nav.iter().enumerate() {
             if matches!(self.hover, Some(h) if h == [TopHit::Back, TopHit::Forward, TopHit::Refresh, TopHit::Edit, TopHit::ToggleSidebar][i]) {
                 core.draw_fill_rounded_rgba(ctx, *r, 4.0, pal.hover.r, pal.hover.g, pal.hover.b, 1.0);
             }
-            core.draw_text(ctx, nav_glyphs[i], *r, pal.text, 14.0);
+            crate::coreui::draw_glyph(core, ctx, nav_glyphs[i], *r, pal.text, 14.0);
         }
 
         // 页签：活动页签用内容底色 + 左侧 3px 生效强调色条
@@ -276,13 +276,13 @@ impl TopBarModel {
             let text_rect = UiRect { left: r.left + 12.0, top: r.top, right: text_right, bottom: r.bottom };
             core.draw_text(ctx, label, text_rect, if is_active { pal.text } else { pal.text_secondary }, 13.0);
             if close.right > close.left {
-                core.draw_text(ctx, "\u{E711}", close, pal.text_secondary, 10.0);
+                crate::coreui::draw_glyph(core, ctx, "\u{E711}", close, pal.text_secondary, 10.0);
             }
         }
-        core.draw_text(ctx, "\u{E710}", g.plus, pal.text, 14.0);
-        if g.prev.right > g.prev.left { core.draw_text(ctx, "\u{E76C}", g.prev, pal.text, 10.0); }
-        if g.next.right > g.next.left { core.draw_text(ctx, "\u{E76C}", g.next, pal.text, 10.0); }
-        core.draw_text(ctx, "\u{E89A}", g.dual, pal.text, 14.0);
+        crate::coreui::draw_glyph(core, ctx, "\u{E710}", g.plus, pal.text, 14.0);
+        if g.prev.right > g.prev.left { crate::coreui::draw_glyph(core, ctx, "\u{E76C}", g.prev, pal.text, 10.0); }
+        if g.next.right > g.next.left { crate::coreui::draw_glyph(core, ctx, "\u{E76C}", g.next, pal.text, 10.0); }
+        crate::coreui::draw_glyph(core, ctx, "\u{E89A}", g.dual, pal.text, 14.0);
         let win_glyphs = ["\u{E738}", "\u{E739}", "\u{E711}"];
         for (i, r) in g.win.iter().enumerate() {
             if i == 2 && matches!(self.hover, Some(TopHit::CloseWindow)) {
@@ -290,7 +290,7 @@ impl TopBarModel {
             } else if matches!(self.hover, Some(h) if h == [TopHit::Minimize, TopHit::Maximize, TopHit::CloseWindow][i]) {
                 core.draw_fill_rect(ctx, *r, pal.hover);
             }
-            core.draw_text(ctx, win_glyphs[i], *r, pal.text, 12.0);
+            crate::coreui::draw_glyph(core, ctx, win_glyphs[i], *r, pal.text, 12.0);
         }
         core.draw_fill_rect(ctx, UiRect { left: rect.left, top: rect.bottom - 1.0, right: rect.right, bottom: rect.bottom }, pal.divider);
         self.tabs.len()

@@ -180,12 +180,12 @@ impl SidebarModel {
                         let bar = UiRect { left: pill.left, top: pill.top + 8.0, right: pill.left + 3.0, bottom: pill.bottom - 8.0 };
                         core.draw_fill_rounded_rgba(ctx, bar, 1.0, pal.accent.r, pal.accent.g, pal.accent.b, 1.0);
                     }
-                    core.draw_text(ctx, item.glyph, UiRect { left: pill.left + 8.0, top: r.top, right: pill.left + 32.0, bottom: r.bottom }, pal.text, 16.0);
+                    crate::coreui::draw_glyph(core, ctx, item.glyph, UiRect { left: pill.left + 8.0, top: r.top, right: pill.left + 32.0, bottom: r.bottom }, pal.text, 16.0);
                     core.draw_text(ctx, &item.label, UiRect { left: pill.left + 36.0, top: r.top, right: pill.right - 8.0, bottom: r.bottom }, pal.text, 14.0);
                 }
                 ItemKind::Section => {
                     let glyph = if item.id == "favorites" { "\u{E841}" } else if item.id == "this_pc" { "\u{E7F4}" } else { "\u{E968}" };
-                    core.draw_text(ctx, glyph, UiRect { left: r.left + 12.0, top: r.top, right: r.left + 36.0, bottom: r.bottom }, pal.text_secondary, 14.0);
+                    crate::coreui::draw_glyph(core, ctx, glyph, UiRect { left: r.left + 12.0, top: r.top, right: r.left + 36.0, bottom: r.bottom }, pal.text_secondary, 14.0);
                     core.draw_text(ctx, &item.label, UiRect { left: r.left + 36.0, top: r.top, right: r.right - 12.0, bottom: r.bottom }, pal.text, 14.0);
                 }
                 ItemKind::Favorite | ItemKind::Link => {
@@ -199,14 +199,14 @@ impl SidebarModel {
                             let cy = r.top + row as f32 * FAV_CELL_H;
                             let icon = UiRect { left: cx + cell_w / 2.0 - 16.0, top: cy + 8.0, right: cx + cell_w / 2.0 + 16.0, bottom: cy + 40.0 };
                             core.draw_fill_rounded_rgba(ctx, icon, 6.0, f32::from(badge[0]) / 255.0, f32::from(badge[1]) / 255.0, f32::from(badge[2]) / 255.0, 1.0);
-                            core.draw_text(ctx, glyph, icon, UiColor::rgb(1.0, 1.0, 1.0), 18.0);
+                            crate::coreui::draw_glyph(core, ctx, glyph, icon, UiColor::rgb(1.0, 1.0, 1.0), 18.0);
                             let label_rect = UiRect { left: cx, top: cy + 44.0, right: cx + cell_w, bottom: cy + FAV_CELL_H };
                             core.draw_text(ctx, label, label_rect, pal.text, 12.0);
                         }
                     } else {
                         let indent = 12.0 + f32::from(item.indent) * 16.0;
-                        core.draw_text(ctx, "\u{E76C}", UiRect { left: r.left + indent, top: r.top, right: r.left + indent + 16.0, bottom: r.bottom }, pal.text_secondary, 10.0);
-                        core.draw_text(ctx, item.glyph, UiRect { left: r.left + indent + 16.0, top: r.top, right: r.left + indent + 40.0, bottom: r.bottom }, pal.text_secondary, 14.0);
+                        crate::coreui::draw_glyph(core, ctx, "\u{E76C}", UiRect { left: r.left + indent, top: r.top, right: r.left + indent + 16.0, bottom: r.bottom }, pal.text_secondary, 10.0);
+                        crate::coreui::draw_glyph(core, ctx, item.glyph, UiRect { left: r.left + indent + 16.0, top: r.top, right: r.left + indent + 40.0, bottom: r.bottom }, pal.text_secondary, 14.0);
                         core.draw_text(ctx, &item.label, UiRect { left: r.left + indent + 44.0, top: r.top, right: r.right - 8.0, bottom: r.bottom }, pal.text, 13.0);
                     }
                 }
@@ -214,8 +214,8 @@ impl SidebarModel {
                     let indent = 12.0 + f32::from(item.indent) * 16.0;
                     let bg = if hovered { pal.hover } else { pal.sidebar };
                     core.draw_fill_rounded_rgba(ctx, UiRect { left: r.left + 4.0, top: r.top, right: r.right - 4.0, bottom: r.bottom }, 6.0, bg.r, bg.g, bg.b, 1.0);
-                    core.draw_text(ctx, "\u{E76C}", UiRect { left: r.left + indent, top: r.top, right: r.left + indent + 16.0, bottom: r.bottom }, pal.text_secondary, 10.0);
-                    core.draw_text(ctx, item.glyph, UiRect { left: r.left + indent + 16.0, top: r.top, right: r.left + indent + 40.0, bottom: r.bottom }, pal.text_secondary, 14.0);
+                    crate::coreui::draw_glyph(core, ctx, "\u{E76C}", UiRect { left: r.left + indent, top: r.top, right: r.left + indent + 16.0, bottom: r.bottom }, pal.text_secondary, 10.0);
+                    crate::coreui::draw_glyph(core, ctx, item.glyph, UiRect { left: r.left + indent + 16.0, top: r.top, right: r.left + indent + 40.0, bottom: r.bottom }, pal.text_secondary, 14.0);
                     let label = UiRect { left: r.left + indent + 44.0, top: r.top + 2.0, right: r.right - 8.0, bottom: r.top + 24.0 };
                     core.draw_text(ctx, &item.label, label, pal.text, 13.0);
                     if let Some(cap) = item.cap {
@@ -241,7 +241,7 @@ impl SidebarModel {
         let cell = 32.0;
         for (i, g) in glyphs.iter().enumerate() {
             let l = footer.left + 8.0 + i as f32 * cell;
-            core.draw_text(ctx, g, UiRect { left: l, top: footer.top, right: l + cell, bottom: footer.bottom }, pal.text_secondary, 14.0);
+            crate::coreui::draw_glyph(core, ctx, g, UiRect { left: l, top: footer.top, right: l + cell, bottom: footer.bottom }, pal.text_secondary, 14.0);
         }
         drawn
     }

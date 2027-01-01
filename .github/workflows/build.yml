@@ -223,6 +223,25 @@ jobs:
           ref: ${{ steps.dependency.outputs.revision }}
           path: core-ui
 
+      # 应用 fork 维护的 core-ui 补丁（图标 PUA 字形方框修复）：
+      # 新增 `ui_draw_text_family` C API（透传字体族到 Renderer::DrawText），
+      # Rust 侧借此为 U+E700 区段图标字形显式指定 Segoe Fluent Icons /
+      # Segoe MDL2 Assets —— 这些私有区字形无系统 fallback，默认字体不含时渲染成方框。
+      # 补丁按钉住 revision 生成（见 packaging/core-ui-patches/README.md）；
+      # 上游 revision 更新导致应用失败时必须立即失败，禁止静默跳过。
+      - name: Apply fork core-ui patches
+        shell: pwsh
+        run: |
+          $patches = Get-ChildItem -LiteralPath "$env:GITHUB_WORKSPACE/app/packaging/core-ui-patches" -Filter *.patch | Sort-Object Name
+          if (-not $patches) { throw 'no core-ui patches found under packaging/core-ui-patches/' }
+          foreach ($p in $patches) {
+            git -C "$env:GITHUB_WORKSPACE/core-ui" apply --check "$($p.FullName)"
+            if ($LASTEXITCODE -ne 0) { throw "patch check failed: $($p.Name) (上游 revision 可能已漂移)" }
+            git -C "$env:GITHUB_WORKSPACE/core-ui" apply "$($p.FullName)"
+            if ($LASTEXITCODE -ne 0) { throw "patch apply failed: $($p.Name)" }
+            Write-Host "applied: $($p.Name)"
+          }
+
       # 导入 MSVC x64 开发环境（INCLUDE / LIB / PATH）。
       # 不再依赖上游 build-clang-cl.ps1 自带的 vcvars 导入逻辑 —— 那个 cmd.exe 包裹的
       # 环境块抓取在 CI 上不稳定，且脚本不透传额外 cmake 参数。

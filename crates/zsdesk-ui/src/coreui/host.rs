@@ -129,7 +129,7 @@ fn draw_tiles(state: &TilesState, core: &CoreUi, ctx: UiDrawCtx, rect: UiRect) {
 fn draw_badge(state: &ArkePalette, core: &CoreUi, ctx: UiDrawCtx, rect: UiRect) {
     let color = state.drive_bar;
     core.draw_fill_rounded_rgba(ctx, rect, 4.0, color.r, color.g, color.b, 1.0);
-    core.draw_text(ctx, "\u{E7F4}", rect, UiColor::rgb(1.0, 1.0, 1.0), 10.0);
+    crate::coreui::draw_glyph(core, ctx, "\u{E7F4}", rect, UiColor::rgb(1.0, 1.0, 1.0), 10.0);
 }
 
 /// 鼠标回调与 draw 回调共用**窗口 DIP 绝对坐标系**（`ui_core.h` L1404-1408），

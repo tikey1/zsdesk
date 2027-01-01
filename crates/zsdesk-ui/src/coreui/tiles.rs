@@ -198,7 +198,7 @@ impl HomeTilesModel {
                 1.0,
             );
             let glyph_rect = UiRect { left: badge.left, top: badge.top, right: badge.right, bottom: badge.bottom + 2.0 };
-            core.draw_text(ctx, card.glyph, glyph_rect, UiColor::rgb(1.0, 1.0, 1.0), 20.0);
+            crate::coreui::draw_glyph(core, ctx, card.glyph, glyph_rect, UiColor::rgb(1.0, 1.0, 1.0), 20.0);
             let label = UiRect { left: r.left, top: r.top + 68.0, right: r.right, bottom: r.bottom - 8.0 };
             core.draw_text(ctx, &card.label, label, pal.text, 13.0);
             drawn += 1;
@@ -210,7 +210,7 @@ impl HomeTilesModel {
             core.draw_rect(ctx, *r, pal.card_border, 1.0);
             let icon = UiRect { left: r.left + 16.0, top: r.top + 24.0, right: r.left + 48.0, bottom: r.top + 56.0 };
             core.draw_fill_rounded_rgba(ctx, icon, 6.0, 0.42, 0.50, 0.60, 1.0);
-            core.draw_text(ctx, "\u{EDA2}", icon, UiColor::rgb(1.0, 1.0, 1.0), 18.0);
+            crate::coreui::draw_glyph(core, ctx, "\u{EDA2}", icon, UiColor::rgb(1.0, 1.0, 1.0), 18.0);
             let text_left = r.left + 56.0;
             let title = UiRect { left: text_left, top: r.top + 12.0, right: r.right - 12.0, bottom: r.top + 32.0 };
             core.draw_text(ctx, &card.label, title, pal.text, 14.0);

@@ -25,3 +25,25 @@ pub mod splitter;
 pub mod theme;
 pub mod tiles;
 pub mod topbar;
+
+use zsdesk_coreui::api::{UiColor, UiDrawCtx, UiRect};
+
+/// 绘制 Fluent 图标 PUA 字形（U+E700 区段）。
+///
+/// 这些字形没有系统字体 fallback：默认字体（如 Microsoft YaHei UI）不含它们，
+/// `draw_text` 会渲染成方框。必须用系统内置图标字体
+/// （`icon_font_family()` 探测 Segoe Fluent Icons / Segoe MDL2 Assets）显式指定。
+/// 探测结果有进程级缓存，无图标字体的机器回退 `draw_text`（方框但不崩溃）。
+pub(crate) fn draw_glyph(
+    core: &zsdesk_coreui::safe::CoreUi,
+    ctx: UiDrawCtx,
+    glyph: &str,
+    rect: UiRect,
+    color: UiColor,
+    font_size: f32,
+) {
+    match zsdesk_coreui::safe::icon_font_family() {
+        Some(family) => core.draw_text_family(ctx, glyph, rect, color, font_size, family),
+        None => core.draw_text(ctx, glyph, rect, color, font_size),
+    }
+}

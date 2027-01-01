@@ -513,6 +513,26 @@ impl CoreUi {
         unsafe { (self.api.draw_text)(ctx, t.as_ptr(), rect, color, font_size) }
     }
 
+    /// 绘制文本并显式指定字体族（`family` 空串 = 走默认字体链）。
+    ///
+    /// 图标 PUA 字形（U+E700 区段，Segoe Fluent Icons / Segoe MDL2 Assets）没有
+    /// 系统字体 fallback：默认字体（如 Microsoft YaHei UI）不含这些字形时会
+    /// 渲染成方框，必须显式指定图标字体族。配套 core-ui 补丁
+    /// `packaging/core-ui-patches/0001-ui_draw_text_family-icon-font-api.patch`。
+    pub fn draw_text_family(
+        &self,
+        ctx: UiDrawCtx,
+        text: &str,
+        rect: UiRect,
+        color: UiColor,
+        font_size: f32,
+        family: &str,
+    ) {
+        let t = crate::to_utf16(text);
+        let f = crate::to_utf16(family);
+        unsafe { (self.api.draw_text_family)(ctx, t.as_ptr(), rect, color, font_size, f.as_ptr()) }
+    }
+
     /// 测量文本宽度（UTF-16）。
     pub fn draw_measure_text(&self, ctx: UiDrawCtx, text: &str, font_size: f32) -> f32 {
         let t = crate::to_utf16(text);
@@ -619,9 +639,36 @@ pub fn system_default_font() -> Option<String> {
     }
 }
 
+/// 系统图标字体族（进程内缓存，供 PUA 图标字形 `draw_text_family` 使用）。
+///
+/// Fluent 图标语义的 PUA 字形（U+E700 区段）没有系统 fallback：默认字体
+/// （Microsoft YaHei UI 等）不含这些字形，`draw_text` 会渲染成方框。Windows
+/// 内置图标字体按系统版本不同：Win11 起 `Segoe Fluent Icons`
+/// （`C:\Windows\Fonts\segflui.ttf`），Win10 起回归 `Segoe MDL2 Assets`
+/// （`segmdl2.ttf`，Win11 也保留）。按文件存在性探测，返回首个命中的字体族；
+/// 两者都缺失（极少见）返回 `None`，调用方回退 `draw_text`（方框但不崩溃）。
+#[cfg(windows)]
+pub fn icon_font_family() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<&'static str>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let fonts_dir = std::env::var_os("SystemRoot")
+            .map(|root| std::path::PathBuf::from(root).join("Fonts"))
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\Fonts"));
+        const CANDIDATES: [(&str, &str); 2] = [
+            ("segflui.ttf", "Segoe Fluent Icons"), // Win11+
+            ("segmdl2.ttf", "Segoe MDL2 Assets"),  // Win10 / Win11 保留
+        ];
+        CANDIDATES
+            .into_iter()
+            .find(|(file, _)| fonts_dir.join(file).is_file())
+            .map(|(_, family)| family)
+    })
+}
+
 #[cfg(all(windows, test))]
 mod font_probe_tests {
-    use super::system_default_font;
+    use super::{icon_font_family, system_default_font};
 
     /// 系统默认字体在 Windows 上必须可读、非空且无内嵌 NUL（windows-latest CI 实跑）。
     #[test]
@@ -631,5 +678,22 @@ mod font_probe_tests {
         assert!(font.chars().all(|c| c != '\0'), "face name 含 NUL: {font:?}");
         // 首字符必须是可打印字符（错位读入时会以 NUL / 垃圾开头）。
         assert!(font.chars().next().is_some_and(|c| !c.is_control()), "face name 异常: {font:?}");
+    }
+
+    /// 图标字体探测：返回值只能是已知两种字体族之一（CI runner 均内置其中至少一种）。
+    #[test]
+    fn icon_font_family_returns_known_family() {
+        match icon_font_family() {
+            Some(family) => {
+                assert!(
+                    family == "Segoe Fluent Icons" || family == "Segoe MDL2 Assets",
+                    "未知图标字体族: {family}"
+                );
+            }
+            None => {
+                // 无图标字体的机器允许 None（调用方回退方框），但 CI runner 必有其一。
+                panic!("windows-latest runner 应内置 Fluent/MDL2 图标字体");
+            }
+        }
     }
 }

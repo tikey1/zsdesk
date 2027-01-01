@@ -211,6 +211,7 @@ define_required_api! {
     draw_line: unsafe extern "C" fn(UiDrawCtx, f32, f32, f32, f32, UiColor, f32) = "ui_draw_line",
     draw_text: unsafe extern "C" fn(UiDrawCtx, *const u16, UiRect, UiColor, f32) = "ui_draw_text",
     draw_text_ex: unsafe extern "C" fn(UiDrawCtx, *const u16, UiRect, UiColor, f32, i32, i32) = "ui_draw_text_ex",
+    draw_text_family: unsafe extern "C" fn(UiDrawCtx, *const u16, UiRect, UiColor, f32, *const u16) = "ui_draw_text_family",
     draw_measure_text: unsafe extern "C" fn(UiDrawCtx, *const u16, f32) -> f32 = "ui_draw_measure_text",
     draw_bitmap: unsafe extern "C" fn(UiDrawCtx, *const u8, i32, i32, i32, UiRect) = "ui_draw_bitmap",
     draw_push_clip: unsafe extern "C" fn(UiDrawCtx, UiRect) = "ui_draw_push_clip",
