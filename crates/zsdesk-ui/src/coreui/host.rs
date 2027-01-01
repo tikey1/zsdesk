@@ -432,6 +432,11 @@ impl CoreUiHost {
                 .map(|v| *v)
                 .unwrap_or(crate::coreui::sidebar::NAV_DEFAULT_W);
             self.core.set_widget_width(w, width);
+            // 立即重排，让下面的 rect 探针日志反映写入后的真实宽度
+            //（`set_widget_width` 只置脏，不重排的话日志里还是 SizeHint 的 100）。
+            if let Some(win) = window {
+                self.core.invalidate_window(win);
+            }
         }
         ui_probe(format_args!(
             "attach: nav={nav_widget:?} splitter={:?} root={root_widget:?} window={window:?}",
