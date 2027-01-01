@@ -158,3 +158,35 @@ fork 的 `spec/ffi-core-ui.md` L1374 `btn == 2`（右键）同属过期表述，
 - `.uix` 的 `font-family` 仅是设计记录（普通 LabelWidget 不读），不变；
 - 图标 PUA 字形（E7xx）无独立字体 API（`ui_draw_text_ex` 仅 align/bold），
   依赖默认字体的 DirectWrite 回退链，缺图标字体的机器仍可能显示方框 —— 如实记录。
+
+## §9 图标方框修复：core-ui 补丁新增 ui_draw_text_family（2027-01-01 第三轮）
+
+### 9.1 根因
+
+§8.4 末条如实记录的「图标 PUA 字形（E7xx）可能方框」在本机复现：图标全部由
+Rust 自绘（`sidebar.rs` / `topbar.rs` / `tiles.rs` / `host.rs` 共 20 处
+`core.draw_text`，字形 U+E700 区段），默认字体切到系统字体
+（中文系统 = Microsoft YaHei UI）后，YaHei 不含这些私有区字形。读
+ghboke/core-ui 源码（pin `1840d68`）确认两条关键事实：
+
+1. **PUA 字形无 DirectWrite 系统 fallback**：私有使用区不在系统 fallback
+   映射表内，缺字形即渲染方框；
+2. **`Renderer::DrawText` 内部本就支持 `family` 参数**（`TextStyle.font_family`，
+   DisplayList 与即时两条路径都透传），只是 C API `ui_draw_text` /
+   `ui_draw_text_ex` 未暴露 —— API 缺口，不是能力缺口。
+
+### 9.2 修复（fork 维护的 core-ui 补丁）
+
+- **补丁** `packaging/core-ui-patches/0001-ui_draw_text_family-icon-font-api.patch`
+  （+23 行，零行为变化）：新增 `ui_draw_text_family(ctx, text, rect, color,
+  size, family)`，`family` 空串/NULL 与 `ui_draw_text` 完全一致；
+- **CI**：`build.yml` core-ui job 在 checkout 上游后按 pinned revision 应用补丁
+  （先 `--check`，失败即中止，防止 revision 漂移静默滑过）；
+- **探测**：`safe::icon_font_family()` 按 `%SystemRoot%\Fonts` 存在性选
+  `segflui.ttf`（Win11 "Segoe Fluent Icons"）→ `segmdl2.ttf`（Win10
+  "Segoe MDL2 Assets"，Win11 保留），OnceLock 进程缓存，单测覆盖；
+- **消费**：`coreui::draw_glyph` 共用辅助（有图标字体 → `draw_text_family`；
+  没有 → 回退 `draw_text`，方框但不崩溃），20 个图标绘制点全部迁移；
+- 方案取舍：弃「临时切全局字体绘制图标」（每帧两次清空 TextFormat 缓存），
+  取「per-draw family」—— 性能零损、语义正确，可向 ghboke/core-ui 提 PR 收编，
+  收编后删除补丁（见 `packaging/core-ui-patches/README.md`）。
