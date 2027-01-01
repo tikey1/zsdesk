@@ -56,3 +56,28 @@ pub(crate) fn draw_glyph(
         None => core.draw_text(ctx, glyph, rect, color, font_size),
     }
 }
+
+/// 绘制水平居中的普通文本（走默认字体链，`family` 空串 = 系统默认字体）。
+///
+/// `core.draw_text`（`ui_draw_text`）的水平对齐固定为 leading（左对齐），
+/// 图标居中放在盒子里时文字会贴盒子左边，视觉上跑到图标左下方而不是正下方。
+/// 这里经 `ui_draw_text_family`（fork 补丁新增）显式传 `TEXT_ALIGN_CENTER`，
+/// 让文字以盒子水平中线居中 —— 与上方图标的中心对齐。
+pub(crate) fn draw_text_centered(
+    core: &zsdesk_coreui::safe::CoreUi,
+    ctx: UiDrawCtx,
+    text: &str,
+    rect: UiRect,
+    color: UiColor,
+    font_size: f32,
+) {
+    core.draw_text_family(
+        ctx,
+        text,
+        rect,
+        color,
+        font_size,
+        zsdesk_coreui::api::TEXT_ALIGN_CENTER,
+        "",
+    );
+}

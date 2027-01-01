@@ -77,6 +77,23 @@ impl SidebarItem {
     }
 }
 
+/// 收藏夹格子几何（下标 `k` → 第 `k/2` 行、第 `k%2` 列）：返回 `(格子底框, 图标盒, 文字盒)`。
+///
+/// 图标盒在格子上半部水平居中；文字盒位于图标**正下方**，左右边界与格子同宽，
+/// 其水平中线与图标盒中线重合 —— 文字以居中方式绘制后正好落在图标下方。
+pub fn fav_cell_boxes(grid: UiRect, k: usize) -> (UiRect, UiRect, UiRect) {
+    let cell_w = (grid.width() - 16.0) / 2.0;
+    let col = k % 2;
+    let row = k / 2;
+    let cx = grid.left + 8.0 + col as f32 * cell_w;
+    let cy = grid.top + row as f32 * FAV_CELL_H;
+    let cell = UiRect { left: cx + 2.0, top: cy + 2.0, right: cx + cell_w - 2.0, bottom: cy + FAV_CELL_H - 2.0 };
+    let mid_x = cx + cell_w / 2.0;
+    let icon = UiRect { left: mid_x - 16.0, top: cy + 8.0, right: mid_x + 16.0, bottom: cy + 40.0 };
+    let label = UiRect { left: cx, top: cy + 44.0, right: cx + cell_w, bottom: cy + 66.0 };
+    (cell, icon, label)
+}
+
 /// 侧边栏模型（纯数据 + 行几何 + 命中 + 绘制）。
 #[derive(Clone, Debug)]
 pub struct SidebarModel {
@@ -193,30 +210,23 @@ impl SidebarModel {
         self.row_rects(rect).iter().position(|r| y >= r.top && y < r.bottom)
     }
 
-    /// 2×2 收藏夹网格：彩色圆角徽标 + 下方名称；格子支持悬停/选中底。
+    /// 2×2 收藏夹网格：彩色圆角徽标 + 正下方名称（水平居中于图标中线）；格子支持悬停/选中底。
     fn draw_favorites_grid(&self, core: &CoreUi, ctx: UiDrawCtx, grid: UiRect, pal: &ArkePalette) {
-        let cell_w = (grid.width() - 16.0) / 2.0;
-        if cell_w <= 0.0 {
+        if (grid.width() - 16.0) / 2.0 <= 0.0 {
             return;
         }
         let selected_fav = self.selected_favorite();
         for (k, (label, glyph, badge)) in self.favorites.iter().enumerate() {
-            let col = k % 2;
-            let row = k / 2;
-            let cx = grid.left + 8.0 + col as f32 * cell_w;
-            let cy = grid.top + row as f32 * FAV_CELL_H;
-            let cell = UiRect { left: cx + 2.0, top: cy + 2.0, right: cx + cell_w - 2.0, bottom: cy + FAV_CELL_H - 2.0 };
+            let (cell, icon, label_rect) = fav_cell_boxes(grid, k);
             let is_sel = selected_fav == Some(k);
             let is_hover = self.hover_fav == Some(k);
             if is_sel || is_hover {
                 let bg = if is_sel { pal.pressed } else { pal.hover };
                 core.draw_fill_rounded_rgba(ctx, cell, 8.0, bg.r, bg.g, bg.b, bg.a);
             }
-            let icon = UiRect { left: cx + cell_w / 2.0 - 16.0, top: cy + 8.0, right: cx + cell_w / 2.0 + 16.0, bottom: cy + 40.0 };
             core.draw_fill_rounded_rgba(ctx, icon, 6.0, f32::from(badge[0]) / 255.0, f32::from(badge[1]) / 255.0, f32::from(badge[2]) / 255.0, 1.0);
             crate::coreui::draw_glyph(core, ctx, glyph, icon, UiColor::rgb(1.0, 1.0, 1.0), 18.0);
-            let label_rect = UiRect { left: cx, top: cy + 44.0, right: cx + cell_w, bottom: cy + FAV_CELL_H };
-            core.draw_text(ctx, label, label_rect, pal.text, 12.0);
+            crate::coreui::draw_text_centered(core, ctx, label, label_rect, pal.text, 12.0);
         }
     }
 
@@ -358,6 +368,27 @@ mod tests {
         assert_eq!(m.favorite_hit(r, fav_row.left + 2.0, top + 20.0), None);
         // 标题行不是格子
         assert_eq!(m.favorite_hit(r, fav_row.left + 8.0 + cell_w * 0.5, fav_row.top + 10.0), None);
+    }
+
+    #[test]
+    fn fav_cell_label_is_centered_under_icon() {
+        let m = SidebarModel::arke_defaults();
+        let r = rect(240.0);
+        let fav_row = m.row_rects(r)[1];
+        let grid = UiRect { left: fav_row.left, top: fav_row.top + HEAD_H, right: fav_row.right, bottom: fav_row.bottom };
+        for k in 0..m.favorites.len() {
+            let (cell, icon, label) = fav_cell_boxes(grid, k);
+            let icon_mid_x = (icon.left + icon.right) / 2.0;
+            let label_mid_x = (label.left + label.right) / 2.0;
+            // 文字中线 = 图标中线 = 格子水平中心（居中绘制后文字落在图标正下方）
+            assert!((label_mid_x - icon_mid_x).abs() < 0.01, "k={k} 文字未与图标水平对齐");
+            assert!((icon_mid_x - (cell.left + cell.right) / 2.0).abs() < 0.01, "k={k} 图标未在格子内居中");
+            // 文字在图标下方，且不越出格子底框
+            assert!(label.top >= icon.bottom, "k={k} 文字未在图标下方");
+            assert!(label.bottom <= cell.bottom, "k={k} 文字越出格子");
+            // 与命中测试同一套格子划分
+            assert_eq!(m.favorite_hit(r, cell.left + 2.0, cell.top + 2.0), Some(k));
+        }
     }
 
     #[test]

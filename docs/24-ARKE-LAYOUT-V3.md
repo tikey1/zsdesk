@@ -316,3 +316,26 @@ ghboke/core-ui 源码（pin `1840d68`）确认两条关键事实：
   图标字形像素级居中；
 - 探针脚本沉淀：`%TEMP%\zsdesk_u06_down.py`（前置激活校验 + AttachThreadInput +
   ClientToScreen 换算 + 真实 mouse_event）。
+
+
+## §12 第五轮：收藏夹文字居中到图标正下方 · 点击/拖拽连续操作回归（2027-01-01）
+
+### 12.1 收藏夹文字移到对应图标下方
+
+真机截图（`output/v5-sidebar-selected.png`、`output/v5-arke-full.png`）中，收藏夹格子的
+图标徽标在格子里水平居中，但名称文字用的是 `core.draw_text`（`ui_draw_text`，
+水平对齐固定 leading 左对齐），文字从格子左边界起笔 —— 视觉上落在图标的左下方，
+而不是图标正下方。两处收藏夹同名同因，一并修：
+
+- `coreui/mod.rs` 新增 `draw_text_centered`：经 fork 补丁的 `ui_draw_text_family`
+  显式传 `TEXT_ALIGN_CENTER`，`family` 传空串走**默认字体链**（系统默认字体，
+  不是图标字体）；
+- `sidebar.rs` 抽出纯几何 `fav_cell_boxes(grid, k) -> (cell, icon, label)`：
+  图标盒 `cy+8..40` 在格子中线居中（`mid_x ± 16`）；文字盒 `cy+44..66` 与格子同宽，
+  水平中线 = 图标中线，位于图标下方（间隔 4px，底边距格子底框 4px）；
+  `draw_favorites_grid` 改用该几何 + `draw_text_centered`；
+- `tiles.rs` 主区「收藏夹」4 卡同样处理：新增 `fav_card_label_rect(card)`
+  （`card.top+64..88`，徽标 `top+24..56` 正下方），标签改 `draw_text_centered`；
+- 单测：`sidebar::tests::fav_cell_label_is_centered_under_icon`（4 格逐一断言
+  文字中线 = 图标中线 = 格子中线、文字在图标下方且不越界、与 `favorite_hit` 同划分）、
+  `tiles::tests::fav_card_label_is_centered_below_badge`。

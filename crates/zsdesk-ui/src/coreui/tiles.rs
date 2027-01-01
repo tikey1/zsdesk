@@ -50,6 +50,12 @@ pub fn free_text(cap: DriveCap) -> String {
     format!("{} GB 可用，共 {} GB", gb(cap.free_bytes), gb(cap.total_bytes))
 }
 
+/// 收藏夹卡片文字盒：位于 32px 徽标（`card.top + 24..56`）正下方、与徽标同一水平中线。
+/// 文字需配合 `coreui::draw_text_centered` 居中绘制，才会落在图标正下方。
+pub fn fav_card_label_rect(card: UiRect) -> UiRect {
+    UiRect { left: card.left, top: card.top + 64.0, right: card.right, bottom: card.top + 88.0 }
+}
+
 /// 卡片几何（G13 刻度：padding 12、gap 12、圆角 8）。
 pub const CARD_PAD: f32 = 12.0;
 pub const CARD_GAP: f32 = 12.0;
@@ -199,8 +205,8 @@ impl HomeTilesModel {
             );
             let glyph_rect = UiRect { left: badge.left, top: badge.top, right: badge.right, bottom: badge.bottom + 2.0 };
             crate::coreui::draw_glyph(core, ctx, card.glyph, glyph_rect, UiColor::rgb(1.0, 1.0, 1.0), 20.0);
-            let label = UiRect { left: r.left, top: r.top + 68.0, right: r.right, bottom: r.bottom - 8.0 };
-            core.draw_text(ctx, &card.label, label, pal.text, 13.0);
+            let label = fav_card_label_rect(*r);
+            crate::coreui::draw_text_centered(core, ctx, &card.label, label, pal.text, 13.0);
             drawn += 1;
         }
         for (i, (card, r)) in self.drives.iter().zip(drives.iter()).enumerate() {
@@ -270,6 +276,25 @@ mod tests {
         assert!(favs[3].bottom < drives[0].top);
         assert!(drives[0].right <= drives[1].left);
         assert!(drives[1].bottom <= drives[2].top);
+    }
+
+    #[test]
+    fn fav_card_label_is_centered_below_badge() {
+        let rect = UiRect { left: 0.0, top: 0.0, right: 1200.0, bottom: 700.0 };
+        let (favs, _, _, _) = card_layout(rect);
+        for card in &favs {
+            let badge = UiRect {
+                left: card.left + (card.width() - 32.0) / 2.0,
+                top: card.top + 24.0,
+                right: card.left + (card.width() + 32.0) / 2.0,
+                bottom: card.top + 56.0,
+            };
+            let label = fav_card_label_rect(*card);
+            // 文字盒水平中线与徽标中线重合（居中绘制后文字落在图标正下方）
+            assert!(((label.left + label.right) / 2.0 - (badge.left + badge.right) / 2.0).abs() < 0.01);
+            assert!(label.top >= badge.bottom, "文字盒应在徽标下方");
+            assert!(label.bottom <= card.bottom, "文字盒不越出卡片");
+        }
     }
 
     #[test]
