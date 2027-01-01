@@ -75,16 +75,19 @@ struct TilesState {
     palette: ArkePalette,
 }
 
+#[derive(Clone)]
 struct TopMouseState {
     model: Shared<TopBarModel>,
     widget: UiWidget,
 }
 
+#[derive(Clone)]
 struct NavMouseState {
     model: Shared<SidebarModel>,
     widget: UiWidget,
 }
 
+#[derive(Clone)]
 struct TilesMouseState {
     model: Shared<HomeTilesModel>,
     widget: UiWidget,
@@ -143,7 +146,8 @@ fn top_mouse(
         match hit {
             TopHit::Tab(i) => guard.active = i,
             TopHit::NewTab => {
-                guard.tabs.push(format!("新建页签 {}", guard.tabs.len() + 1));
+                let next = guard.tabs.len() + 1;
+                guard.tabs.push(format!("新建页签 {next}"));
                 guard.active = guard.tabs.len() - 1;
             }
             TopHit::CloseTab(i) if guard.tabs.len() > 1 => {

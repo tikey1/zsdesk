@@ -177,29 +177,29 @@ impl HomeTilesModel {
         core.draw_text(ctx, DRIVE_LABEL, header, pal.text, 16.0);
 
         let mut drawn = 0;
-        for (i, card) in self.favorites.iter().zip(favs.iter()).enumerate() {
+        for (i, (card, r)) in self.favorites.iter().zip(favs.iter()).enumerate() {
             let fill = if self.hover == Some(i) { pal.hover } else { pal.card };
-            core.draw_fill_rounded_rgba(ctx, *card, CARD_RADIUS, fill.r, fill.g, fill.b, fill.a);
-            core.draw_rounded_rect(ctx, *card, CARD_RADIUS, pal.card_border, 1.0);
+            core.draw_fill_rounded_rgba(ctx, *r, CARD_RADIUS, fill.r, fill.g, fill.b, fill.a);
+            core.draw_rounded_rect(ctx, *r, CARD_RADIUS, pal.card_border, 1.0);
             let badge = UiRect {
-                left: card.left + (card.width() - 32.0) / 2.0,
-                top: card.top + 24.0,
-                right: card.left + (card.width() + 32.0) / 2.0,
-                bottom: card.top + 56.0,
+                left: r.left + (r.width() - 32.0) / 2.0,
+                top: r.top + 24.0,
+                right: r.left + (r.width() + 32.0) / 2.0,
+                bottom: r.top + 56.0,
             };
-            let [r, g, b] = card.badge;
+            let [br, bg, bb] = card.badge;
             core.draw_fill_rounded_rgba(
                 ctx,
                 badge,
                 6.0,
-                f32::from(r) / 255.0,
-                f32::from(g) / 255.0,
-                f32::from(b) / 255.0,
+                f32::from(br) / 255.0,
+                f32::from(bg) / 255.0,
+                f32::from(bb) / 255.0,
                 1.0,
             );
             let glyph_rect = UiRect { left: badge.left, top: badge.top, right: badge.right, bottom: badge.bottom + 2.0 };
             core.draw_text(ctx, card.glyph, glyph_rect, UiColor::rgb(1.0, 1.0, 1.0), 20.0);
-            let label = UiRect { left: card.left, top: card.top + 68.0, right: card.right, bottom: card.bottom - 8.0 };
+            let label = UiRect { left: r.left, top: r.top + 68.0, right: r.right, bottom: r.bottom - 8.0 };
             core.draw_text(ctx, &card.label, label, pal.text, 13.0);
             drawn += 1;
         }

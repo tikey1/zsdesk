@@ -109,20 +109,20 @@ fn contains(r: UiRect, x: f32, y: f32) -> bool {
 }
 
 /// 页签行几何（移植自 fluent-rust `strip_geometry`，溢出时显示 `[<] 页签 [>] [+]`）。
-pub fn strip_geometry(rect: UiRect, n: usize, active: usize, first: usize, m: TopMetrics) -> StripGeom {
-    let (btn_t, btn_b) = (rect.top + m.top + 2.0, rect.top + m.bottom - 2.0);
-    let left = rect(m.left + m.pad, btn_t, m.left + m.pad + m.brand_w, btn_b);
+pub fn strip_geometry(bounds: UiRect, n: usize, active: usize, first: usize, m: TopMetrics) -> StripGeom {
+    let (btn_t, btn_b) = (bounds.top + m.top + 2.0, bounds.top + m.bottom - 2.0);
+    let left = rect(bounds.left + m.pad, btn_t, bounds.left + m.pad + m.brand_w, btn_b);
     let mut nav = [EMPTY; 5];
     for (i, slot) in nav.iter_mut().enumerate() {
         let l = left.right + m.gap + i as f32 * (m.nav_w + m.gap);
         *slot = rect(l, btn_t, l + m.nav_w, btn_b);
     }
-    let dual_l = rect.right - m.right_reserve();
+    let dual_l = bounds.right - m.right_reserve();
     let dual = rect(dual_l, btn_t, dual_l + m.dual_w, btn_b);
     let mut win = [EMPTY; 3];
     for (i, slot) in win.iter_mut().enumerate() {
         let l = dual.right + m.gap + i as f32 * m.win_w;
-        *slot = rect(l, rect.top, l + m.win_w, rect.top + m.bottom + 8.0);
+        *slot = rect(l, bounds.top, l + m.win_w, bounds.top + m.bottom + 8.0);
     }
     let track_l = nav[4].right + m.gap;
     let track_r = dual.left - m.gap;
@@ -136,12 +136,12 @@ pub fn strip_geometry(rect: UiRect, n: usize, active: usize, first: usize, m: To
         visible: 0,
         left,
         nav,
-        right: rect(dual.left, rect.top, rect.right, rect.top + m.bottom + 8.0),
+        right: rect(dual.left, bounds.top, bounds.right, bounds.top + m.bottom + 8.0),
         dual,
         win,
     };
     if track_r <= track_l || n == 0 {
-        out.plus = rect(track_l.max(rect.left), btn_t, track_r.min(rect.right), btn_b);
+        out.plus = rect(track_l.max(bounds.left), btn_t, track_r.min(bounds.right), btn_b);
         return out;
     }
     let track_w = track_r - track_l;
@@ -177,7 +177,7 @@ pub fn strip_geometry(rect: UiRect, n: usize, active: usize, first: usize, m: To
         if l + tw > out.plus.left {
             break;
         }
-        out.tabs[idx] = rect(l, rect.top + m.top, l + tw, rect.top + m.bottom);
+        out.tabs[idx] = rect(l, bounds.top + m.top, l + tw, bounds.top + m.bottom);
         // 仅活动页签与足够宽的页签显示 ×，与 fluent-rust close_rect 同口径。
         if tw >= m.close_l + m.close_r + 12.0 && (idx == active || tw >= 72.0) {
             let cy = (out.tabs[idx].top + out.tabs[idx].bottom) / 2.0;

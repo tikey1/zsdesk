@@ -98,8 +98,8 @@ impl SidebarModel {
     /// 与截图对应的 Arke 结构（数据来自 `HomeTilesModel` 的默认示例，实际接入时由 Shell 快照替换）。
     pub fn arke_defaults() -> Self {
         let tiles = HomeTilesModel::default();
-        let mut items = vec![Self::home(), Self::section("favorites", "收藏夹"), Self::section("this_pc", "此电脑")];
-        items.push(Self::link("user_razer", "Razer", "\u{E77B}", 1));
+        let mut items = vec![SidebarItem::home(), SidebarItem::section("favorites", "收藏夹"), SidebarItem::section("this_pc", "此电脑")];
+        items.push(SidebarItem::link("user_razer", "Razer", "\u{E77B}", 1));
         for (i, drive) in tiles.drives.iter().enumerate() {
             items.push(SidebarItem {
                 id: format!("drive_{i}"),
@@ -111,8 +111,8 @@ impl SidebarModel {
                 indent: 1,
             });
         }
-        items.push(Self::link("wsl_ubuntu", "zhuoyi-Ubuntu-20.04", "\u{E756}", 1));
-        items.push(Self::section("network", "网络"));
+        items.push(SidebarItem::link("wsl_ubuntu", "zhuoyi-Ubuntu-20.04", "\u{E756}", 1));
+        items.push(SidebarItem::section("network", "网络"));
         let favorites = tiles
             .favorites
             .iter()
