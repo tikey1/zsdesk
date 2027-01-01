@@ -86,11 +86,26 @@ light/dark 各 37 键。D13（零窗口级 Mica/Acrylic）、D14 注入顺序
 `rust_module_layout_check.py`、`english_catalog_check.py`。
 `qa_uix_verify.py` 的 `font-family` 与 `preview-collapsed` 为基线已知 WARN。
 
-**本机无 rustc / cargo**：`"静态门禁通过"` **不等于** `"编译 / 单测通过"`；
-Rust 结论以 CI job/step `conclusion` 为准（E15 / M6）。
+**CI 实跑结论（按 job / step `conclusion` 判读）**：v3 落地后连续 5 轮 CI
+逐步收敛编译 / 单测问题（run `53086290384`、`53086881184`、`53088161463`、
+`53088790757` 均 `Rust 编译 / 测试` failure，原因依次为 38 个编译错误、
+4 个单测编译错误、1 个十六进制浮点字面量、1 个 `right_reserve` 断言期望值），
+最终 **run `53089814818`（commit `221e66c`）三 job（rust / core-ui / package）逐 job
+`conclusion=success`**：`cargo test --workspace --release --locked` 通过、
+Gate S13/S14/S7/S7'/S12 与 smoke-probe 全部通过，4 个 artifact 齐全，
+`ZSDesk-full-x64` **6,209,231 B ≈ 5.92 MiB**（未触 10 MB 红线）。
 
-预览图口径：
+预览图口径（两阶段均已交付）：
 - `output/arke-layout-preview.html` / `.png`：**设计预览，非真机渲染**，
   页眉与斜向水印均明确标注，仅用于布局与配色评审；
-- 真机预览图须在 CI 构建成功后下载 `ZSDesk-full-x64` 产物，
-  在本机运行 `--core-ui` 并对真实窗口截图，作为最终交付预览。
+- `output/arke-layout-real.png`：**真机渲染截图**，来自 CI run `53089814818`
+  的 `ZSDesk-full-x64` 便携包在本机运行 `--core-ui` 后的真实 1500×1000 窗口
+  （1200×800 DIP @ 125% 缩放）。可见 48px 置顶标签栏、240px 侧栏、6px 分隔条、
+  收藏夹 4 卡、驱动器 2 列 5 卡与容量条，布局与配色符合预期。
+
+**真机仍待确认项（U06，如实披露）**：
+1. 当前测试机未安装 Segoe Fluent Icons 字体，自绘区图标显示为方框占位，
+   不影响布局与文字渲染；
+2. 模拟鼠标拖拽分隔条未触发 `ui_widget_set_size` 宽度变化，
+   `ui_custom_on_mouse_*` 的坐标原点、`button` 语义与 `ui_widget_set_size`
+   在 flex 布局中的生效条件仍需真机探针核实；侧栏宽度夹取与平滑插值纯逻辑单测已通过。

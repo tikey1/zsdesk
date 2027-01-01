@@ -12,7 +12,7 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 >
 > **M1 Core UI 业务装配已完成**：`--core-ui` 开关化通道（默认 Win32/ZSUI 路径不动）、D14 系统强调色注入（`ui_theme_set_mode → ui_theme_set_accent_hex → 注入 :root → load_page`）、页面 / 文件列表 / 导航树 / Shell 桥与 29 句柄（main 23 + preview 6）重建协议均已装配；观感补强（T04）见下文「观感补强」小节。
 >
-> **v3 Arke 布局（2027-01-01，待 CI 验收）**：标签页置顶（48px 单层 `top_strip`）、侧边栏 6px 分隔条连续拖拽调宽（180–420 DIP，内容区保底 380 DIP）、收藏夹 4 卡与驱动器 2 列卡片。布局 / 溢出几何 / 容量条 / 平滑插值算法直接移植自 `SnakyWarrior/fluent-rust`（MIT，`Copyright (c) 2026 Lemxy`），逐文件头与 `THIRD-PARTY-NOTICES.txt` §3 署名；Arke 仅作布局参照，零代码/素材复制。静态资产 `assets/main.uix` v3（模板体 30 元素）与 `assets/ui-ids.json` v4（29 唯一 id）及四方门禁、Rust `MAIN_IDS` 已同步。设计预览见 `output/arke-layout-preview.png`（**非真机渲染**），真机截图待 CI 构建后采集，详见 `docs/24-ARKE-LAYOUT-V3.md`。
+> **v3 Arke 布局（2027-01-01，CI run `53089814818` 三 job 全绿）**：标签页置顶（48px 单层 `top_strip`）、侧边栏 6px 分隔条连续拖拽调宽（180–420 DIP，内容区保底 380 DIP）、收藏夹 4 卡与驱动器 2 列卡片。布局 / 溢出几何 / 容量条 / 平滑插值算法直接移植自 `SnakyWarrior/fluent-rust`（MIT，`Copyright (c) 2026 Lemxy`），逐文件头与 `THIRD-PARTY-NOTICES.txt` §3 署名；Arke 仅作布局参照，零代码/素材复制。静态资产 `assets/main.uix` v3（模板体 30 元素）与 `assets/ui-ids.json` v4（29 唯一 id）及四方门禁、Rust `MAIN_IDS` 已同步。预览图：`output/arke-layout-preview.png`（设计图，非真机渲染）与 `output/arke-layout-real.png`（CI 产物真机截图）；U06 拖拽真机探针待确认，详见 `docs/24-ARKE-LAYOUT-V3.md`。
 >
 > **已知限制（如实披露）**：
 > ① 真机渲染 / 29 句柄 / U05~U12 探针**仍未验收** —— `docs/13-UIX-FIRST-RENDER-CHECKLIST.md` 清单尚未在真机执行；v3 Arke 布局的 `ui_custom_on_mouse_*` 坐标原点与 `ui_widget_set_size` 生效语义亦待真机探针确认；
@@ -71,7 +71,7 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 | `docs/10-FORK-ROADMAP-COREUI.md` | 改造路线图、硬冲突、分阶段计划、工程规范 |
 | `docs/16-ENGINEERING-DISCIPLINE.md` | 对标工程纪律（借鉴 rustyfiles / Arke 的纪律与验证口径，不移植引擎与跑分） |
 | `docs/24-ARKE-LAYOUT-V3.md` | v3 Arke 布局、29 句柄契约、fluent-rust MIT 移植清单与预览图口径 |
-| `output/arke-layout-preview.html` / `.png` | 布局设计预览（标注「非真机渲染」；真机截图另采） |
+| `output/arke-layout-preview.html` / `.png` / `arke-layout-real.png` | 布局设计预览（标注「非真机渲染」）与 CI 产物真机截图 |
 | `assets/*.uix`、`assets/themes.json` | 静态布局与主题 token（遵守 D-15：只声明布局 / 样式 / token，无事件属性、无业务脚本） |
 | `README-FORK.md` | 本文件 |
 
