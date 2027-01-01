@@ -47,7 +47,10 @@
 
   /* 工作区：可调节侧边栏 | 分隔条 | 内容（右侧预览窗格已取消） */
   .workspace { flex: 1; flex-direction: row; }
-  .nav-host { width: 240px; background: var(--app-sidebar-bg); }
+  /* 侧栏宽度由 Rust 侧 ui_widget_set_width 单一事实源驱动（默认 240），
+     **不得**在这里写 width：core-ui 在 hover/pressed 重算样式时会按 CSS 覆盖 fixedW，
+     拖拽调宽后第一次悬停/点击侧栏就会被打回 CSS 宽度（v6 回归实测）。 */
+  .nav-host { background: var(--app-sidebar-bg); }
   .splitter { width: 6px; background: var(--app-divider); align-self: stretch; flex-shrink: 0; }
   .content { flex: 1; flex-direction: column; background: var(--app-content-bg); }
 

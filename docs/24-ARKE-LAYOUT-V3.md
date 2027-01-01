@@ -339,3 +339,29 @@ ghboke/core-ui 源码（pin `1840d68`）确认两条关键事实：
 - 单测：`sidebar::tests::fav_cell_label_is_centered_under_icon`（4 格逐一断言
   文字中线 = 图标中线 = 格子中线、文字在图标下方且不越界、与 `favorite_hit` 同划分）、
   `tiles::tests::fav_card_label_is_centered_below_badge`。
+
+### 12.2 连续操作回归发现并修复：拖宽后点击/悬停侧栏宽度回弹 240
+
+连续操作回归（先拖拽调宽、再点击侧栏项）实测：拖拽后侧栏宽度正常（如 309.6 DIP），
+但随后第一次点击侧栏任意项（鼠标移入 `nav_host`）宽度立刻回弹到 240 DIP
+（截图中分隔线 x 由 313.6 回到 244）。用 core-ui 命名管道 `debug_server` 最小复现：
+
+```
+widget nav_host → rect [0,57,240,763] fixedW 240
+drag_to 247 400 327 400 → widget nav_host → rect [0,57,390,763] fixedW 389.6
+click_at 96 435         → widget nav_host → rect [0,57,240,763] fixedW 240   ← 回弹
+```
+
+根因（core-ui 源码 `page/widget_factory.cpp::ApplyCommonStyle`）：hover / pressed
+状态位变化时 `Widget::RefreshCssState → RecomputeStyleNow` 重放 CSS 到 widget，
+`.nav-host { width: 240px }` 每次都会把 `fixedW` 写回 240，覆盖拖拽期间
+`ui_widget_set_size` 写入的宽度。修复（Rust 侧，无需新增 core-ui 补丁）：
+
+- `assets/main.uix`：`.nav-host` **删除 `width: 240px`**（只保留背景），并在注释
+  里写明侧栏宽度由 Rust 单一事实源驱动、CSS 不得再写 width；
+- `crates/zsdesk-coreui`：loader 表新增 `ui_widget_set_width` 绑定，safe 层新增
+  `set_widget_width(widget, width)`（**仅设宽**，不再用 `set_widget_size` 把当前
+  高度顺便钉进 `fixedH`，窗口缩放时侧栏高度仍由布局拉伸）；
+- `crates/zsdesk-ui/src/coreui/host.rs`：`attach_callbacks` 每次挂载（含页面重建
+  后的重挂）按 `sidebar_width` 写入当前宽度；`splitter_mouse` 拖拽改走
+  `set_widget_width`（探针日志字段相应改为 `set_widget_width width=…`）。

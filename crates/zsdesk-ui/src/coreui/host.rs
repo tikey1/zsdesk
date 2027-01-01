@@ -309,8 +309,9 @@ fn splitter_mouse(
                 nav.set_width(width);
             }
             let rect = core.widget_rect(state.nav_widget);
-            ui_probe(format_args!("set_widget_size width={width} nav_rect={rect:?}"));
-            core.set_widget_size(state.nav_widget, width, rect.height());
+            ui_probe(format_args!("set_widget_width width={width} nav_rect={rect:?}"));
+            // 仅设宽：不钉 height（fixedH 保持 auto，窗口缩放时高度仍由布局拉伸）。
+            core.set_widget_width(state.nav_widget, width);
             core.invalidate_window(state.window);
         }
     }
@@ -419,6 +420,19 @@ impl CoreUiHost {
         let window = self.context.window;
         let nav_widget = self.context.get("nav_host");
         let root_widget = self.core.page_root(self.context.page);
+        // 侧栏宽度单一事实源在 Rust（`sidebar_width`）：`.nav-host` 故意不写
+        // CSS `width` —— core-ui 在 hover / pressed 状态变化时按 CSS 重算样式，
+        // CSS 里的固定 width 会把拖拽后的 `fixedW` 打回 240px（v6 连续操作
+        // 回归发现：拖宽后第一次点击/悬停侧栏即回弹）。每次挂载（含页面重建
+        // 后的重挂）在这里把当前宽度写回控件，写在打印 rect 之前便于探针核对。
+        if let Some(w) = nav_widget {
+            let width = self
+                .sidebar_width
+                .lock()
+                .map(|v| *v)
+                .unwrap_or(crate::coreui::sidebar::NAV_DEFAULT_W);
+            self.core.set_widget_width(w, width);
+        }
         ui_probe(format_args!(
             "attach: nav={nav_widget:?} splitter={:?} root={root_widget:?} window={window:?}",
             self.context.get("splitter"),

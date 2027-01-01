@@ -441,6 +441,17 @@ impl CoreUi {
         unsafe { (self.api.widget_set_size)(widget, width, height) }
     }
 
+    /// 仅设置控件宽度（`fixedH` 不动，高度继续由布局拉伸决定）。
+    ///
+    /// 侧栏宽度必须走这条：`set_widget_size` 会把当前高度一并钉进 `fixedH`，
+    /// 窗口缩放后侧栏高度不再跟随；且 core-ui 在 hover / pressed 状态变化时
+    /// 会按 CSS 重算样式（`ApplyCommonStyle`），只要 CSS 里写了 `width` 就会把
+    /// `fixedW` 重置回 CSS 值 —— 因此 `.nav-host` 不写 CSS width，宽度单一
+    /// 事实源在 Rust 侧（`sidebar_width`），每次挂载/拖拽都用本函数写入。
+    pub fn set_widget_width(&self, widget: UiWidget, width: f32) {
+        unsafe { (self.api.widget_set_width)(widget, width) }
+    }
+
     /// 设置控件可见性（不得在 draw 回调中调用）。
     pub fn set_widget_visible(&self, widget: UiWidget, visible: bool) {
         unsafe { (self.api.widget_set_visible)(widget, i32::from(visible)) }

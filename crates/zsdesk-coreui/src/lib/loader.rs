@@ -180,6 +180,9 @@ define_required_api! {
     widget_get_visible: unsafe extern "C" fn(UiWidget) -> i32 = "ui_widget_get_visible",
     widget_get_enabled: unsafe extern "C" fn(UiWidget) -> i32 = "ui_widget_get_enabled",
     widget_set_size: unsafe extern "C" fn(UiWidget, f32, f32) = "ui_widget_set_size",
+    // 仅设宽（不锁高）：侧栏拖拽调宽专用。ui_widget_set_size 会连 fixedH
+    // 一起钉死（窗口缩放后高度不再跟随），宽度单一事实源应走这条。
+    widget_set_width: unsafe extern "C" fn(UiWidget, f32) = "ui_widget_set_width",
     widget_set_tooltip: unsafe extern "C" fn(UiWidget, *const u16) = "ui_widget_set_tooltip",
     label_set_text: unsafe extern "C" fn(UiWidget, *const u16) = "ui_label_set_text",
     widget_set_cursor: unsafe extern "C" fn(UiWidget, i32) = "ui_widget_set_cursor",
