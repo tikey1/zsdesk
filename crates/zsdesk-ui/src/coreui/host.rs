@@ -497,7 +497,7 @@ mod tests {
             for c in [p.bg, p.toolbar, p.sidebar, p.card, p.card_border, p.drive_bar, p.text, p.text_secondary, p.divider] {
                 assert_eq!(c.a, 1.0);
             }
-            assert_eq!(p.drive_bar.r, if dark { 0xF2 / 255.0 } else { 0xE8 / 255.0 });
+            assert_eq!(p.drive_bar.r, if dark { 0xF2_f32 / 255.0 } else { 0xE8_f32 / 255.0 });
         }
     }
 }

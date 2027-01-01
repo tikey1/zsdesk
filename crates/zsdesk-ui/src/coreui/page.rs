@@ -283,8 +283,8 @@ mod tests {
         assert_eq!(MAIN_IDS.len(), 23);
         assert_eq!(PREVIEW_IDS.len(), 6);
         assert_eq!(MAIN_IDS.len() + PREVIEW_IDS.len(), TOTAL_HANDLES);
-        let main: BTreeSet<_> = MAIN_IDS.iter().collect();
-        let preview: BTreeSet<_> = PREVIEW_IDS.iter().collect();
+        let main: BTreeSet<_> = MAIN_IDS.iter().copied().collect();
+        let preview: BTreeSet<_> = PREVIEW_IDS.iter().copied().collect();
         assert_eq!(main.len(), 23);
         assert_eq!(preview.len(), 6);
         assert!(main.is_disjoint(&preview));
