@@ -305,11 +305,11 @@ impl CoreUiHost {
         let accent = resolve_accent(&themes_json, mode);
         eprintln!("{}", accent.log_line());
 
-        // 字体：调用系统默认字体（NONCLIENTMETRICS.iMessageFont，随系统区域设置，
+        // 字体：调用系统默认字体（SPI_GETICONTITLELOGFONT，随系统区域设置，
         // 中文系统为 "Microsoft YaHei UI"、英文系统为 "Segoe UI"）。读不到时
         // 不覆盖，保持库默认 "Segoe UI"。拉丁文走默认字体，CJK 范围显式映射到
-        // 系统消息字体；两步都必须先于 load_page（spec/ffi-core-ui.md 契约 2）。
-        if let Some(font) = zsdesk_coreui::safe::system_message_font() {
+        // 系统字体；两步都必须先于 load_page（spec/ffi-core-ui.md 契约 2）。
+        if let Some(font) = zsdesk_coreui::safe::system_default_font() {
             core.set_default_font(Some(&font));
             core.set_cjk_font(None, Some(&font));
         }
