@@ -4,7 +4,7 @@
 2026-11-15 同步上游 v0.3.12 `cb465e8`，2026-11-30 同步上游 v0.4.5 `9fbb767`，
 2026-12-07 同步上游 **v0.4.6** `df610ab`，2026-12-12 同步上游 **v0.4.7** `498a75f`，
 2026-12-21 同步上游 **v0.5.1** `4b63704`，2026-12-31 同步上游 **v0.5.8** `5f5ecbe`），
-用于把 UI 从 ZSUI 迁移到 Core UI、把图片预览与 GuoheView 强关联，并采用
+用于把 UI 从 ZSUI 迁移到 [Core UI](https://github.com/ghboke/core-ui)、把图片预览与 GuoheView 强关联，并采用
 Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能，桌面格子（desktop fences）
 相关代码已按用户要求移除**（2026-11-30）。
 
@@ -97,6 +97,8 @@ Windows 10 / WinUI 3 / Fluent 风格。**本 fork 仅保留文件管理器功能
 上游 `scripts/package.ps1` 本身已是 x64-only：强制校验 Visual C++ x64 Redistributable（C++ v14 运行库），并生成逐文件 `bytes + SHA-256` manifest；本 fork 已移除其中的 Everything engine pin 校验（不随包集成 Everything）。CI 需从「多 edition 并行」收窄为「仅 full x64」，详见路线图 §3.6 / §4。
 
 ## 注意事项
+
+- **Core UI 源码**：[`ghboke/core-ui`](https://github.com/ghboke/core-ui) —— UI 运行库 `core-ui.dll` 的上游源码仓库。本 fork 的 CI（`core-ui` job）按 `packaging/core-ui-revision.txt` 钉住的 revision（当前 `1840d689`）从该仓库源码构建（clang-cl + Ninja），Rust 侧以 LoadLibrary 动态加载（D09），FFI 契约见 `spec/ffi-core-ui.md`。
 
 - 上游 `zsdesk-ui` 与 `zsdesk-app` 依赖仓库外的 `zsui`（`../../../zsui`，MPL-2.0）；CI 通过额外 checkout `qiu7824/zsui` 满足。本地单独 clone 本仓库无法直接编译，需要按 `.github/workflows/build.yml` 的方式同时准备 ZSUI。
 - fork 的 GitHub Actions 默认未启用，需在仓库 Actions 页面手动开启。
