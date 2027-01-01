@@ -26,7 +26,11 @@
    `<custom id="search_badge">` + `<input id="search">`。
 4. **预览窗格保持折叠**（`width: 0px`），保留 6 个 id。
 
-## 3. 四方同步契约（现行值）
+## 3. 四方同步契约（v3/v4 历史快照）
+
+> 2027-01-01 第四轮（§11）取消右侧预览窗格后，**现行契约为 v5**：
+> `main.uix` 模板体 **24** 元素、`ui-ids.json` version 5 / total **23**（main **17** + preview 6）、
+> `page.rs` `MAIN_IDS` 17 / `TOTAL_HANDLES` 23。下表为 v3 当轮值，保留作历史记录。
 
 | 项 | v2（历史） | v3（现行） |
 |---|---|---|
@@ -225,3 +229,90 @@ ghboke/core-ui 源码（pin `1840d68`）确认两条关键事实：
   复现方法：`drag_to` vs 真实点击差异），或在 fork 补丁内修（需先最小复现定位）。
 - 探针日志与 debug server 均为 `ZSDESK_UI_PROBE=1` 门控，默认零开销，随构建保留
   以支持上游协作。
+
+### 10.4 更正（2027-01-01 第四轮）：10.2-3/10.2-4 的结论作废
+
+第四轮用「前置激活 + core-ui 侧 WndProc/OnMouseDown/Contains 三级探针」复测，
+**真实输入 down/move/up 全部正常派发**，10.3 的「core-ui 库真实输入 down 派发缺陷」
+结论**不成立**，予以撤回。关键证据（`ZSDESK_UI_PROBE=1` 构建，CI run `53119040582`）：
+
+```
+[ui-probe] wndproc LBUTTONDOWN lp=(309,512) dpi=1.25
+[ui-probe] OnMouseDown x=309.0 y=512.0 dx=247.2 dy=409.6
+[ui-probe] OnMouseDown hit=...9D0 id=splitter custom=1 rect=(244.0,57.0,250.0,763.0)
+[ui-probe] CustomWidget::OnMouseDown id=splitter e=(247.2,409.6) rect=(244.0,57.0,250.0,763.0) contains=1 cb=1
+[ui-probe] splitter_mouse phase=Down button=1 x=247.2
+[ui-probe] splitter_mouse phase=Move button=1 x=256.8 → set_widget_size width=249.6
+...（连续拖到 x=356.8 → width=349.6）
+[ui-probe] wndproc LBUTTONUP lp=(446,512)
+[ui-probe] splitter_mouse phase=Up button=0 x=356.8
+```
+
+- 真实鼠标点击侧栏行：`wndproc LBUTTONDOWN → OnMouseDown → hit id=nav_host → 
+  CustomWidget::OnMouseDown contains=1 cb=1` —— 应用回调被正常调用；
+- **前轮失败的真实原因**：探针脚本的 `SetForegroundWindow` 被 Windows 前台锁
+  静默拒绝，目标窗口并未真正激活/置前，鼠标点到了别的窗口，导致「down 不达」假象
+  （hover 能派发是因为鼠标确实移到了该窗口的放大区域，两轮脚本光标落点不同）。
+  第四轮脚本改用 `AttachThreadInput + BringWindowToTop + SetForegroundWindow`
+  并 `GetClientRect/ClientToScreen` 精确换算坐标后全部通过；
+- **结论**：U06 的拖拽失效在第二轮修完 `btn` 布尔语义与窗口绝对坐标后**已实际闭环**
+  （本轮真机实测侧栏拖宽 240 → 349.6 DIP），无需向 core-ui 提 issue，也无需库内补丁；
+- 教训（写进探针协议）：真机鼠标实验前必须先验证窗口确为前台
+  （`GetForegroundWindow() == hwnd` 否则中止），不能用「down 没日志」直接推断库缺陷。
+
+
+## §11 第四轮：取消右侧预览窗格 · 图标居中 · 侧栏点击反馈（2027-01-01）
+
+### 11.1 右边栏取消，仅保留左边栏
+
+用户要求「右边栏取消，仅保留左边栏」。真机截图中右侧白色窄栏即 `preview_host`
+（`<div class="preview-host">`，CSS `width: 0px` 未生效：子 `<custom id="preview_image">`
+的 `SizeHint` 在 `fixedW=0` 时返回 100px，把容器撑开到 ~115px）。处理：
+
+- `assets/main.uix`：删除 `preview_host` 容器 + `preview_image` + 4 个
+  `preview_host_*` 元信息 label（共 6 个元素）及 3 条 CSS 规则；模板体 30 → **24** 元素；
+- 契约升级 **v5**：`assets/ui-ids.json` version 5 / total **23**（main **17** + preview 6）；
+  `page.rs` `MAIN_IDS` 23 → 17、`TOTAL_HANDLES` 29 → 23；
+  `scripts/gates/uix_tag_check.py` / `qa_uix_verify.py` 期望值同步（元素 24 / id 17）；
+- `preview.uix` 独立页与其 6 个 id 保留不动（`PREVIEW_IDS` 不变）；
+- 真机验证：`list_host` 右边界由 ~1090 变为 1200（贴窗口右缘），右侧白栏消失。
+
+### 11.2 图标图案居中
+
+上一轮 `ui_draw_text_family` 只透传 `family`，水平对齐写死 `DWRITE_TEXT_ALIGNMENT_LEADING`
+（左对齐）→ 24px 盒子里 16px 字形贴左，视觉「太偏左」。修复：
+
+- core-ui 补丁 `ui_draw_text_family` 增加 `int align` 参数（DWRITE_TEXT_ALIGNMENT 口径，
+  `TextStyle.alignment` 与 `Renderer::DrawText(..., align, ...)` 都透传）；
+- `api.rs` 新增 `TEXT_ALIGN_LEADING/TRAILING/CENTER`（0/1/2）；
+- `safe::draw_text_family` 同步签名；`coreui::draw_glyph` 统一传 `TEXT_ALIGN_CENTER`；
+- 垂直方向沿用 `DWRITE_PARAGRAPH_ALIGNMENT_CENTER`（原本就垂直居中）；
+- 真机像素测量：桌面徽标（32 DIP 蓝底 40×40 px，字形白色像素 bbox 23×23 px）
+  字形中心与徽标中心偏移 **(0.0, 0.0) px**（居中前水平偏左约 8 px）。
+
+### 11.3 点击侧栏图标无反应
+
+两层原因，都已修：
+
+1. **选中态只画了「主页」一行**：`sidebar.rs` 的 Link / Drive 行不消费 `selected`，
+   收藏夹网格则因 `items` 里没有 `ItemKind::Favorite` 条目而**根本没画**（收藏夹标题
+   占了 144px 空白）。点击后 `selected` 变了但屏幕无任何变化 → 表现为「无反应」：
+   - 收藏夹行改为「32px 标题 + 2×2 网格」并真实绘制（`draw_favorites_grid`），
+     行高 `HEAD_H + grid_h`；
+   - 收藏夹格子支持独立命中（`favorite_hit`，返回格子下标）与 hover / 选中底色；
+   - Link / Drive 行补选中底色 + 左侧强调条；`SidebarModel` 新增 `hover_fav`；
+2. **点击后没有可见投影**：`nav_mouse` 现在选中后调用 `ui_label_set_text`
+   更新 `<label id="breadcrumb">`（`主页` / `主页 > 软件 (D:)` / `主页 > 收藏夹 > 桌面`）
+   并 `invalidate_window`；`loader.rs` / `safe.rs` 新增 `ui_label_set_text` 绑定。
+3. 另经真机探针核实：真实鼠标 down/move/up 派发本身正常（见 §10.4），
+   点击 `主页` → `nav_host` 回调、点击驱动器行 → 选中高亮 + 面包屑 **实测生效**。
+
+### 11.4 本轮 CI 与验证
+
+- `39f519b`（E0502 修复 + 收藏夹网格）run `53119040582` **三 job 全绿**
+  （core-ui 源码构建 / Rust 编译测试 / 便携包组装）；
+- 真机验证（run `53119040582` 产物）：右侧预览栏消失、收藏夹 2×2 网格可见、
+  点击「软件 (D:)」选中高亮 + 面包屑变化、真实拖动分隔条 240 → 349.6 DIP、
+  图标字形像素级居中；
+- 探针脚本沉淀：`%TEMP%\zsdesk_u06_down.py`（前置激活校验 + AttachThreadInput +
+  ClientToScreen 换算 + 真实 mouse_event）。

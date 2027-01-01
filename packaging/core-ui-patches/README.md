@@ -6,7 +6,8 @@ CI 的 `core-ui` job 在 checkout 上游后、cmake 配置前按文件名序依�
 
 ## 0001-ui_draw_text_family-icon-font-api.patch
 
-**目的**：修复自绘 Fluent 图标（U+E700 区段 PUA 字形）显示为方框。
+**目的**：修复自绘 Fluent 图标（U+E700 区段 PUA 字形）显示为方框，并让图标
+字形在盒子内**水平居中**（默认 leading 会靠左偏）。
 
 **根因**：这些私有区字形没有系统字体 fallback。fork 已把默认字体切到
 `system_default_font()`（中文系统 = Microsoft YaHei UI），YaHei 不含 PUA
@@ -14,14 +15,15 @@ CI 的 `core-ui` job 在 checkout 上游后、cmake 配置前按文件名序依�
 `Renderer::DrawText` 本就支持 `family` 参数（`TextStyle.font_family`），
 只是 C API 未暴露。
 
-**改动**（+23 行，零行为变化）：
-- `include/ui_core.h`：新增 `ui_draw_text_family(ctx, text, rect, color, size, family)` 声明；
-- `src/ui/ui_api.cpp`：实现 —— `family` 为 NULL/空串时与 `ui_draw_text` 完全一致；
-  非空时透传到 `TextStyle.font_family`（DisplayList 路径）与
-  `Renderer::DrawText(..., family)`（即时路径）。
+**改动**（+26 行，零行为变化）：
+- `include/ui_core.h`：新增 `ui_draw_text_family(ctx, text, rect, color, size, align, family)`
+  声明（`align` 为 `DWRITE_TEXT_ALIGNMENT` 口径：0=leading / 1=trailing / 2=center）；
+- `src/ui/ui_api.cpp`：实现 —— `family` 为 NULL/空串时走默认字体链，`align` 透传到
+  `TextStyle.alignment`（DisplayList 路径）与 `Renderer::DrawText(..., (DWRITE_TEXT_ALIGNMENT)align, ...)`
+  （即时路径），垂直方向保持 `DWRITE_PARAGRAPH_ALIGNMENT_CENTER`。
 
 **消费方**：`zsdesk-coreui::safe::{draw_text_family, icon_font_family}` 与
-`zsdesk-ui::coreui::draw_glyph`（20 个图标绘制点）。字体族探测按
+`zsdesk-ui::coreui::draw_glyph`（20 个图标绘制点，统一传 `TEXT_ALIGN_CENTER`）。字体族探测按
 `%SystemRoot%\Fonts` 下 `segflui.ttf`（Win11 "Segoe Fluent Icons"）→
 `segmdl2.ttf`（Win10 "Segoe MDL2 Assets"）顺序，进程内 OnceLock 缓存。
 
