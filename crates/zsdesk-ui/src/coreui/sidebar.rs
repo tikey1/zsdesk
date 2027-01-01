@@ -147,7 +147,7 @@ impl SidebarModel {
         let mut out = Vec::with_capacity(self.items.len());
         let grid_h = ((self.favorites.len() + 1) / 2) as f32 * FAV_CELL_H;
         for item in &self.items {
-            let h = if item.id == "favorites" { grid_h } else { self.row_height(item) };
+            let h = if item.id == "favorites" { HEAD_H + grid_h } else { self.row_height(item) };
             out.push(UiRect { left: rect.left, top: y, right: rect.right, bottom: y + h });
             y += h;
         }
@@ -164,7 +164,8 @@ impl SidebarModel {
         let idx = self.items.iter().position(|i| i.id == "favorites")?;
         let rows = self.row_rects(rect);
         let r = *rows.get(idx)?;
-        if x < r.left + 8.0 || x >= r.right - 8.0 || y < r.top || y >= r.bottom {
+        let grid_top = r.top + HEAD_H;
+        if x < r.left + 8.0 || x >= r.right - 8.0 || y < grid_top || y >= r.bottom {
             return None;
         }
         let cell_w = (r.width() - 16.0) / 2.0;
@@ -172,7 +173,7 @@ impl SidebarModel {
             return None;
         }
         let col = ((x - (r.left + 8.0)) / cell_w).floor() as isize;
-        let row = ((y - r.top) / FAV_CELL_H).floor() as isize;
+        let row = ((y - grid_top) / FAV_CELL_H).floor() as isize;
         if !(0..2).contains(&col) || row < 0 {
             return None;
         }
@@ -190,6 +191,33 @@ impl SidebarModel {
             return None;
         }
         self.row_rects(rect).iter().position(|r| y >= r.top && y < r.bottom)
+    }
+
+    /// 2×2 收藏夹网格：彩色圆角徽标 + 下方名称；格子支持悬停/选中底。
+    fn draw_favorites_grid(&self, core: &CoreUi, ctx: UiDrawCtx, grid: UiRect, pal: &ArkePalette) {
+        let cell_w = (grid.width() - 16.0) / 2.0;
+        if cell_w <= 0.0 {
+            return;
+        }
+        let selected_fav = self.selected_favorite();
+        for (k, (label, glyph, badge)) in self.favorites.iter().enumerate() {
+            let col = k % 2;
+            let row = k / 2;
+            let cx = grid.left + 8.0 + col as f32 * cell_w;
+            let cy = grid.top + row as f32 * FAV_CELL_H;
+            let cell = UiRect { left: cx + 2.0, top: cy + 2.0, right: cx + cell_w - 2.0, bottom: cy + FAV_CELL_H - 2.0 };
+            let is_sel = selected_fav == Some(k);
+            let is_hover = self.hover_fav == Some(k);
+            if is_sel || is_hover {
+                let bg = if is_sel { pal.pressed } else { pal.hover };
+                core.draw_fill_rounded_rgba(ctx, cell, 8.0, bg.r, bg.g, bg.b, bg.a);
+            }
+            let icon = UiRect { left: cx + cell_w / 2.0 - 16.0, top: cy + 8.0, right: cx + cell_w / 2.0 + 16.0, bottom: cy + 40.0 };
+            core.draw_fill_rounded_rgba(ctx, icon, 6.0, f32::from(badge[0]) / 255.0, f32::from(badge[1]) / 255.0, f32::from(badge[2]) / 255.0, 1.0);
+            crate::coreui::draw_glyph(core, ctx, glyph, icon, UiColor::rgb(1.0, 1.0, 1.0), 18.0);
+            let label_rect = UiRect { left: cx, top: cy + 44.0, right: cx + cell_w, bottom: cy + FAV_CELL_H };
+            core.draw_text(ctx, label, label_rect, pal.text, 12.0);
+        }
     }
 
     /// 绘制侧栏；返回绘制的行/组数。
@@ -214,33 +242,21 @@ impl SidebarModel {
                 }
                 ItemKind::Section => {
                     let glyph = if item.id == "favorites" { "\u{E841}" } else if item.id == "this_pc" { "\u{E7F4}" } else { "\u{E968}" };
-                    crate::coreui::draw_glyph(core, ctx, glyph, UiRect { left: r.left + 12.0, top: r.top, right: r.left + 36.0, bottom: r.bottom }, pal.text_secondary, 14.0);
-                    core.draw_text(ctx, &item.label, UiRect { left: r.left + 36.0, top: r.top, right: r.right - 12.0, bottom: r.bottom }, pal.text, 14.0);
+                    let head = if item.id == "favorites" {
+                        UiRect { left: r.left, top: r.top, right: r.right, bottom: r.top + HEAD_H }
+                    } else {
+                        *r
+                    };
+                    crate::coreui::draw_glyph(core, ctx, glyph, UiRect { left: head.left + 12.0, top: head.top, right: head.left + 36.0, bottom: head.bottom }, pal.text_secondary, 14.0);
+                    core.draw_text(ctx, &item.label, UiRect { left: head.left + 36.0, top: head.top, right: head.right - 12.0, bottom: head.bottom }, pal.text, 14.0);
+                    if item.id == "favorites" {
+                        let grid = UiRect { left: r.left, top: r.top + HEAD_H, right: r.right, bottom: r.bottom };
+                        self.draw_favorites_grid(core, ctx, grid, pal);
+                    }
                 }
                 ItemKind::Favorite | ItemKind::Link => {
                     if item.kind == ItemKind::Favorite {
-                        // 2×2 收藏夹网格：彩色圆角徽标 + 下方名称
-                        let cell_w = (r.width() - 16.0) / 2.0;
-                        let selected_fav = self.selected_favorite();
-                        for (k, (label, glyph, badge)) in self.favorites.iter().enumerate() {
-                            let col = k % 2;
-                            let row = k / 2;
-                            let cx = r.left + 8.0 + col as f32 * cell_w;
-                            let cy = r.top + row as f32 * FAV_CELL_H;
-                            // 格子选中/悬停底（点击反馈：选中格底色 + 强调条）
-                            let cell = UiRect { left: cx + 2.0, top: cy + 2.0, right: cx + cell_w - 2.0, bottom: cy + FAV_CELL_H - 2.0 };
-                            let is_sel = selected_fav == Some(k);
-                            let is_hover = self.hover_fav == Some(k);
-                            if is_sel || is_hover {
-                                let bg = if is_sel { pal.pressed } else { pal.hover };
-                                core.draw_fill_rounded_rgba(ctx, cell, 8.0, bg.r, bg.g, bg.b, bg.a);
-                            }
-                            let icon = UiRect { left: cx + cell_w / 2.0 - 16.0, top: cy + 8.0, right: cx + cell_w / 2.0 + 16.0, bottom: cy + 40.0 };
-                            core.draw_fill_rounded_rgba(ctx, icon, 6.0, f32::from(badge[0]) / 255.0, f32::from(badge[1]) / 255.0, f32::from(badge[2]) / 255.0, 1.0);
-                            crate::coreui::draw_glyph(core, ctx, glyph, icon, UiColor::rgb(1.0, 1.0, 1.0), 18.0);
-                            let label_rect = UiRect { left: cx, top: cy + 44.0, right: cx + cell_w, bottom: cy + FAV_CELL_H };
-                            core.draw_text(ctx, label, label_rect, pal.text, 12.0);
-                        }
+                        self.draw_favorites_grid(core, ctx, *r, pal);
                     } else {
                         let indent = 12.0 + f32::from(item.indent) * 16.0;
                         let row = UiRect { left: r.left + 4.0, top: r.top, right: r.right - 4.0, bottom: r.bottom };
@@ -336,9 +352,12 @@ mod tests {
         let r = rect(240.0);
         let fav_row = m.row_rects(r)[1];
         let cell_w = (fav_row.width() - 16.0) / 2.0;
-        assert_eq!(m.favorite_hit(r, fav_row.left + 8.0 + cell_w * 0.5, fav_row.top + 20.0), Some(0));
-        assert_eq!(m.favorite_hit(r, fav_row.left + 8.0 + cell_w * 1.5, fav_row.top + FAV_CELL_H + 20.0), Some(3));
-        assert_eq!(m.favorite_hit(r, fav_row.left + 2.0, fav_row.top + 20.0), None);
+        let top = fav_row.top + HEAD_H;
+        assert_eq!(m.favorite_hit(r, fav_row.left + 8.0 + cell_w * 0.5, top + 20.0), Some(0));
+        assert_eq!(m.favorite_hit(r, fav_row.left + 8.0 + cell_w * 1.5, top + FAV_CELL_H + 20.0), Some(3));
+        assert_eq!(m.favorite_hit(r, fav_row.left + 2.0, top + 20.0), None);
+        // 标题行不是格子
+        assert_eq!(m.favorite_hit(r, fav_row.left + 8.0 + cell_w * 0.5, fav_row.top + 10.0), None);
     }
 
     #[test]

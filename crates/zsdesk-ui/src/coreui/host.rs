@@ -215,7 +215,7 @@ fn nav_mouse(
                     ItemKind::Section if id == "favorites" => {
                         // 收藏夹标题行本身不可选，选中其下的具体格子。
                         if let Some(k) = guard.favorite_hit(rect, x, y) {
-                            if let Some((fav_label, _, _)) = guard.favorites.get(k) {
+                            if let Some((fav_label, _, _)) = guard.favorites.get(k).cloned() {
                                 guard.selected = Some(format!("fav_{k}"));
                                 crumb = Some(format!("主页 > 收藏夹 > {fav_label}"));
                             }
