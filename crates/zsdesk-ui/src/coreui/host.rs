@@ -175,7 +175,7 @@ fn nav_mouse(
     core: &CoreUi,
     x: f32,
     y: f32,
-    _button: i32,
+    button: i32,
     phase: MousePhase,
 ) -> i32 {
     let Ok(mut guard) = state.model.lock() else { return 0 };
