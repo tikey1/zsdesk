@@ -43,7 +43,16 @@ pub(crate) fn draw_glyph(
     font_size: f32,
 ) {
     match zsdesk_coreui::safe::icon_font_family() {
-        Some(family) => core.draw_text_family(ctx, glyph, rect, color, font_size, family),
+        // 水平居中：图标字形必须画在盒子中心（默认 leading 会靠左偏）。
+        Some(family) => core.draw_text_family(
+            ctx,
+            glyph,
+            rect,
+            color,
+            font_size,
+            zsdesk_coreui::api::TEXT_ALIGN_CENTER,
+            family,
+        ),
         None => core.draw_text(ctx, glyph, rect, color, font_size),
     }
 }

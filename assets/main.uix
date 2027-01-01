@@ -23,9 +23,11 @@
     4. 主区地址栏 <label id="breadcrumb"> 文本投影 + <custom id="search_badge">
        + <input id="search">；<custom id="list_host"> 绘制收藏夹 4 卡与驱动器
        2 列卡片（Arke 布局参照，零 Arke 代码/素材复制）。
-    5. 预览窗格维持折叠（width: 0px）但保留全部 id，句柄协议 29 = main 23 + preview 6。
+    5. 右侧预览窗格取消（2027-01-01 第三轮用户要求：右边栏取消，仅保留左边栏）：
+       删除 preview_host 容器 + preview_image + 4 个 preview_host_* 元信息 label；
+       句柄协议 23 = main 17 + preview 6（preview.uix 独立页保留）。
 
-    模板体元素数 30；D-15 零事件属性；G13 间距刻度 {0,4,8,12,16,24,32,48}；
+    模板体元素数 24；D-15 零事件属性；G13 间距刻度 {0,4,8,12,16,24,32,48}；
     :root 块 0（由 Rust 在加载前注入首个 :root，键集排除 --app-accent）。
 -->
 <window title="tabbed_files" width="1200" height="800" />
@@ -43,7 +45,7 @@
   .topbar { height: 48px; background: var(--app-toolbar-bg); flex-direction: row; align-items: center; }
   .top-strip { flex: 1; height: 48px; background: var(--app-toolbar-bg); }
 
-  /* 工作区：可调节侧边栏 | 分隔条 | 内容 | 折叠预览 */
+  /* 工作区：可调节侧边栏 | 分隔条 | 内容（右侧预览窗格已取消） */
   .workspace { flex: 1; flex-direction: row; }
   .nav-host { width: 240px; background: var(--app-sidebar-bg); }
   .splitter { width: 6px; background: var(--app-divider); align-self: stretch; flex-shrink: 0; }
@@ -60,10 +62,6 @@
   .infobar { height: 0px; background: var(--app-info-bg); border-color: var(--app-info-fg); flex-direction: row; }
   .list-host { flex: 1; background: var(--app-content-bg); }
 
-  /* 预览窗格（默认折叠，保留 4 行元信息 id） */
-  .preview-host { width: 0px; background: var(--app-card-bg); border-color: var(--app-card-border); border-radius: 8px; box-shadow: 0 1px 2px var(--app-shadow-1); }
-  .preview-image { height: 128px; background: var(--app-elevation-1); border-radius: 4px; }
-  .preview-meta { display: block; padding: 4px 8px; color: var(--app-text-secondary); white-space: nowrap; selection-color: var(--app-text); }
 
   /* 状态栏 28px */
   .statusbar { height: 28px; background: var(--app-elevation-1); border-color: var(--app-line); flex-direction: row; align-items: center; }
@@ -92,13 +90,6 @@
         <div class="divider" />
         <div id="infobar_host" class="infobar" />
         <custom id="list_host" class="list-host" />
-      </div>
-      <div id="preview_host" class="preview-host">
-        <custom id="preview_image" class="preview-image" />
-        <label id="preview_host_name" class="preview-meta" />
-        <label id="preview_host_size" class="preview-meta" />
-        <label id="preview_host_channel" class="preview-meta" />
-        <label id="preview_host_state" class="preview-meta" />
       </div>
     </div>
     <div class="divider" />

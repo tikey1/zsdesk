@@ -297,6 +297,12 @@ extern "C" {
 // 绘制（仅在 `ui_custom_on_draw` 回调内有效）
 // ---------------------------------------------------------------------------
 
+/// 文本水平对齐（`DWRITE_TEXT_ALIGNMENT` 数值，`ui_draw_text_ex` 与
+/// `ui_draw_text_family` 的 `align` 参数共用同一口径）。
+pub const TEXT_ALIGN_LEADING: i32 = 0;
+pub const TEXT_ALIGN_TRAILING: i32 = 1;
+pub const TEXT_ALIGN_CENTER: i32 = 2;
+
 extern "C" {
     pub fn ui_draw_fill_rect(ctx: UiDrawCtx, rect: UiRect, color: UiColor);
     pub fn ui_draw_rect(ctx: UiDrawCtx, rect: UiRect, color: UiColor, width: f32);

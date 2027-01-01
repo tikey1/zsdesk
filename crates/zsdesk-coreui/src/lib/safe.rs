@@ -214,6 +214,12 @@ impl CoreUi {
         (w != 0).then_some(Window(w))
     }
 
+    /// 直接设置 `<label>` 控件文本（UTF-16 NUL 结尾）。
+    pub fn set_label_text(&self, widget: UiWidget, text: &str) {
+        let t = crate::to_utf16(text);
+        unsafe { (self.api.label_set_text)(widget, t.as_ptr()) }
+    }
+
     /// 显示窗口。
     pub fn show_window(&self, win: Window) {
         unsafe { (self.api.window_show)(win.raw()) }
@@ -537,11 +543,14 @@ impl CoreUi {
         rect: UiRect,
         color: UiColor,
         font_size: f32,
+        align: i32,
         family: &str,
     ) {
         let t = crate::to_utf16(text);
         let f = crate::to_utf16(family);
-        unsafe { (self.api.draw_text_family)(ctx, t.as_ptr(), rect, color, font_size, f.as_ptr()) }
+        unsafe {
+            (self.api.draw_text_family)(ctx, t.as_ptr(), rect, color, font_size, align, f.as_ptr())
+        }
     }
 
     /// 测量文本宽度（UTF-16）。

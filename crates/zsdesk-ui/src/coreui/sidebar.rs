@@ -84,6 +84,8 @@ pub struct SidebarModel {
     pub favorites: Vec<(String, &'static str, [u8; 3])>,
     pub selected: Option<String>,
     pub hover: Option<usize>,
+    /// 收藏夹网格的悬停格子下标（`hover` 只记到行，格子需要细分）。
+    pub hover_fav: Option<usize>,
     pub width: f32,
     pub vis_width: f32,
 }
@@ -123,6 +125,7 @@ impl SidebarModel {
             favorites,
             selected: Some("home".into()),
             hover: None,
+            hover_fav: None,
             width: NAV_DEFAULT_W,
             vis_width: NAV_DEFAULT_W,
         }
@@ -154,6 +157,32 @@ impl SidebarModel {
     pub fn set_width(&mut self, width: f32) {
         self.width = width;
         self.vis_width = width;
+    }
+
+    /// 收藏夹 2×2 网格命中：返回格子下标（= `favorites` 下标）。
+    pub fn favorite_hit(&self, rect: UiRect, x: f32, y: f32) -> Option<usize> {
+        let idx = self.items.iter().position(|i| i.id == "favorites")?;
+        let rows = self.row_rects(rect);
+        let r = *rows.get(idx)?;
+        if x < r.left + 8.0 || x >= r.right - 8.0 || y < r.top || y >= r.bottom {
+            return None;
+        }
+        let cell_w = (r.width() - 16.0) / 2.0;
+        if cell_w <= 0.0 {
+            return None;
+        }
+        let col = ((x - (r.left + 8.0)) / cell_w).floor() as isize;
+        let row = ((y - r.top) / FAV_CELL_H).floor() as isize;
+        if !(0..2).contains(&col) || row < 0 {
+            return None;
+        }
+        let k = row as usize * 2 + col as usize;
+        (k < self.favorites.len()).then_some(k)
+    }
+
+    /// 当前选中的收藏夹格子（`selected == "fav_<k>"`）。
+    fn selected_favorite(&self) -> Option<usize> {
+        self.selected.as_deref().and_then(|s| s.strip_prefix("fav_")).and_then(|s| s.parse().ok())
     }
 
     pub fn hit_test(&self, rect: UiRect, x: f32, y: f32) -> Option<usize> {
@@ -192,11 +221,20 @@ impl SidebarModel {
                     if item.kind == ItemKind::Favorite {
                         // 2×2 收藏夹网格：彩色圆角徽标 + 下方名称
                         let cell_w = (r.width() - 16.0) / 2.0;
+                        let selected_fav = self.selected_favorite();
                         for (k, (label, glyph, badge)) in self.favorites.iter().enumerate() {
                             let col = k % 2;
                             let row = k / 2;
                             let cx = r.left + 8.0 + col as f32 * cell_w;
                             let cy = r.top + row as f32 * FAV_CELL_H;
+                            // 格子选中/悬停底（点击反馈：选中格底色 + 强调条）
+                            let cell = UiRect { left: cx + 2.0, top: cy + 2.0, right: cx + cell_w - 2.0, bottom: cy + FAV_CELL_H - 2.0 };
+                            let is_sel = selected_fav == Some(k);
+                            let is_hover = self.hover_fav == Some(k);
+                            if is_sel || is_hover {
+                                let bg = if is_sel { pal.pressed } else { pal.hover };
+                                core.draw_fill_rounded_rgba(ctx, cell, 8.0, bg.r, bg.g, bg.b, bg.a);
+                            }
                             let icon = UiRect { left: cx + cell_w / 2.0 - 16.0, top: cy + 8.0, right: cx + cell_w / 2.0 + 16.0, bottom: cy + 40.0 };
                             core.draw_fill_rounded_rgba(ctx, icon, 6.0, f32::from(badge[0]) / 255.0, f32::from(badge[1]) / 255.0, f32::from(badge[2]) / 255.0, 1.0);
                             crate::coreui::draw_glyph(core, ctx, glyph, icon, UiColor::rgb(1.0, 1.0, 1.0), 18.0);
@@ -205,6 +243,13 @@ impl SidebarModel {
                         }
                     } else {
                         let indent = 12.0 + f32::from(item.indent) * 16.0;
+                        let row = UiRect { left: r.left + 4.0, top: r.top, right: r.right - 4.0, bottom: r.bottom };
+                        let bg = if selected { pal.pressed } else if hovered { pal.hover } else { pal.sidebar };
+                        core.draw_fill_rounded_rgba(ctx, row, 6.0, bg.r, bg.g, bg.b, bg.a);
+                        if selected {
+                            let bar = UiRect { left: row.left, top: row.top + 6.0, right: row.left + 3.0, bottom: row.bottom - 6.0 };
+                            core.draw_fill_rounded_rgba(ctx, bar, 1.0, pal.accent.r, pal.accent.g, pal.accent.b, 1.0);
+                        }
                         crate::coreui::draw_glyph(core, ctx, "\u{E76C}", UiRect { left: r.left + indent, top: r.top, right: r.left + indent + 16.0, bottom: r.bottom }, pal.text_secondary, 10.0);
                         crate::coreui::draw_glyph(core, ctx, item.glyph, UiRect { left: r.left + indent + 16.0, top: r.top, right: r.left + indent + 40.0, bottom: r.bottom }, pal.text_secondary, 14.0);
                         core.draw_text(ctx, &item.label, UiRect { left: r.left + indent + 44.0, top: r.top, right: r.right - 8.0, bottom: r.bottom }, pal.text, 13.0);
@@ -212,8 +257,13 @@ impl SidebarModel {
                 }
                 ItemKind::Drive => {
                     let indent = 12.0 + f32::from(item.indent) * 16.0;
-                    let bg = if hovered { pal.hover } else { pal.sidebar };
-                    core.draw_fill_rounded_rgba(ctx, UiRect { left: r.left + 4.0, top: r.top, right: r.right - 4.0, bottom: r.bottom }, 6.0, bg.r, bg.g, bg.b, 1.0);
+                    let bg = if selected { pal.pressed } else if hovered { pal.hover } else { pal.sidebar };
+                    let row = UiRect { left: r.left + 4.0, top: r.top, right: r.right - 4.0, bottom: r.bottom };
+                    core.draw_fill_rounded_rgba(ctx, row, 6.0, bg.r, bg.g, bg.b, 1.0);
+                    if selected {
+                        let bar = UiRect { left: row.left, top: row.top + 6.0, right: row.left + 3.0, bottom: row.bottom - 6.0 };
+                        core.draw_fill_rounded_rgba(ctx, bar, 1.0, pal.accent.r, pal.accent.g, pal.accent.b, 1.0);
+                    }
                     crate::coreui::draw_glyph(core, ctx, "\u{E76C}", UiRect { left: r.left + indent, top: r.top, right: r.left + indent + 16.0, bottom: r.bottom }, pal.text_secondary, 10.0);
                     crate::coreui::draw_glyph(core, ctx, item.glyph, UiRect { left: r.left + indent + 16.0, top: r.top, right: r.left + indent + 40.0, bottom: r.bottom }, pal.text_secondary, 14.0);
                     let label = UiRect { left: r.left + indent + 44.0, top: r.top + 2.0, right: r.right - 8.0, bottom: r.top + 24.0 };
@@ -278,6 +328,17 @@ mod tests {
         assert_eq!(m.items.iter().filter(|i| i.kind == ItemKind::Drive).count(), 5);
         assert_eq!(m.items.first().unwrap().label, "主页");
         assert_eq!(m.items.last().unwrap().label, "网络");
+    }
+
+    #[test]
+    fn favorite_hit_maps_grid_cells() {
+        let m = SidebarModel::arke_defaults();
+        let r = rect(240.0);
+        let fav_row = m.row_rects(r)[1];
+        let cell_w = (fav_row.width() - 16.0) / 2.0;
+        assert_eq!(m.favorite_hit(r, fav_row.left + 8.0 + cell_w * 0.5, fav_row.top + 20.0), Some(0));
+        assert_eq!(m.favorite_hit(r, fav_row.left + 8.0 + cell_w * 1.5, fav_row.top + FAV_CELL_H + 20.0), Some(3));
+        assert_eq!(m.favorite_hit(r, fav_row.left + 2.0, fav_row.top + 20.0), None);
     }
 
     #[test]

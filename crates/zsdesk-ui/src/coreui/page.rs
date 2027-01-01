@@ -1,8 +1,8 @@
-//! M1-1 / M1-4 / M1-10：页面上下文（29 句柄表）、状态投影与重建协议。
+//! M1-1 / M1-4 / M1-10：页面上下文（23 句柄表）、状态投影与重建协议。
 //!
 //! 切主题/换 accent 时必须走 [`PageContext::rebuild`]：
 //! 先摘掉所有旧句柄 → 销毁旧 page → 重设 mode/accent → 重新注入 `:root` 加载新 page →
-//! 重取全部 29 个句柄 → 重挂回调 → 刷新窗口（V1.13）。
+//! 重取全部 23 个句柄 → 重挂回调 → 刷新窗口（V1.13）。
 //! 新 page 会让旧 `ui_widget_find_by_id` 句柄静默失效，绝不复用。
 
 use std::collections::BTreeMap;
@@ -77,19 +77,13 @@ impl ResolvedPalette {
     }
 }
 
-/// `assets/main.uix` 的 23 个控件 id（与资产逐字一致；v4 Arke 布局）。
-pub const MAIN_IDS: [&str; 23] = [
+/// `assets/main.uix` 的 17 个控件 id（与资产逐字一致；v5 Arke 布局，右侧预览窗格已取消）。
+pub const MAIN_IDS: [&str; 17] = [
     "address_host",
     "breadcrumb",
     "infobar_host",
     "list_host",
     "nav_host",
-    "preview_host",
-    "preview_host_channel",
-    "preview_host_name",
-    "preview_host_size",
-    "preview_host_state",
-    "preview_image",
     "search",
     "search_badge",
     "splitter",
@@ -114,8 +108,8 @@ pub const PREVIEW_IDS: [&str; 6] = [
     "preview_title",
 ];
 
-/// 页面上下文持有的句柄总数（main 23 + preview 6）。
-pub const TOTAL_HANDLES: usize = 29;
+/// 页面上下文持有的句柄总数（main 17 + preview 6）。
+pub const TOTAL_HANDLES: usize = 23;
 
 #[derive(Debug)]
 pub enum PageError {
@@ -136,7 +130,7 @@ impl std::fmt::Display for PageError {
 
 impl std::error::Error for PageError {}
 
-/// 已加载页面与其 29 个句柄（主页面 23 + 预览页 6）。
+/// 已加载页面与其 23 个句柄（主页面 17 + 预览页 6）。
 #[derive(Debug)]
 pub struct PageContext {
     pub page: Page,
@@ -147,7 +141,7 @@ pub struct PageContext {
 }
 
 impl PageContext {
-    /// 注入 `:root` 后加载主页面并取齐 23 个句柄；任一缺失即 fail-fast。
+    /// 注入 `:root` 后加载主页面并取齐 17 个句柄；任一缺失即 fail-fast。
     pub fn load(core: &CoreUi, themes_json: &str, mode: Mode, main_source: &str) -> Result<Self, PageError> {
         let vars = theme_vars(themes_json, mode).map_err(PageError::Injection)?;
         let source = inject_page(main_source, &vars).map_err(PageError::Injection)?;
@@ -216,7 +210,7 @@ impl PageContext {
     ) -> Result<(), PageError> {
         // ⓪ 重建前先验证主题令牌与派生色阶，失败时保留旧页面不破坏句柄表。
         ResolvedPalette::from_themes(themes_json, mode).map_err(PageError::Injection)?;
-        // ① 先摘全部 29 个句柄，再销毁旧页（docs/13 §0 P0：否则句柄表吊住旧控件子树）。
+        // ① 先摘全部 23 个句柄，再销毁旧页（docs/13 §0 P0：否则句柄表吊住旧控件子树）。
         self.handles.clear();
         self.preview_handles.clear();
         if let Some(old) = self.preview_page.take() {
@@ -236,7 +230,7 @@ impl PageContext {
             self.handles.insert(id, widget);
         }
         self.page = page;
-        // ④ 重取预览页 6 个句柄，凑齐 29 个。
+        // ④ 重取预览页 6 个句柄，凑齐 23 个。
         self.load_preview(core, themes_json, mode, preview_source)?;
         // ⑤ 重挂回调并刷新窗口。
         attach(core, self);
@@ -280,19 +274,19 @@ mod tests {
 
     #[test]
     fn handle_ids_match_asset_contract() {
-        assert_eq!(MAIN_IDS.len(), 23);
+        assert_eq!(MAIN_IDS.len(), 17);
         assert_eq!(PREVIEW_IDS.len(), 6);
         assert_eq!(MAIN_IDS.len() + PREVIEW_IDS.len(), TOTAL_HANDLES);
         let main: BTreeSet<_> = MAIN_IDS.iter().copied().collect();
         let preview: BTreeSet<_> = PREVIEW_IDS.iter().copied().collect();
-        assert_eq!(main.len(), 23);
+        assert_eq!(main.len(), 17);
         assert_eq!(preview.len(), 6);
         assert!(main.is_disjoint(&preview));
 
         // QA C5：MAIN_IDS ↔ assets/ui-ids.json 强校验，防「全绿却白屏」的静默漏挂。
         let manifest: serde_json::Value =
             serde_json::from_str(include_str!("../../../../assets/ui-ids.json")).unwrap();
-        assert_eq!(manifest["version"], 4);
+        assert_eq!(manifest["version"], 5);
         assert_eq!(manifest["total"], TOTAL_HANDLES);
         assert_eq!(manifest["pages"]["main"]["count"], MAIN_IDS.len());
         assert_eq!(manifest["pages"]["preview"]["count"], PREVIEW_IDS.len());

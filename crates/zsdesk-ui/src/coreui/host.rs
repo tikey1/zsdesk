@@ -2,7 +2,7 @@
 //!
 //! 只在显式传入 `--core-ui` 时启动，默认 Win32/ZSUI 路径完全不动。
 //! 串联顺序严格遵守 `assets/themes.json` revision 与 `docs/13` §0：
-//! `set_theme_mode` → `set_accent_hex` → 注入 `:root` → `load_page` → 取 29 句柄 →
+//! `set_theme_mode` → `set_accent_hex` → 注入 `:root` → `load_page` → 取 23 句柄 →
 //! 注册自绘/鼠标回调 → `show_window` → `run`。
 //!
 //! v3（Arke 布局）：5 个自绘宿主（top_strip / nav_host / splitter / list_host /
@@ -97,6 +97,9 @@ struct TopMouseState {
 struct NavMouseState {
     model: Shared<SidebarModel>,
     widget: UiWidget,
+    /// 面包屑 `<label id="breadcrumb">`：点击侧栏项后投影当前路径，给出即时反馈。
+    breadcrumb: UiWidget,
+    window: zsdesk_coreui::safe::Window,
 }
 
 #[derive(Clone)]
@@ -190,17 +193,53 @@ fn nav_mouse(
     button: i32,
     phase: MousePhase,
 ) -> i32 {
+    use crate::coreui::sidebar::ItemKind;
     let Ok(mut guard) = state.model.lock() else { return 0 };
-    let hit = guard.hit_test(window_rect(core, state.widget), x, y);
+    let rect = window_rect(core, state.widget);
+    let hit = guard.hit_test(rect, x, y);
     guard.hover = hit;
+    // 收藏夹 2×2 网格需要细到「格子」的悬停态。
+    let fav_hover = match hit {
+        Some(i) if guard.items.get(i).is_some_and(|it| it.kind == ItemKind::Favorite) => {
+            guard.favorite_hit(rect, x, y)
+        }
+        _ => None,
+    };
+    guard.hover_fav = fav_hover;
+    let mut crumb: Option<String> = None;
     if phase == MousePhase::Down && left_pressed(button) {
         if let Some(i) = hit {
-            if let Some(item) = guard.items.get(i) {
-                if item.kind != crate::coreui::sidebar::ItemKind::Section {
-                    guard.selected = Some(item.id.clone());
+            let picked = guard.items.get(i).map(|it| (it.id.clone(), it.kind, it.label.clone()));
+            if let Some((id, kind, label)) = picked {
+                match kind {
+                    ItemKind::Section if id == "favorites" => {
+                        // 收藏夹标题行本身不可选，选中其下的具体格子。
+                        if let Some(k) = guard.favorite_hit(rect, x, y) {
+                            if let Some((fav_label, _, _)) = guard.favorites.get(k) {
+                                guard.selected = Some(format!("fav_{k}"));
+                                crumb = Some(format!("主页 > 收藏夹 > {fav_label}"));
+                            }
+                        }
+                    }
+                    ItemKind::Section => {}
+                    ItemKind::Home => {
+                        guard.selected = Some(id);
+                        crumb = Some("主页".to_string());
+                    }
+                    _ => {
+                        guard.selected = Some(id);
+                        crumb = Some(format!("主页 > {label}"));
+                    }
                 }
             }
         }
+    }
+    drop(guard);
+    if let Some(text) = crumb {
+        core.set_label_text(state.breadcrumb, &text);
+    }
+    if phase == MousePhase::Down || phase == MousePhase::Move {
+        core.invalidate_window(state.window);
     }
     1
 }
@@ -278,7 +317,7 @@ fn splitter_mouse(
     1
 }
 
-/// core-ui 宿主实例；持有页面、29 句柄与自绘/鼠标回调状态。
+/// core-ui 宿主实例；持有页面、23 句柄与自绘/鼠标回调状态。
 ///
 /// 不变式：`core` 必须在全部回调句柄与共享状态之后 drop；
 /// 所有 `mouse_handles` / `draw_handles` 必须先于 `core` drop。
@@ -398,7 +437,10 @@ impl CoreUiHost {
         }
         if let Some(w) = nav_widget {
             self.draw_handles.push(self.core.attach_draw(w, NavState { model: self.nav.clone(), palette: *palette }, draw_nav));
-            self.mouse_handles.extend(self.core.attach_mouse(w, NavMouseState { model: self.nav.clone(), widget: w }, nav_mouse));
+            if let (Some(crumb), Some(win)) = (self.context.get("breadcrumb"), window) {
+                let state = NavMouseState { model: self.nav.clone(), widget: w, breadcrumb: crumb, window: win };
+                self.mouse_handles.extend(self.core.attach_mouse(w, state, nav_mouse));
+            }
         }
         if let Some(w) = self.context.get("splitter") {
             self.draw_handles.push(self.core.attach_draw(w, SplitterState {

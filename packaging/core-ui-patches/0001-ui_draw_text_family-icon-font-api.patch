@@ -1,29 +1,63 @@
 diff --git a/include/ui_core.h b/include/ui_core.h
-index d17b1d0..d7cba73 100644
+index d17b1d0..12b2f7d 100644
 --- a/include/ui_core.h
 +++ b/include/ui_core.h
-@@ -1455,6 +1455,11 @@ UI_API void  ui_draw_fill_quad(UiDrawCtx ctx, const UiPoint pts[4], UiColor colo
+@@ -1455,6 +1455,13 @@ UI_API void  ui_draw_fill_quad(UiDrawCtx ctx, const UiPoint pts[4], UiColor colo
  UI_API void  ui_draw_text(UiDrawCtx ctx, const wchar_t* text, UiRect rect, UiColor color, float fontSize);
  UI_API void  ui_draw_text_ex(UiDrawCtx ctx, const wchar_t* text, UiRect rect, UiColor color,
                                float fontSize, int align, int bold);
-+/* 同 ui_draw_text, 但显式指定字体族 (NULL/空串 = 走默认字体链)。
++/* 同 ui_draw_text, 但显式指定字体族 (NULL/空串 = 走默认字体链) 与水平对齐
++ * (DWRITE_TEXT_ALIGNMENT: 0=leading 1=trailing 2=center)。
 + * 图标 PUA 字形 (Segoe Fluent Icons / Segoe MDL2 Assets) 无系统字体 fallback,
-+ * 默认字体不含这些私有区字形时会渲染成方框 —— 必须显式指定图标字体族。 */
++ * 默认字体不含这些私有区字形时会渲染成方框 —— 必须显式指定图标字体族;
++ * 图标要在其盒子内水平居中, 必须显式传 align=2 (默认 leading 会靠左)。 */
 +UI_API void  ui_draw_text_family(UiDrawCtx ctx, const wchar_t* text, UiRect rect, UiColor color,
-+                                 float fontSize, const wchar_t* family);
++                                 float fontSize, int align, const wchar_t* family);
  UI_API float ui_draw_measure_text(UiDrawCtx ctx, const wchar_t* text, float fontSize);
  UI_API void  ui_draw_bitmap(UiDrawCtx ctx, const uint8_t* pixels,
                               int width, int height, int stride, UiRect dest);
+diff --git a/src/ui/controls.cpp b/src/ui/controls.cpp
+index cd8756c..5f24359 100644
+--- a/src/ui/controls.cpp
++++ b/src/ui/controls.cpp
+@@ -16,6 +16,7 @@
+ #include <unordered_set>
+ #include <windows.h>
+ #include <cstring>
++#include <cstdio>
+ #include <cstdlib>
+ #include <limits>
+ 
+@@ -4445,6 +4446,19 @@ void CustomWidget::OnDraw(Renderer& r) {
+ }
+ 
+ bool CustomWidget::OnMouseDown(const MouseEvent& e) {
++    bool probe = false;
++    {
++        static const bool on = [] {
++            const char* v = std::getenv("ZSDESK_UI_PROBE");
++            return v && v[0] == '1';
++        }();
++        probe = on;
++    }
++    if (probe) {
++        fprintf(stderr, "[ui-probe] CustomWidget::OnMouseDown id=%s e=(%.1f,%.1f) rect=(%.1f,%.1f,%.1f,%.1f) contains=%d cb=%d\n",
++                id.c_str(), e.x, e.y, rect.left, rect.top, rect.right, rect.bottom,
++                Contains(e.x, e.y) ? 1 : 0, mouseDownCb ? 1 : 0);
++    }
+     if (!Contains(e.x, e.y)) {
+         focused = false;
+         return false;
 diff --git a/src/ui/ui_api.cpp b/src/ui/ui_api.cpp
-index 146db08..76f8c13 100644
+index 146db08..9ee56b9 100644
 --- a/src/ui/ui_api.cpp
 +++ b/src/ui/ui_api.cpp
-@@ -2883,6 +2883,24 @@ UI_API void ui_draw_text(UiDrawCtx ctx, const wchar_t* text, UiRect rect, UiColo
+@@ -2883,6 +2883,25 @@ UI_API void ui_draw_text(UiDrawCtx ctx, const wchar_t* text, UiRect rect, UiColo
      if (auto* r = R(ctx)) r->DrawText(safeText, d2dRect, d2dColor, fontSize);
  }
  
 +UI_API void ui_draw_text_family(UiDrawCtx ctx, const wchar_t* text, UiRect rect, UiColor color,
-+                                float fontSize, const wchar_t* family) {
++                                float fontSize, int align, const wchar_t* family) {
 +    const wchar_t* safeText = text ? text : L"";
 +    const auto d2dRect = ToD2DRect(rect);
 +    const auto d2dColor = ToD2D(color);
@@ -31,15 +65,109 @@ index 146db08..76f8c13 100644
 +        ui::TextStyle style;
 +        style.color = d2dColor;
 +        style.font_size = fontSize;
++        style.alignment = align;
 +        style.paragraph_alignment = static_cast<int>(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 +        if (family && *family) style.font_family = family;
 +        rec->DrawText(safeText, d2dRect, style);
 +    }
 +    if (auto* r = R(ctx)) r->DrawText(safeText, d2dRect, d2dColor, fontSize,
-+                                      DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_FONT_WEIGHT_NORMAL,
++                                      (DWRITE_TEXT_ALIGNMENT)align, DWRITE_FONT_WEIGHT_NORMAL,
 +                                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false, family);
 +}
 +
  UI_API void ui_draw_text_ex(UiDrawCtx ctx, const wchar_t* text, UiRect rect, UiColor color,
                               float fontSize, int align, int bold) {
      const wchar_t* safeText = text ? text : L"";
+diff --git a/src/ui/ui_window.cpp b/src/ui/ui_window.cpp
+index ed72773..a051072 100644
+--- a/src/ui/ui_window.cpp
++++ b/src/ui/ui_window.cpp
+@@ -17,6 +17,8 @@
+ #include "test_isolation.h"
+ #include "window_corner.h"
+ #include <windowsx.h>
++#include <cstdio>
++#include <cstdlib>
+ #include <imm.h>       /* IME composition/candidate window positioning */
+ #include <dwmapi.h>
+ #include <shellapi.h>
+@@ -28,6 +30,15 @@
+ #include <unordered_set>
+ #include <utility>
+ 
++/* fork U06 临时探针（ZSDESK_UI_PROBE=1 时输出，默认零开销）。 */
++static bool UiProbeWindowOn() {
++    static const bool on = [] {
++        const char* v = std::getenv("ZSDESK_UI_PROBE");
++        return v && v[0] == '1';
++    }();
++    return on;
++}
++
+ #pragma comment(lib, "dwmapi.lib")
+ #pragma comment(lib, "uxtheme.lib")
+ #pragma comment(lib, "shlwapi.lib")
+@@ -1839,6 +1850,10 @@ LRESULT UiWindowImpl::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+         OnGetMinMaxInfo(reinterpret_cast<MINMAXINFO*>(lParam)); return 0;
+ 
+     case WM_MOUSEACTIVATE:
++        if (UiProbeWindowOn()) {
++            fprintf(stderr, "[ui-probe] wndproc MOUSEACTIVATE isolate=%d toolWin=%d\n",
++                    TestIsolationEnabled() ? 1 : 0, toolWindow_ ? 1 : 0);
++        }
+         if (TestIsolationEnabled()) return MA_NOACTIVATE;   // 用户点到测试窗口也不切前台
+         if (!toolWindow_) {
+             ActivateForMouseInput();
+@@ -1909,9 +1924,17 @@ LRESULT UiWindowImpl::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+         tooltipVisible_ = false; tooltipWidget_ = nullptr;
+         InvalidateNow(); return 0;
+     case WM_LBUTTONDOWN:
++        if (UiProbeWindowOn()) {
++            fprintf(stderr, "[ui-probe] wndproc LBUTTONDOWN lp=(%d,%d) dpi=%.2f\n",
++                    (int)GET_X_LPARAM(lParam), (int)GET_Y_LPARAM(lParam), dpiScale_);
++        }
+         pressFromSim_ = false;
+         OnMouseDown((float)GET_X_LPARAM(lParam), (float)GET_Y_LPARAM(lParam)); return 0;
+     case WM_LBUTTONUP:
++        if (UiProbeWindowOn()) {
++            fprintf(stderr, "[ui-probe] wndproc LBUTTONUP lp=(%d,%d)\n",
++                    (int)GET_X_LPARAM(lParam), (int)GET_Y_LPARAM(lParam));
++        }
+         if (canvasDragTracking_) {
+             canvasDragTracking_ = false;
+             ReleaseCapture();
+@@ -2425,6 +2448,10 @@ LRESULT UiWindowImpl::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+         case WM_NCPAINT: return 0;
+         case WM_NCHITTEST: return OnNcHitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+         case WM_NCLBUTTONDOWN:
++            if (UiProbeWindowOn()) {
++                fprintf(stderr, "[ui-probe] wndproc NCLBUTTONDOWN hit=%d lp=(%d,%d)\n",
++                        (int)wParam, (int)GET_X_LPARAM(lParam), (int)GET_Y_LPARAM(lParam));
++            }
+             /* L90: 菜单开着时, 点窗口非客户区 (含 canvas mode 下 OnNcHitTest 把
+              * 整窗/画布判成 HTCAPTION 的可拖区) 先关菜单并消掉本次点击 —— 对齐
+              * HTCLIENT 路径 OnMouseDown→CloseMenu 的行为. 否则 borderless 看图
+@@ -3104,6 +3131,9 @@ void UiWindowImpl::OnMouseMove(float x, float y) {
+ void UiWindowImpl::OnMouseDown(float x, float y) {
+     ActiveMeasureContextScope measureScope(measureContext_, renderer_);
+     float dx = x / dpiScale_, dy = y / dpiScale_;
++    if (UiProbeWindowOn()) {
++        fprintf(stderr, "[ui-probe] OnMouseDown x=%.1f y=%.1f dx=%.1f dy=%.1f\n", x, y, dx, dy);
++    }
+ 
+     // Hide tooltip on click
+     tooltipVisible_ = false; tooltipWidget_ = nullptr;
+@@ -3215,6 +3245,13 @@ void UiWindowImpl::OnMouseDown(float x, float y) {
+ 
+     // Hit test and dispatch
+     auto* hit = root_->HitTest(dx, dy);
++    if (UiProbeWindowOn()) {
++        fprintf(stderr, "[ui-probe] OnMouseDown hit=%p id=%s custom=%d rect=(%.1f,%.1f,%.1f,%.1f)\n",
++                (void*)hit, hit ? hit->id.c_str() : "-",
++                (hit && dynamic_cast<CustomWidget*>(hit)) ? 1 : 0,
++                hit ? hit->rect.left : 0.f, hit ? hit->rect.top : 0.f,
++                hit ? hit->rect.right : 0.f, hit ? hit->rect.bottom : 0.f);
++    }
+ 
+     // Check if a Splitter bar was clicked (Splitter intercepts before children)
+     {

@@ -1,23 +1,17 @@
 {
-  "_comment": "Rust 侧 ui_widget_find_by_id 的期望 id 清单（单一事实源）。每个 id 必须在本页的 .uix 里存在，且 Rust 侧必须能取到。docs/13 的 H1 检查项与 scripts/gates/ui_id_manifest_check.py 都以本文件为准。新增/删除 id 时四处必须同步：① 本文件 ② 对应 .uix ③ crates/zsdesk-ui/src/coreui/page.rs 的 MAIN_IDS / TOTAL_HANDLES（有单测强校验） ④ docs/24 的句柄统计。v4 = Arke 布局单层置顶栏 + 可调侧边栏：main 23 / total 29。",
-  "version": 4,
-  "total": 29,
+  "_comment": "Rust 侧 ui_widget_find_by_id 的期望 id 清单（单一事实源）。每个 id 必须在本页的 .uix 里存在，且 Rust 侧必须能取到。docs/13 的 H1 检查项与 scripts/gates/ui_id_manifest_check.py 都以本文件为准。新增/删除 id 时四处必须同步：① 本文件 ② 对应 .uix ③ crates/zsdesk-ui/src/coreui/page.rs 的 MAIN_IDS / TOTAL_HANDLES（有单测强校验） ④ docs/24 的句柄统计。v5 = 取消右侧预览窗格（仅保留左边栏）：main 17 / total 23（preview 页 6 保留）。",
+  "version": 5,
+  "total": 23,
   "pages": {
     "main": {
       "file": "main.uix",
-      "count": 23,
+      "count": 17,
       "ids": [
         "address_host",
         "breadcrumb",
         "infobar_host",
         "list_host",
         "nav_host",
-        "preview_host",
-        "preview_host_channel",
-        "preview_host_name",
-        "preview_host_size",
-        "preview_host_state",
-        "preview_image",
         "search",
         "search_badge",
         "splitter",
