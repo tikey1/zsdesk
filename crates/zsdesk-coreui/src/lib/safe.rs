@@ -540,19 +540,21 @@ impl CoreUi {
     }
 }
 
-/// 读取系统默认 UI 字体（Win32 `NONCLIENTMETRICS.iMessageFont`，即
-/// `SystemParametersInfoW(SPI_GETNONCLIENTMETRICS)` 的消息字体）。
+/// 读取系统默认 UI 字体（Win32 `SystemParametersInfoW(SPI_GETICONTITLELOGFONT)`）。
 ///
-/// 这是 Windows 对「系统默认字体」的权威定义：随系统区域设置变化
-/// （中文系统返回 `"Microsoft YaHei UI"`，英文系统返回 `"Segoe UI"`），
-/// 深浅色 / 主题切换不影响它。读不到（参数失败 / 空字体名）返回 `None`，
-/// 调用方应保持库默认字体（`"Segoe UI"`）不动，不得自行猜测字体名。
+/// 这是 Windows 对「系统默认字体」的权威单发查询：返回一个完整的 `LOGFONTW`
+/// （`lfFaceName` 32 wchar，NUL 结尾），随系统区域设置变化 —— 中文系统返回
+/// `"Microsoft YaHei UI"`，英文系统返回 `"Segoe UI"`。读不到（调用失败 /
+/// 空字体名）返回 `None`，调用方应保持库默认字体（`"Segoe UI"`）不动。
 ///
-/// `NONCLIENTMETRICSW` 按 Vista+ 布局（含 `iPaddedBorderWidth`，位于
-/// `iMenuHeight` 与 `lfMenuFont` 之间），与 `winuser.h` 的声明逐字段对齐。
+/// 为什么不用 `NONCLIENTMETRICS.iMessageFont`：该结构是否含
+/// `iPaddedBorderWidth` 存在布局歧义（本机实测 Win11 写出的缓冲比
+/// 504 字节布局少 4 字节，各 LOGFONT 整体错位 4/8/12 字节，face name
+/// 读成 "crosoft YaHei UI"，CI 上则以 NUL 内嵌形式暴露）；而
+/// `SPI_GETICONTITLELOGFONT` 只写一个 `LOGFONTW`，无结构歧义。
 #[cfg(windows)]
-pub fn system_message_font() -> Option<String> {
-    const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
+pub fn system_default_font() -> Option<String> {
+    const SPI_GETICONTITLELOGFONT: u32 = 0x001F;
 
     #[repr(C)]
     #[allow(non_snake_case)]
@@ -573,80 +575,43 @@ pub fn system_message_font() -> Option<String> {
         lf_face_name: [u16; 32],
     }
 
-    #[repr(C)]
-    #[allow(non_snake_case)]
-    struct NonClientMetricsW {
-        cb_size: u32,
-        i_border_width: i32,
-        i_scroll_width: i32,
-        i_scroll_height: i32,
-        i_caption_width: i32,
-        i_caption_height: i32,
-        lf_caption_font: LogFontW,
-        i_sm_caption_width: i32,
-        i_sm_caption_height: i32,
-        lf_sm_caption_font: LogFontW,
-        i_menu_width: i32,
-        i_menu_height: i32,
-        i_padded_border_width: i32,
-        lf_menu_font: LogFontW,
-        lf_status_font: LogFontW,
-        lf_message_font: LogFontW,
-    }
-
     #[link(name = "user32")]
     extern "system" {
         fn SystemParametersInfoW(action: u32, ui_param: u32, pv_param: *mut c_void, win_ini: u32) -> i32;
     }
 
-    fn zero_logfont() -> LogFontW {
-        LogFontW {
-            lf_height: 0,
-            lf_width: 0,
-            lf_escapement: 0,
-            lf_orientation: 0,
-            lf_weight: 0,
-            lf_italic: 0,
-            lf_underline: 0,
-            lf_strike_out: 0,
-            lf_charset: 0,
-            lf_out_precision: 0,
-            lf_clip_precision: 0,
-            lf_quality: 0,
-            lf_pitch_and_family: 0,
-            lf_face_name: [0; 32],
-        }
-    }
-
-    let mut metrics = NonClientMetricsW {
-        cb_size: std::mem::size_of::<NonClientMetricsW>() as u32,
-        i_border_width: 0,
-        i_scroll_width: 0,
-        i_scroll_height: 0,
-        i_caption_width: 0,
-        i_caption_height: 0,
-        lf_caption_font: zero_logfont(),
-        i_sm_caption_width: 0,
-        i_sm_caption_height: 0,
-        lf_sm_caption_font: zero_logfont(),
-        i_menu_width: 0,
-        i_menu_height: 0,
-        i_padded_border_width: 0,
-        lf_menu_font: zero_logfont(),
-        lf_status_font: zero_logfont(),
-        lf_message_font: zero_logfont(),
+    let mut lf = LogFontW {
+        lf_height: 0,
+        lf_width: 0,
+        lf_escapement: 0,
+        lf_orientation: 0,
+        lf_weight: 0,
+        lf_italic: 0,
+        lf_underline: 0,
+        lf_strike_out: 0,
+        lf_charset: 0,
+        lf_out_precision: 0,
+        lf_clip_precision: 0,
+        lf_quality: 0,
+        lf_pitch_and_family: 0,
+        lf_face_name: [0; 32],
     };
 
-    // SAFETY: pv_param 指向调用方分配的 NONCLIENTMETRICSW，cbSize 已填，
-    // SPI_GETNONCLIENTMETRICS 按 ui_param=0 语义写入该结构。
+    // SAFETY: pv_param 指向调用方分配的 LOGFONTW，ui_param 传其大小，
+    // SPI_GETICONTITLELOGFONT 按该约定写入。
     let ok = unsafe {
-        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, 0, &mut metrics as *mut _ as *mut c_void, 0)
+        SystemParametersInfoW(SPI_GETICONTITLELOGFONT, std::mem::size_of::<LogFontW>() as u32, &mut lf as *mut _ as *mut c_void, 0)
     };
     if ok == 0 {
         return None;
     }
-    let name = crate::from_utf16(&metrics.lf_message_font.lf_face_name);
-    let name = name.trim_end_matches('\0').trim().to_string();
+    // 只取第一个 NUL 之前的内容，并要求其余全部为 NUL（防错位读入内嵌垃圾）。
+    let face_end = lf.lf_face_name.iter().position(|&c| c == 0).unwrap_or(lf.lf_face_name.len());
+    if lf.lf_face_name[face_end..].iter().any(|&c| c != 0) {
+        return None;
+    }
+    let name = String::from_utf16_lossy(&lf.lf_face_name[..face_end]);
+    let name = name.trim().to_string();
     if name.is_empty() {
         None
     } else {
@@ -656,13 +621,15 @@ pub fn system_message_font() -> Option<String> {
 
 #[cfg(all(windows, test))]
 mod font_probe_tests {
-    use super::system_message_font;
+    use super::system_default_font;
 
-    /// 系统消息字体在 Windows 上必须可读且非空（windows-latest CI 实跑）。
+    /// 系统默认字体在 Windows 上必须可读、非空且无内嵌 NUL（windows-latest CI 实跑）。
     #[test]
-    fn system_message_font_returns_non_empty() {
-        let font = system_message_font().expect("SPI_GETNONCLIENTMETRICS 应成功");
+    fn system_default_font_returns_clean_name() {
+        let font = system_default_font().expect("SPI_GETICONTITLELOGFONT 应成功");
         assert!(!font.is_empty());
-        assert!(font.chars().all(|c| c != '\0'));
+        assert!(font.chars().all(|c| c != '\0'), "face name 含 NUL: {font:?}");
+        // 首字符必须是可打印字符（错位读入时会以 NUL / 垃圾开头）。
+        assert!(font.chars().next().is_some_and(|c| !c.is_control()), "face name 异常: {font:?}");
     }
 }
