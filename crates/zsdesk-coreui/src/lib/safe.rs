@@ -227,7 +227,7 @@ impl CoreUi {
     /// 返回 0 = 成功。仅诊断构建调用（`ZSDESK_UI_PROBE=1` 门控）。
     pub fn start_debug_server(&self, win: Window, pipe_name: &str) -> i32 {
         let name = std::ffi::CString::new(pipe_name).unwrap_or_default();
-        unsafe { (self.api.debug_server_start)(win.raw(), name.as_ptr()) }
+        unsafe { (self.api.debug_server_start)(win.raw(), name.as_ptr() as *const u8) }
     }
 
     /// 设置窗口标题（UTF-16）。
